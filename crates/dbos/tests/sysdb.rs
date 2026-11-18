@@ -17097,6 +17097,11 @@ async fn a_suspended_workflow_is_swept_at_its_deadline() {
     );
     let row = sys.get_workflow("wf-expired").await.unwrap().unwrap();
     assert_eq!(row.status, WorkflowStatus::Cancelled);
+    assert_eq!(
+        suspend_key(&db, "wf-expired").await,
+        None,
+        "the key was kept"
+    );
 }
 
 /// **A status this build does not know reads without error**, keeping its spelling. A listing that
@@ -17250,6 +17255,17 @@ async fn a_send_wakes_the_receivers_suspended_on_its_topics() {
     );
 }
 
+/// `id`'s `suspend_key`, on a schema that has the column.
+async fn suspend_key(db: &support::TestDatabase, id: &str) -> Option<String> {
+    sqlx::query_scalar(
+        r#"SELECT suspend_key FROM "dbos"."workflow_status" WHERE workflow_uuid = $1"#,
+    )
+    .bind(id)
+    .fetch_one(&db.pool().await)
+    .await
+    .unwrap()
+}
+
 /// Sets `id` to `SUSPENDED` waiting on `key`, with its delay at `delay_until`, on a schema that has
 /// `suspend_key`. Starts it first if it does not exist.
 async fn suspend(
@@ -17344,6 +17360,226 @@ async fn a_handle_rechecks_for_suspend_key_after_its_interval() {
         delay_until(&db, "wf-waiting").await,
         Some(0),
         "a handle past its interval did not ask again"
+    );
+}
+
+/// **A send from a workflow wakes as a client's does, once**: the send and its wake commit with
+/// the step, so a replay of the step, which finds it recorded, neither delivers again nor wakes the
+/// receiver again. A send from inside a step, which names its owner rather than a step of its own,
+/// wakes too.
+#[tokio::test]
+async fn a_send_from_a_workflow_wakes_once() {
+    let (sys, db) = sysdb_with_suspend_key().await;
+    const LATER: i64 = 4_000_000_000_000;
+    sys.init_workflow(
+        &workflow("wf-sender"),
+        None,
+        WorkflowIdReusePolicy::ReturnExisting,
+    )
+    .await
+    .unwrap();
+    suspend(&sys, &db, "wf-waiting", "approvals", LATER).await;
+
+    let caller = Some(("wf-sender", 1));
+    sys.send_message(
+        &approval("wf-waiting"),
+        Some(PORTABLE_JSON),
+        caller,
+        false,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(delay_until(&db, "wf-waiting").await, Some(0), "not woken");
+
+    // The receiver ran, found its message, and suspended again.
+    suspend(&sys, &db, "wf-waiting", "approvals", LATER).await;
+    sys.send_message(
+        &approval("wf-waiting"),
+        Some(PORTABLE_JSON),
+        caller,
+        false,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        delay_until(&db, "wf-waiting").await,
+        Some(LATER),
+        "a replayed send woke the receiver again"
+    );
+    assert_eq!(
+        sys.get_all_notifications("wf-waiting").await.unwrap().len(),
+        1,
+        "a replayed send delivered again"
+    );
+
+    let owner_xid = owner_token(&sys, "wf-sender").await;
+    let owner = dbos::sysdb::types::WorkflowOwner {
+        workflow_id: "wf-sender",
+        owner_xid: &owner_xid,
+    };
+    sys.send_message(
+        &approval("wf-waiting"),
+        Some(PORTABLE_JSON),
+        None,
+        false,
+        Some(owner),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        delay_until(&db, "wf-waiting").await,
+        Some(0),
+        "a send from a step did not wake"
+    );
+}
+
+/// **A send to a workflow's forks wakes a fork suspended on its topic**, as it wakes the workflow
+/// the send names.
+#[tokio::test]
+async fn a_send_to_forks_wakes_a_suspended_fork() {
+    let (sys, db) = sysdb_with_suspend_key().await;
+    const LATER: i64 = 4_000_000_000_000;
+    sys.init_workflow(
+        &workflow("wf-root"),
+        None,
+        WorkflowIdReusePolicy::ReturnExisting,
+    )
+    .await
+    .unwrap();
+    suspend(&sys, &db, "wf-fork", "approvals", LATER).await;
+    sqlx::query(
+        r#"UPDATE "dbos"."workflow_status" SET forked_from = 'wf-root'
+           WHERE workflow_uuid = 'wf-fork'"#,
+    )
+    .execute(&db.pool().await)
+    .await
+    .unwrap();
+
+    sys.send_message(&approval("wf-root"), Some(PORTABLE_JSON), None, true, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        delay_until(&db, "wf-fork").await,
+        Some(0),
+        "the fork was not woken"
+    );
+}
+
+/// **Every write that takes a workflow out of `SUSPENDED` without running it clears its
+/// `suspend_key`**: cancel, resume, and rewind (of a row a cancel that predates the column's
+/// clearing left a key on). A fork never inherits its source's key. The timeout sweep's clearing
+/// is checked where it sweeps one.
+#[tokio::test]
+async fn cancel_resume_and_rewind_clear_suspend_key() {
+    let (sys, db) = sysdb_with_suspend_key().await;
+    const LATER: i64 = 4_000_000_000_000;
+
+    suspend(&sys, &db, "wf-cancelled", "approvals", LATER).await;
+    sys.cancel_workflows(&["wf-cancelled"], false, None, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        sys.get_workflow("wf-cancelled")
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        WorkflowStatus::Cancelled
+    );
+    assert_eq!(
+        suspend_key(&db, "wf-cancelled").await,
+        None,
+        "cancel kept it"
+    );
+
+    suspend(&sys, &db, "wf-resumed", "approvals", LATER).await;
+    sys.resume_workflows(&["wf-resumed"], None, None, None, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        sys.get_workflow("wf-resumed")
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        WorkflowStatus::Enqueued
+    );
+    assert_eq!(suspend_key(&db, "wf-resumed").await, None, "resume kept it");
+
+    start_and_set_status(&sys, &db, "wf-rewound", "CANCELLED", 0).await;
+    sqlx::query(
+        r#"UPDATE "dbos"."workflow_status" SET suspend_key = 'approvals'
+           WHERE workflow_uuid = 'wf-rewound'"#,
+    )
+    .execute(&db.pool().await)
+    .await
+    .unwrap();
+    sys.rewind_workflow("wf-rewound", 0, &RewindOptions::default(), None)
+        .await
+        .unwrap();
+    assert_eq!(suspend_key(&db, "wf-rewound").await, None, "rewind kept it");
+
+    suspend(&sys, &db, "wf-source", "approvals", LATER).await;
+    let forks = [Fork {
+        original_id: "wf-source",
+        forked_id: Some("wf-source-fork"),
+        start_step: 0,
+    }];
+    sys.fork_workflows(&forks, &ForkOptions::default(), None)
+        .await
+        .unwrap();
+    assert_eq!(
+        suspend_key(&db, "wf-source-fork").await,
+        None,
+        "the fork inherited it"
+    );
+}
+
+/// **A rename moves a `SUSPENDED` workflow in its atomic half**, with the queues and versions it
+/// will run against, rather than leaving it for the batches that follow.
+#[tokio::test]
+async fn a_rename_moves_a_suspended_workflow_with_the_in_flight_ones() {
+    let db = test_database().await;
+    let pool = db.pool().await;
+    let alpha = PostgresSystemDatabase::from_pool(
+        pool.clone(),
+        &Settings {
+            application_name: Some("alpha"),
+            ..Settings::default()
+        },
+    );
+    start_and_set_status(&alpha, &db, "wf-suspended-rename", "SUSPENDED", 0).await;
+    start_and_set_status(&alpha, &db, "wf-done-rename", "SUCCESS", 0).await;
+
+    let new_name = format!("susp-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
+    let hook = dbos::__test_hooks::fail_once(
+        dbos::__test_hooks::points::RENAME_ATOMIC_COMMIT,
+        new_name.clone(),
+        injected_failure(),
+    );
+    let stopped = alpha
+        .rename_application(
+            RenameFrom::Application("alpha"),
+            &new_name,
+            RenameBatching::default(),
+        )
+        .await;
+    assert!(stopped.is_err(), "{stopped:?}");
+    assert_eq!(hook.fired(), 1);
+    drop(hook);
+
+    let owner = |id| owner_of(&pool, "workflow_status", "workflow_uuid", id);
+    assert_eq!(
+        owner("wf-suspended-rename").await.as_deref(),
+        Some(new_name.as_str()),
+        "the suspended workflow waited for the batches"
+    );
+    assert_eq!(
+        owner("wf-done-rename").await.as_deref(),
+        Some("alpha"),
+        "a terminal workflow moved in the atomic half"
     );
 }
 

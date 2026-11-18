@@ -2257,11 +2257,30 @@ fn now_ms_plus_sql(operand: &str) -> String {
 }
 
 /// What a timeout writes: a cancel's columns plus `owner_xid`, so no execution holds the row.
-fn timed_out_set_sql() -> String {
+/// `suspend_key` is as for [`clear_suspend_key_sql`].
+fn timed_out_set_sql(suspend_key: bool) -> String {
     format!(
         "status = 'CANCELLED', owner_xid = NULL, deduplication_id = NULL, \
-         started_at_epoch_ms = NULL, updated_at = {NOW_MS_SQL}, completed_at = {NOW_MS_SQL}"
+         started_at_epoch_ms = NULL, updated_at = {NOW_MS_SQL}, completed_at = {NOW_MS_SQL}{clear}",
+        clear = clear_suspend_key_sql(suspend_key),
     )
+}
+
+/// The `SET` item that clears a row's `suspend_key`, led by a comma, or nothing on a schema
+/// without the column.
+///
+/// **Every write that takes a workflow out of `SUSPENDED` other than by running it clears the
+/// key**: cancel, resume, rewind and timeout. The key names the topic a suspended receive waits
+/// on, and the wake on send matches rows by key, testing the status only in its `SET`. A key left
+/// on a row that is no longer suspended makes every later send on that topic match the row and
+/// rewrite it unchanged: a row lock and a dead tuple for nothing, taken against whichever
+/// execution is running it by then.
+fn clear_suspend_key_sql(suspend_key: bool) -> &'static str {
+    if suspend_key {
+        ", suspend_key = NULL"
+    } else {
+        ""
+    }
 }
 
 /// Which rows have timed out: unsettled, with a deadline the database's clock has passed.
@@ -2310,7 +2329,7 @@ fn timed_out_sweep_sql(workflow_table: &str, suspend_key: bool) -> String {
            LIMIT $2 \
            FOR UPDATE SKIP LOCKED) \
          RETURNING workflow_uuid",
-        set = timed_out_set_sql(),
+        set = timed_out_set_sql(suspend_key),
         timed_out = timed_out_where_sql(suspend_key),
     )
 }
@@ -2991,10 +3010,14 @@ impl PostgresSystemDatabase {
     ///
     /// The terminal-status guard is what makes cancellation safe to repeat: a workflow that has
     /// already succeeded keeps its result rather than being overwritten with `CANCELLED`.
+    ///
+    /// `suspend_key` says whether the schema has that column, which a cancel clears; see
+    /// [`clear_suspend_key_sql`].
     async fn cancel_batch<S>(
         &self,
         conn: &mut sqlx::PgConnection,
         workflow_ids: &[S],
+        suspend_key: bool,
     ) -> Result<Vec<String>, Error>
     where
         S: AsRef<str> + Sync,
@@ -3013,10 +3036,11 @@ impl PostgresSystemDatabase {
         let cancelled: Vec<String> = sqlx::query_scalar(AssertSqlSafe(format!(
             "UPDATE {workflow_table} SET status = 'CANCELLED', \
              deduplication_id = NULL, started_at_epoch_ms = NULL, owner_xid = NULL, \
-             updated_at = {NOW_MS_SQL}, completed_at = {NOW_MS_SQL} \
+             updated_at = {NOW_MS_SQL}, completed_at = {NOW_MS_SQL}{clear} \
              WHERE workflow_uuid = ANY($1) \
                AND status NOT IN ('SUCCESS', 'ERROR', 'CANCELLED') \
-             RETURNING workflow_uuid"
+             RETURNING workflow_uuid",
+            clear = clear_suspend_key_sql(suspend_key),
         )))
         .bind(ids)
         .fetch_all(&mut *conn)
@@ -4767,7 +4791,7 @@ impl SystemDatabase for PostgresSystemDatabase {
             let moved = sqlx::query(AssertSqlSafe(format!(
                 "UPDATE {workflow_table} SET {set} \
                  WHERE workflow_uuid = $1 AND owner_xid = $2 AND {timed_out}",
-                set = timed_out_set_sql(),
+                set = timed_out_set_sql(suspend_key),
                 timed_out = timed_out_where_sql(suspend_key),
             )))
             .bind(workflow_id)
@@ -4865,6 +4889,7 @@ impl SystemDatabase for PostgresSystemDatabase {
             return Ok(Vec::new());
         }
         let started_at = Timestamp::now();
+        let suspend_key = self.has_suspend_key().await?;
 
         // The retry wraps the whole cascade, and the cascade is one transaction: a failure
         // partway through rolls back to before the roots were touched, so the next attempt starts
@@ -4890,7 +4915,9 @@ impl SystemDatabase for PostgresSystemDatabase {
                     // still running can commit a child after `direct_children` has passed its
                     // level. Each level's read simply takes a later snapshot than the last. See
                     // the trait method.
-                    let mut cancelled = self.cancel_batch(&mut tx, workflow_ids).await?;
+                    let mut cancelled = self
+                        .cancel_batch(&mut tx, workflow_ids, suspend_key)
+                        .await?;
                     if !cancel_children {
                         return Ok((tx, cancelled));
                     }
@@ -4922,7 +4949,7 @@ impl SystemDatabase for PostgresSystemDatabase {
                                 ),
                             });
                         }
-                        cancelled.extend(self.cancel_batch(&mut tx, &frontier).await?);
+                        cancelled.extend(self.cancel_batch(&mut tx, &frontier, suspend_key).await?);
                         let children = self.direct_children(&mut tx, &frontier).await?;
                         frontier = children
                             .into_iter()
@@ -4973,6 +5000,7 @@ impl SystemDatabase for PostgresSystemDatabase {
         }
         let workflow_table = self.tables.workflow_status.as_str();
         let started_at = Timestamp::now();
+        let clear = clear_suspend_key_sql(self.has_suspend_key().await?);
 
         with_retry(&self.retry, "resume_workflows", move || async move {
             self.run_transactional_step(
@@ -5015,7 +5043,7 @@ impl SystemDatabase for PostgresSystemDatabase {
                          queue_partition_key = COALESCE($3, NULLIF(queue_partition_key, '')), \
                          recovery_attempts = 0, workflow_deadline_epoch_ms = NULL, owner_xid = NULL, \
                          deduplication_id = NULL, started_at_epoch_ms = NULL, completed_at = NULL, \
-                         updated_at = {NOW_MS_SQL} \
+                         updated_at = {NOW_MS_SQL}{clear} \
                          WHERE workflow_uuid = ANY($1) AND status NOT IN ('SUCCESS', 'ERROR') \
                          RETURNING workflow_uuid"
                     )))
@@ -5268,6 +5296,7 @@ impl SystemDatabase for PostgresSystemDatabase {
         options.validate()?;
         let tables = &self.tables;
         let started_at = Timestamp::now();
+        let clear = clear_suspend_key_sql(self.has_suspend_key().await?);
 
         with_retry(&self.retry, "rewind_workflow", move || async move {
             self.run_transactional_step(
@@ -5396,7 +5425,7 @@ impl SystemDatabase for PostgresSystemDatabase {
                          recovery_attempts = 0, owner_xid = NULL, \
                          workflow_deadline_epoch_ms = NULL, deduplication_id = NULL, \
                          started_at_epoch_ms = NULL, completed_at = NULL, \
-                         output = NULL, error = NULL, updated_at = {NOW_MS_SQL} \
+                         output = NULL, error = NULL, updated_at = {NOW_MS_SQL}{clear} \
                          WHERE workflow_uuid = $1 AND status = $2"
                     )))
                     .bind(workflow_id)
@@ -8759,6 +8788,7 @@ impl SystemDatabase for PostgresSystemDatabase {
             Ok(moved)
         })
         .await?;
+        test_hook!(crate::test_hooks::points::RENAME_ATOMIC_COMMIT, new_name)?;
 
         // The long tail, which runs outside that transaction and may take several of its own.
         // Terminal workflows and their steps scope only observability and garbage collection, so

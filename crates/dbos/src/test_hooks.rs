@@ -89,6 +89,14 @@ pub mod points {
     /// The batch's transaction is open, and holds a pool connection and the partition locks, but
     /// it has locked no row yet, so a hook may write the heads it picked without waiting on it.
     pub const PARTITION_CLAIM: &str = "partition_claim";
+
+    /// In `rename_application`, **after** the transaction that moves the queues, schedules,
+    /// versions and in-flight workflows has committed, and **before** the terminal workflows and
+    /// the steps move in batches. Scope: the new application name.
+    ///
+    /// Failing here stops a rename between its two halves, so a test can see what the atomic half
+    /// moved on its own.
+    pub const RENAME_ATOMIC_COMMIT: &str = "rename_atomic_commit";
 }
 
 type HookFuture = Pin<Box<dyn Future<Output = Result<(), Error>> + Send>>;
