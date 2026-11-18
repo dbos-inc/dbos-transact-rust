@@ -260,13 +260,19 @@ pub fn duration_to_ms(field: &'static str, duration: Duration) -> Result<i64, Er
 /// Stored as text and shared with the other SDKs on the same database, so the spellings are a
 /// wire format rather than an internal choice.
 ///
-/// The serde representation is those same spellings, which is what the rename on the derive is
-/// for: a status that round-trips through a checkpoint — see [`DBOS::list_workflows`] — must
-/// come back as what [`as_str`](Self::as_str) would have written.
+/// **Open-ended, because the database is shared.** Another SDK on the same database may write a
+/// status this build has never heard of, and a listing that meets one must still read. Such a
+/// status is kept as [`Unknown`](Self::Unknown), carrying its stored spelling, rather than failing
+/// the read or being mapped onto the nearest known value. For the same reason the enum is
+/// `#[non_exhaustive]`: a status this build later learns becomes a variant of its own.
+///
+/// The serde representation is the stored spelling, so a status that round-trips through a
+/// checkpoint — see [`DBOS::list_workflows`] — comes back as what [`as_str`](Self::as_str) would
+/// have written, an unknown one included.
 ///
 /// [`DBOS::list_workflows`]: crate::DBOS::list_workflows
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum WorkflowStatus {
     /// Claimed by an executor and running.
     Pending,
@@ -274,6 +280,13 @@ pub enum WorkflowStatus {
     Enqueued,
     /// On a queue but not yet eligible, because a delay or a debounce holds it back.
     Delayed,
+    /// Parked by an executor that suspends workflows while they wait, rather than holding them
+    /// in memory: a receive waiting on a message, or a durable sleep. Still in flight; a message
+    /// or the end of the wait makes it due, and an executor runs it again from where it was.
+    ///
+    /// This build never suspends a workflow itself, but reads, waits on, and wakes the ones
+    /// another executor on the same database has suspended.
+    Suspended,
     /// Finished, with an output.
     Success,
     /// Finished, with an error.
@@ -282,42 +295,55 @@ pub enum WorkflowStatus {
     Cancelled,
     /// Recovered more times than allowed, and parked rather than retried again.
     MaxRecoveryAttemptsExceeded,
+    /// A status this build does not know, as stored.
+    ///
+    /// Neither [active](Self::is_active) nor [terminal](Self::is_terminal): nothing here can say
+    /// what it means, so nothing here acts on it as if it knew. A wait for the workflow's result
+    /// goes on waiting, and a rewind refuses it.
+    ///
+    /// Never holds a known spelling: [`parse`](Self::parse) maps those to their own variants,
+    /// and a value built by hand with one compares unequal to the variant it spells.
+    Unknown(String),
 }
 
 impl WorkflowStatus {
     /// The stored spelling.
-    pub fn as_str(self) -> &'static str {
+    pub fn as_str(&self) -> &str {
         match self {
             WorkflowStatus::Pending => "PENDING",
             WorkflowStatus::Enqueued => "ENQUEUED",
             WorkflowStatus::Delayed => "DELAYED",
+            WorkflowStatus::Suspended => "SUSPENDED",
             WorkflowStatus::Success => "SUCCESS",
             WorkflowStatus::Error => "ERROR",
             WorkflowStatus::Cancelled => "CANCELLED",
             WorkflowStatus::MaxRecoveryAttemptsExceeded => "MAX_RECOVERY_ATTEMPTS_EXCEEDED",
+            WorkflowStatus::Unknown(status) => status,
         }
     }
 
     /// Parses a stored value.
     ///
-    /// Returns `None` for anything unrecognised rather than guessing. A status written by a
-    /// newer SDK is a real possibility in a shared database, and silently mapping it
-    /// onto the nearest known value would be worse than reporting that it is unknown.
-    pub fn parse(value: &str) -> Option<Self> {
-        Some(match value {
+    /// Never fails: anything unrecognised is [`Unknown`](Self::Unknown), keeping its spelling,
+    /// rather than guessed at. A status written by a newer SDK is a real possibility in a shared
+    /// database, and silently mapping it onto the nearest known value would be worse than
+    /// reporting that it is unknown. Matching is exact, so `"pending"` is unknown too.
+    pub fn parse(value: &str) -> Self {
+        match value {
             "PENDING" => WorkflowStatus::Pending,
             "ENQUEUED" => WorkflowStatus::Enqueued,
             "DELAYED" => WorkflowStatus::Delayed,
+            "SUSPENDED" => WorkflowStatus::Suspended,
             "SUCCESS" => WorkflowStatus::Success,
             "ERROR" => WorkflowStatus::Error,
             "CANCELLED" => WorkflowStatus::Cancelled,
             "MAX_RECOVERY_ATTEMPTS_EXCEEDED" => WorkflowStatus::MaxRecoveryAttemptsExceeded,
-            _ => return None,
-        })
+            other => WorkflowStatus::Unknown(other.to_owned()),
+        }
     }
 
     /// Whether the workflow has finished and will not run again.
-    pub fn is_terminal(self) -> bool {
+    pub fn is_terminal(&self) -> bool {
         matches!(
             self,
             WorkflowStatus::Success | WorkflowStatus::Error | WorkflowStatus::Cancelled
@@ -325,16 +351,33 @@ impl WorkflowStatus {
     }
 
     /// Whether the workflow is running or will run without anyone acting on it: `PENDING`,
-    /// `ENQUEUED`, or `DELAYED` until its delay elapses.
+    /// `ENQUEUED`, `DELAYED` until its delay elapses, or `SUSPENDED` until what it waits on
+    /// arrives.
     ///
     /// **Not the complement of [`is_terminal`](Self::is_terminal).**
     /// `MAX_RECOVERY_ATTEMPTS_EXCEEDED` is neither: it is parked rather than finished, and runs
-    /// again only if someone resumes it.
-    pub fn is_active(self) -> bool {
+    /// again only if someone resumes it. An [`Unknown`](Self::Unknown) status is neither as well.
+    pub fn is_active(&self) -> bool {
         matches!(
             self,
-            WorkflowStatus::Pending | WorkflowStatus::Enqueued | WorkflowStatus::Delayed
+            WorkflowStatus::Pending
+                | WorkflowStatus::Enqueued
+                | WorkflowStatus::Delayed
+                | WorkflowStatus::Suspended
         )
+    }
+}
+
+impl serde::Serialize for WorkflowStatus {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for WorkflowStatus {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let stored = String::deserialize(deserializer)?;
+        Ok(WorkflowStatus::parse(&stored))
     }
 }
 
@@ -1292,12 +1335,13 @@ mod tests {
             WorkflowStatus::Pending,
             WorkflowStatus::Enqueued,
             WorkflowStatus::Delayed,
+            WorkflowStatus::Suspended,
             WorkflowStatus::Success,
             WorkflowStatus::Error,
             WorkflowStatus::Cancelled,
             WorkflowStatus::MaxRecoveryAttemptsExceeded,
         ] {
-            assert_eq!(WorkflowStatus::parse(status.as_str()), Some(status));
+            assert_eq!(WorkflowStatus::parse(status.as_str()), status);
         }
     }
 
@@ -1307,6 +1351,7 @@ mod tests {
         assert_eq!(WorkflowStatus::Pending.as_str(), "PENDING");
         assert_eq!(WorkflowStatus::Enqueued.as_str(), "ENQUEUED");
         assert_eq!(WorkflowStatus::Delayed.as_str(), "DELAYED");
+        assert_eq!(WorkflowStatus::Suspended.as_str(), "SUSPENDED");
         assert_eq!(WorkflowStatus::Success.as_str(), "SUCCESS");
         assert_eq!(WorkflowStatus::Error.as_str(), "ERROR");
         assert_eq!(WorkflowStatus::Cancelled.as_str(), "CANCELLED");
@@ -1316,11 +1361,52 @@ mod tests {
         );
     }
 
-    /// An unknown status is reported as unknown, not mapped onto a neighbour.
+    /// An unknown status is kept as unknown, with its spelling, not mapped onto a neighbour.
     #[test]
-    fn an_unrecognised_status_does_not_parse() {
-        assert_eq!(WorkflowStatus::parse("SOMETHING_NEWER"), None);
-        assert_eq!(WorkflowStatus::parse("pending"), None, "matching is exact");
+    fn an_unrecognised_status_parses_as_unknown() {
+        let newer = WorkflowStatus::parse("SOMETHING_NEWER");
+        assert_eq!(newer, WorkflowStatus::Unknown("SOMETHING_NEWER".to_owned()));
+        assert_eq!(
+            newer.as_str(),
+            "SOMETHING_NEWER",
+            "the stored spelling is kept"
+        );
+        assert_eq!(
+            WorkflowStatus::parse("pending"),
+            WorkflowStatus::Unknown("pending".to_owned()),
+            "matching is exact"
+        );
+        assert!(!newer.is_active());
+        assert!(!newer.is_terminal());
+    }
+
+    /// A status round-trips through serde as its stored spelling, so a checkpointed listing reads
+    /// back as it was written, a status this build does not know included.
+    #[test]
+    fn status_serializes_as_its_stored_spelling() {
+        for status in [
+            WorkflowStatus::Suspended,
+            WorkflowStatus::MaxRecoveryAttemptsExceeded,
+            WorkflowStatus::Unknown("SOMETHING_NEWER".to_owned()),
+        ] {
+            let json = serde_json::to_string(&status).unwrap();
+            assert_eq!(json, format!("\"{}\"", status.as_str()));
+            assert_eq!(
+                serde_json::from_str::<WorkflowStatus>(&json).unwrap(),
+                status
+            );
+        }
+    }
+
+    /// The statuses a workflow is in flight at, which every wait, sweep and in-flight set counts.
+    #[test]
+    fn active_states_are_the_four_in_flight() {
+        assert!(WorkflowStatus::Pending.is_active());
+        assert!(WorkflowStatus::Enqueued.is_active());
+        assert!(WorkflowStatus::Delayed.is_active());
+        assert!(WorkflowStatus::Suspended.is_active());
+        assert!(!WorkflowStatus::Success.is_active());
+        assert!(!WorkflowStatus::MaxRecoveryAttemptsExceeded.is_active());
     }
 
     #[test]
@@ -1331,6 +1417,7 @@ mod tests {
         assert!(!WorkflowStatus::Pending.is_terminal());
         assert!(!WorkflowStatus::Enqueued.is_terminal());
         assert!(!WorkflowStatus::Delayed.is_terminal());
+        assert!(!WorkflowStatus::Suspended.is_terminal());
         // Parked rather than finished: it can still be resumed.
         assert!(!WorkflowStatus::MaxRecoveryAttemptsExceeded.is_terminal());
     }

@@ -1896,7 +1896,7 @@ async fn a_queue_listing_with_no_status_is_the_live_work() {
     ] {
         let named = F {
             queues_only: true,
-            status: vec![status],
+            status: vec![status.clone()],
             ..F::default()
         };
         assert_eq!(ids(&sys, &named).await, [expected], "{status:?}");
@@ -16937,4 +16937,301 @@ async fn a_hand_off_waits_for_an_owner_checked_write_to_commit() {
         .expect("the cancel never ran")
         .unwrap();
     assert_eq!(cancelled, ["wf-locked"]);
+}
+
+// --- Suspended workflows and unknown statuses ------------------------------------------------
+//
+// This build never suspends a workflow, so the rows here are written by hand, as an executor that
+// does would leave them: `SUSPENDED`, with the topic a receive waits on in `suspend_key` (shared
+// migration 126, which this build's own migrations stop short of) and its timeout in
+// `delay_until_epoch_ms`.
+
+/// Adds `suspend_key` as shared migration 126 does, for a schema migrated past this build's own.
+async fn add_suspend_key(db: &support::TestDatabase) {
+    sqlx::query(r#"ALTER TABLE "dbos"."workflow_status" ADD COLUMN suspend_key TEXT DEFAULT NULL"#)
+        .execute(&db.pool().await)
+        .await
+        .unwrap();
+}
+
+/// Starts `id` and then sets its row to `status` by hand, with `delay_until_epoch_ms` set to
+/// `delay_until`.
+async fn start_and_set_status(
+    sys: &PostgresSystemDatabase,
+    db: &support::TestDatabase,
+    id: &str,
+    status: &str,
+    delay_until: i64,
+) {
+    sys.init_workflow(&workflow(id), None, WorkflowIdReusePolicy::ReturnExisting)
+        .await
+        .unwrap();
+    sqlx::query(
+        r#"UPDATE "dbos"."workflow_status"
+           SET status = $2, delay_until_epoch_ms = $3, owner_xid = NULL
+           WHERE workflow_uuid = $1"#,
+    )
+    .bind(id)
+    .bind(status)
+    .bind(delay_until)
+    .execute(&db.pool().await)
+    .await
+    .unwrap();
+}
+
+/// `id`'s `delay_until_epoch_ms`.
+async fn delay_until(db: &support::TestDatabase, id: &str) -> Option<i64> {
+    sqlx::query_scalar(
+        r#"SELECT delay_until_epoch_ms FROM "dbos"."workflow_status" WHERE workflow_uuid = $1"#,
+    )
+    .bind(id)
+    .fetch_one(&db.pool().await)
+    .await
+    .unwrap()
+}
+
+/// **A suspended workflow is in flight.** It reads back as `SUSPENDED`, is listed by default and
+/// as a queue's live work, keeps a wait for its result or for the first of a set open, and is
+/// refused by a rewind as any running workflow is.
+#[tokio::test]
+async fn a_suspended_workflow_is_in_flight() {
+    use dbos::sysdb::types::WorkflowFilter as F;
+    let (sys, db) = sysdb().await;
+    start_and_set_status(&sys, &db, "wf-parked", "SUSPENDED", i64::MAX).await;
+    sqlx::query(
+        r#"UPDATE "dbos"."workflow_status" SET queue_name = 'orders'
+           WHERE workflow_uuid = 'wf-parked'"#,
+    )
+    .execute(&db.pool().await)
+    .await
+    .unwrap();
+
+    let row = sys.get_workflow("wf-parked").await.unwrap().unwrap();
+    assert_eq!(row.status, WorkflowStatus::Suspended);
+    assert!(row.status.is_active());
+
+    assert_eq!(ids(&sys, &F::default()).await, ["wf-parked"]);
+    let queued = F {
+        queues_only: true,
+        ..F::default()
+    };
+    assert_eq!(ids(&sys, &queued).await, ["wf-parked"], "live work");
+
+    assert!(
+        tokio::time::timeout(
+            BRIEFLY,
+            sys.await_workflow_result("wf-parked", BRISK_POLL, true)
+        )
+        .await
+        .is_err(),
+        "the wait for its result ended"
+    );
+    assert!(
+        tokio::time::timeout(
+            BRIEFLY,
+            sys.await_first_workflow_id(&["wf-parked"], BRISK_POLL)
+        )
+        .await
+        .is_err(),
+        "the wait for the first of a set ended"
+    );
+    assert!(
+        tokio::time::timeout(BRIEFLY, sys.await_workflow_ids(&["wf-parked"], BRISK_POLL))
+            .await
+            .is_err(),
+        "the wait for every one of a set ended"
+    );
+
+    let err = sys
+        .rewind_workflow("wf-parked", 0, &RewindOptions::default(), None)
+        .await
+        .expect_err("a suspended workflow was rewound");
+    let Error::WorkflowNotRewindable { status, .. } = err else {
+        panic!("expected WorkflowNotRewindable, got {err:?}");
+    };
+    assert_eq!(status, "SUSPENDED");
+}
+
+/// **A suspended workflow times out at its deadline**, on a schema that can hold one.
+#[tokio::test]
+async fn a_suspended_workflow_is_swept_at_its_deadline() {
+    let (sys, db) = sysdb().await;
+    add_suspend_key(&db).await;
+    sys.init_workflow(
+        &NewWorkflow {
+            deadline: Some(Timestamp::from_epoch_ms(1_000)),
+            ..workflow("wf-expired")
+        },
+        None,
+        WorkflowIdReusePolicy::ReturnExisting,
+    )
+    .await
+    .unwrap();
+    sqlx::query(
+        r#"UPDATE "dbos"."workflow_status"
+           SET status = 'SUSPENDED', suspend_key = 'approvals', owner_xid = NULL
+           WHERE workflow_uuid = 'wf-expired'"#,
+    )
+    .execute(&db.pool().await)
+    .await
+    .unwrap();
+
+    assert_eq!(
+        sys.cancel_timed_out_workflows(10).await.unwrap(),
+        ["wf-expired"]
+    );
+    let row = sys.get_workflow("wf-expired").await.unwrap().unwrap();
+    assert_eq!(row.status, WorkflowStatus::Cancelled);
+}
+
+/// **A status this build does not know reads without error**, keeping its spelling. A listing that
+/// meets it still lists, a wait for the workflow's result goes on waiting rather than failing, and
+/// a rewind refuses it, since nothing here can say it is not in flight.
+#[tokio::test]
+async fn an_unknown_status_reads_without_error() {
+    use dbos::sysdb::types::WorkflowFilter as F;
+    let (sys, db) = sysdb().await;
+    start_and_set_status(&sys, &db, "wf-newer", "SOMETHING_NEWER", 0).await;
+
+    let unknown = WorkflowStatus::Unknown("SOMETHING_NEWER".to_owned());
+    let row = sys.get_workflow("wf-newer").await.unwrap().unwrap();
+    assert_eq!(row.status, unknown);
+    assert_eq!(ids(&sys, &F::default()).await, ["wf-newer"]);
+    let named = F {
+        status: vec![unknown],
+        ..F::default()
+    };
+    assert_eq!(
+        ids(&sys, &named).await,
+        ["wf-newer"],
+        "and can be asked for"
+    );
+
+    assert!(
+        tokio::time::timeout(
+            BRIEFLY,
+            sys.await_workflow_result("wf-newer", BRISK_POLL, true)
+        )
+        .await
+        .is_err(),
+        "the wait for its result ended"
+    );
+
+    let err = sys
+        .rewind_workflow("wf-newer", 0, &RewindOptions::default(), None)
+        .await
+        .expect_err("a workflow in an unknown status was rewound");
+    let Error::WorkflowNotRewindable { status, .. } = err else {
+        panic!("expected WorkflowNotRewindable, got {err:?}");
+    };
+    assert_eq!(status, "SOMETHING_NEWER");
+}
+
+/// **A send wakes the receivers suspended on its topics**, and nothing else: on a schema with
+/// `suspend_key`, a `SUSPENDED` destination waiting on the topic is made due at once, while one
+/// waiting on another topic, and a destination that is not suspended, keep their delay. A send
+/// with no topic wakes a receive waiting on the default topic.
+#[tokio::test]
+async fn a_send_wakes_the_receivers_suspended_on_its_topics() {
+    let (sys, db) = sysdb().await;
+    add_suspend_key(&db).await;
+    const LATER: i64 = 4_000_000_000_000;
+    for (id, status, key) in [
+        ("wf-waiting", "SUSPENDED", "approvals"),
+        ("wf-elsewhere", "SUSPENDED", "invoices"),
+        ("wf-running", "PENDING", "approvals"),
+        ("wf-untopicked", "SUSPENDED", dbos::sysdb::NULL_TOPIC),
+    ] {
+        start_and_set_status(&sys, &db, id, status, LATER).await;
+        sqlx::query(
+            r#"UPDATE "dbos"."workflow_status" SET suspend_key = $2
+               WHERE workflow_uuid = $1"#,
+        )
+        .bind(id)
+        .bind(key)
+        .execute(&db.pool().await)
+        .await
+        .unwrap();
+    }
+
+    let to = |destination_id| Message {
+        destination_id,
+        topic: Some("approvals"),
+        message: "\"yes\"",
+        idempotency_key: None,
+    };
+    sys.send_messages(
+        &[to("wf-waiting"), to("wf-elsewhere"), to("wf-running")],
+        Some(PORTABLE_JSON),
+        None,
+        false,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(delay_until(&db, "wf-waiting").await, Some(0), "not woken");
+    assert_eq!(
+        delay_until(&db, "wf-elsewhere").await,
+        Some(LATER),
+        "woken on another topic"
+    );
+    assert_eq!(
+        delay_until(&db, "wf-running").await,
+        Some(LATER),
+        "a row that is not suspended was changed"
+    );
+    assert_eq!(
+        delay_until(&db, "wf-untopicked").await,
+        Some(LATER),
+        "a workflow nothing was sent to was woken"
+    );
+
+    sys.send_message(
+        &Message {
+            destination_id: "wf-untopicked",
+            topic: None,
+            message: "\"yes\"",
+            idempotency_key: None,
+        },
+        Some(PORTABLE_JSON),
+        None,
+        false,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        delay_until(&db, "wf-untopicked").await,
+        Some(0),
+        "a send with no topic did not wake a receive on the default topic"
+    );
+}
+
+/// **On a schema without `suspend_key`, a send is what it was**: delivered, and naming neither the
+/// column nor the status, so even a row set to `SUSPENDED` by hand keeps its delay.
+#[tokio::test]
+async fn a_send_on_a_schema_without_suspend_key_wakes_nothing() {
+    let (sys, db) = sysdb().await;
+    const LATER: i64 = 4_000_000_000_000;
+    start_and_set_status(&sys, &db, "wf-waiting", "SUSPENDED", LATER).await;
+
+    sys.send_message(
+        &Message {
+            destination_id: "wf-waiting",
+            topic: Some("approvals"),
+            message: "\"yes\"",
+            idempotency_key: None,
+        },
+        Some(PORTABLE_JSON),
+        None,
+        false,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        sys.get_all_notifications("wf-waiting").await.unwrap().len(),
+        1
+    );
+    assert_eq!(delay_until(&db, "wf-waiting").await, Some(LATER));
 }

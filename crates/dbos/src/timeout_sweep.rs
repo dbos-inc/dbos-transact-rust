@@ -3,7 +3,8 @@
 //! Every executor of an application runs this loop. Each pass cancels the application's unsettled
 //! workflows whose deadline has passed, whoever owns them and whichever unsettled status they are
 //! in, so a workflow nobody is running still times out: an `ENQUEUED` or `DELAYED` child that
-//! inherited its parent's deadline, or a `PENDING` workflow whose executor died. See
+//! inherited its parent's deadline, a workflow another executor parked `SUSPENDED`, or a `PENDING`
+//! workflow whose executor died. See
 //! [`cancel_timed_out_workflows`](crate::sysdb::SystemDatabase::cancel_timed_out_workflows).
 //!
 //! A workflow running in this process usually doesn't wait for the sweep: its own timer ends the

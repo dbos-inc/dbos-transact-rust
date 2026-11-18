@@ -245,6 +245,10 @@ pub trait SystemDatabase: Send + Sync {
     /// **No timeout.** A wait ends when the workflow does, and a caller that wants to stop sooner
     /// drops the future.
     ///
+    /// `SUSPENDED` keeps the wait open as `PENDING`, `ENQUEUED` and `DELAYED` do. So does a status
+    /// this build does not know: it has no outcome this build can read, and failing the wait over
+    /// it would fail every waiter on a row another SDK wrote.
+    ///
     /// **A missing row means "not inserted yet", and `fail_if_missing` is how a caller says
     /// otherwise.** This waits for a workflow to *finish*, and by default a row that is not there
     /// is one that has not appeared yet — a caller holding an id from outside this process, waiting
@@ -293,8 +297,9 @@ pub trait SystemDatabase: Send + Sync {
 
     /// Waits until one of these workflows has settled, and reports which.
     ///
-    /// "Settled" is the *status* leaving `PENDING`, `ENQUEUED` and `DELAYED`. So a cancelled or
-    /// dead-lettered workflow counts as settled and can be the one reported, which is deliberate:
+    /// "Settled" is the *status* leaving `PENDING`, `ENQUEUED`, `DELAYED` and `SUSPENDED`. So a
+    /// cancelled or dead-lettered workflow counts as settled and can be the one reported, as can
+    /// one in a status this build does not know, which is deliberate:
     /// the caller asked which race finished first, not which succeeded, and it has
     /// [`await_workflow_result`](Self::await_workflow_result) to ask the second question with.
     /// Reporting only successes would leave a caller waiting out its whole fan-out because one
@@ -488,8 +493,10 @@ pub trait SystemDatabase: Send + Sync {
     /// The workflow-timeout sweep, which every executor of an application runs. It matches on each
     /// row's own deadline, whoever owns the row and whichever unsettled status it is in, so a
     /// workflow nobody is running still times out: an `ENQUEUED` or `DELAYED` one no worker has
-    /// claimed, or a `PENDING` one whose executor died. Scoped to this application's rows and
-    /// unclaimed ones, like the other sweeps.
+    /// claimed, a `SUSPENDED` one another executor parked, or a `PENDING` one whose executor
+    /// died. Scoped to this application's rows and unclaimed ones, like the other sweeps.
+    /// `SUSPENDED` rows are swept only on a schema that has `suspend_key`, the only kind that can
+    /// hold one.
     ///
     /// - **Clears what a cancel clears**, plus `owner_xid`, so no execution still holds the row.
     /// - **Children are not cascaded.** A child that inherited its parent's deadline holds the same
@@ -630,7 +637,8 @@ pub trait SystemDatabase: Send + Sync {
     /// way to clear a workflow that is wedged.
     ///
     /// The guard belongs to garbage collection instead, which sweeps by age rather than by id and
-    /// so must never take out live work: it must exclude `PENDING`, `ENQUEUED`, and `DELAYED`.
+    /// so must never take out live work: it must exclude `PENDING`, `ENQUEUED`, `DELAYED` and
+    /// `SUSPENDED`.
     /// That method is not built yet.
     ///
     /// The consequence for a caller: an executor running a deleted workflow finds its row gone
@@ -763,15 +771,16 @@ pub trait SystemDatabase: Send + Sync {
     /// then of the parent to the step that awaited it.
     ///
     /// Fails with [`Error::NonExistentWorkflow`] if there is no such workflow,
-    /// [`Error::WorkflowNotRewindable`] if it is `PENDING`, `ENQUEUED` or `DELAYED`, and
+    /// [`Error::WorkflowNotRewindable`] if it is `PENDING`, `ENQUEUED`, `DELAYED`, `SUSPENDED` or
+    /// in a status this build does not know, and
     /// [`Error::RewindInterrupted`] if its status changed while the rewind ran. Each writes
     /// nothing: the whole rewind is one transaction.
     ///
     /// **`MAX_RECOVERY_ATTEMPTS_EXCEEDED` is rewindable**, though
     /// [`WorkflowStatus::is_terminal`](types::WorkflowStatus::is_terminal) does not count it as
     /// finished. Re-running a workflow that kept dying is one of the things a rewind is for, and
-    /// the line drawn here is the one a wait draws: the three refused statuses are the ones a
-    /// workflow result is still waited for in.
+    /// the line drawn here is the one a wait draws: the refused statuses are the ones a workflow
+    /// result is still waited for in.
     ///
     /// `caller` names the workflow step this runs as, when a workflow is doing it. Given one, the
     /// rewind and its step checkpoint **commit together**, so a recovered caller replays the step
@@ -1212,11 +1221,11 @@ pub trait SystemDatabase: Send + Sync {
     ///
     /// - [`AwaitedStream::Values`] as soon as a look finds a value at `offset`, with up to `limit`
     ///   values from there;
-    /// - [`AwaitedStream::Ended`] once the producer is no longer `PENDING`, `ENQUEUED` or `DELAYED`
-    ///   and **one more look** still finds nothing. Cancelling a workflow and timing one out set its
-    ///   status from outside while it may still be committing a write, so a status read beside an
-    ///   empty offset is not taken alone as the end. The extra look narrows that window rather than
-    ///   closing it: a write that commits after it is not seen;
+    /// - [`AwaitedStream::Ended`] once the producer is no longer `PENDING`, `ENQUEUED`, `DELAYED`
+    ///   or `SUSPENDED` and **one more look** still finds nothing. Cancelling a workflow and timing
+    ///   one out set its status from outside while it may still be committing a write, so a status
+    ///   read beside an empty offset is not taken alone as the end. The extra look narrows that
+    ///   window rather than closing it: a write that commits after it is not seen;
     /// - [`AwaitedStream::TimedOut`] once `deadline` passes with the producer still running. `None`
     ///   waits for as long as the producer runs.
     ///
@@ -1813,11 +1822,11 @@ pub trait SystemDatabase: Send + Sync {
     /// re-claim rows behind it. Nothing here can enforce that.
     ///
     /// Two phases, and the split is the design. Queues, schedules, versions and **in-flight**
-    /// workflows (`PENDING`, `ENQUEUED`, `DELAYED`) move in one transaction, because a half-renamed
-    /// application dequeues work whose version row it can no longer see. Terminal workflows and
-    /// their steps then move in batches: they can be an entire history, and they scope only
-    /// observability and garbage collection, so they may lag without anything observing a
-    /// half-renamed state.
+    /// workflows (`PENDING`, `ENQUEUED`, `DELAYED`, `SUSPENDED`) move in one transaction, because
+    /// a half-renamed application dequeues work whose version row it can no longer see. Terminal
+    /// workflows and their steps then move in batches: they can be an entire history, and they
+    /// scope only observability and garbage collection, so they may lag without anything
+    /// observing a half-renamed state.
     ///
     /// Re-running after a failure resumes rather than restarting — every statement is an idempotent
     /// re-own, and the batches are key ranges rather than offsets.

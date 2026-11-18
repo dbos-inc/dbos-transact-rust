@@ -157,10 +157,11 @@ pub enum Error {
     },
     /// A rewind named a workflow that is running or waiting to run.
     ///
-    /// A `PENDING`, `ENQUEUED` or `DELAYED` workflow may be running or about to, and rewinding it
-    /// would delete the history its own execution is replaying from. Every other status is
-    /// rewindable, `MAX_RECOVERY_ATTEMPTS_EXCEEDED` included. Cancelling it first makes it
-    /// rewindable.
+    /// A `PENDING`, `ENQUEUED`, `DELAYED` or `SUSPENDED` workflow may be running or about to, and
+    /// rewinding it would delete the history its own execution is replaying from. A status this
+    /// build does not know is refused too, since nothing here can say it is not one of those.
+    /// Every other status is rewindable, `MAX_RECOVERY_ATTEMPTS_EXCEEDED` included. Cancelling it
+    /// first makes it rewindable.
     WorkflowNotRewindable {
         /// The workflow named.
         workflow_id: String,
