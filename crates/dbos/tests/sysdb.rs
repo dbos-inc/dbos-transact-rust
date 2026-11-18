@@ -17121,23 +17121,6 @@ async fn an_unknown_status_reads_without_error() {
         "the wait for its result ended"
     );
 
-    let err = sys
-        .rewind_workflow("wf-newer", 0, &RewindOptions::default(), None)
-        .await
-        .expect_err("a workflow in an unknown status was rewound");
-    let Error::WorkflowNotRewindable { status, .. } = err else {
-        panic!("expected WorkflowNotRewindable, got {err:?}");
-    };
-    assert_eq!(status, "SOMETHING_NEWER");
-}
-
-/// **A send wakes the receivers suspended on its topics**, and nothing else: on a schema with
-/// `suspend_key`, a `SUSPENDED` destination waiting on the topic is made due at once, while one
-/// waiting on another topic, and a destination that is not suspended, keep their delay. A send
-/// with no topic wakes a receive waiting on the default topic.
-#[tokio::test]
-async fn a_send_wakes_the_receivers_suspended_on_its_topics() {
-    let (sys, db) = sysdb().await;
     let wait = std::time::Duration::from_millis(300);
     let deadline = Timestamp::now().checked_add(wait).unwrap();
     assert_eq!(
@@ -17166,6 +17149,23 @@ async fn a_send_wakes_the_receivers_suspended_on_its_topics() {
     .expect("the wait for every one of a set held on to it")
     .unwrap();
 
+    let err = sys
+        .rewind_workflow("wf-newer", 0, &RewindOptions::default(), None)
+        .await
+        .expect_err("a workflow in an unknown status was rewound");
+    let Error::WorkflowNotRewindable { status, .. } = err else {
+        panic!("expected WorkflowNotRewindable, got {err:?}");
+    };
+    assert_eq!(status, "SOMETHING_NEWER");
+}
+
+/// **A send wakes the receivers suspended on its topics**, and nothing else: on a schema with
+/// `suspend_key`, a `SUSPENDED` destination waiting on the topic is made due at once, while one
+/// waiting on another topic, and a destination that is not suspended, keep their delay. A send
+/// with no topic wakes a receive waiting on the default topic.
+#[tokio::test]
+async fn a_send_wakes_the_receivers_suspended_on_its_topics() {
+    let (sys, db) = sysdb().await;
     add_suspend_key(&db).await;
     const LATER: i64 = 4_000_000_000_000;
     for (id, status, key) in [
