@@ -685,6 +685,16 @@ pub async fn test_database() -> TestDatabase {
     shared_server().await.lease_migrated().await
 }
 
+/// A migrated database of its own, never pooled and never reset.
+///
+/// For a test that changes the DBOS schema, by adding a column a later migration would or by
+/// dropping an index. [`test_database`]'s reset empties tables and undoes nothing else, so a pooled
+/// database a test altered would reach the next test to lease it still altered. Built from the
+/// same baseline the pool's databases are, so it costs what one more pooled database does.
+pub async fn migrated_database() -> TestDatabase {
+    shared_server().await.create_migrated().await
+}
+
 /// A fresh, unmigrated database of its own, never pooled and never reset.
 ///
 /// For tests that need the schema *absent* or that leave a database unfit to hand to anyone

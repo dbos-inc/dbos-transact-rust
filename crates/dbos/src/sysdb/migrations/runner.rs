@@ -232,6 +232,29 @@ pub(crate) fn dialect_of(version: &str) -> Dialect {
     }
 }
 
+/// Whether `schema`'s `workflow_status` table has a column named `column`.
+///
+/// Asked of `pg_attribute` rather than `information_schema.columns`, which lists only the columns
+/// the current role holds some privilege on, so a role granted column by column could read a
+/// present column as absent. A schema or table that does not exist is not an error: `to_regclass`
+/// gives NULL, which matches no row. The schema is quoted with `%I`, so a mixed-case name finds
+/// its own table rather than its lower-cased namesake.
+pub(crate) async fn workflow_status_has_column(
+    pool: &PgPool,
+    schema: &str,
+    column: &str,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_attribute \
+         WHERE attrelid = to_regclass(format('%I.workflow_status', $1::text)) \
+           AND attname = $2 AND NOT attisdropped)",
+    )
+    .bind(schema)
+    .bind(column)
+    .fetch_one(pool)
+    .await
+}
+
 /// Creates the schema and the version table if they are absent.
 async fn ensure_schema(pool: &PgPool, schema: &str) -> Result<(), MigrateError> {
     let quoted = quote_identifier(schema);
@@ -661,5 +684,101 @@ mod tests {
         let pg = "PostgreSQL 16.3 on x86_64-pc-linux-gnu";
         assert!(crdb.to_lowercase().contains("cockroachdb"));
         assert!(!pg.to_lowercase().contains("cockroachdb"));
+    }
+
+    /// The column probe answers from the catalog: false, not an error, for a schema or table that
+    /// is not there; a mixed-case schema's own table, not its lower-cased namesake's; and a
+    /// dropped column as absent.
+    #[tokio::test]
+    async fn the_column_probe_reads_the_catalog() {
+        use super::workflow_status_has_column as has;
+        let db = dbos_test_support::raw_database().await;
+        let pool = db.pool().await;
+        let run = |sql: &'static str| {
+            let pool = pool.clone();
+            async move { sqlx::raw_sql(sql).execute(&pool).await.unwrap() }
+        };
+
+        assert!(
+            !has(&pool, "Probed", "suspend_key").await.unwrap(),
+            "no schema"
+        );
+        run(r#"CREATE SCHEMA "Probed""#).await;
+        assert!(
+            !has(&pool, "Probed", "suspend_key").await.unwrap(),
+            "no table"
+        );
+
+        run(r#"CREATE TABLE "Probed".workflow_status (workflow_uuid TEXT PRIMARY KEY)"#).await;
+        run("CREATE SCHEMA probed").await;
+        run("CREATE TABLE probed.workflow_status (workflow_uuid TEXT PRIMARY KEY, suspend_key TEXT)")
+            .await;
+        assert!(has(&pool, "Probed", "workflow_uuid").await.unwrap());
+        assert!(
+            !has(&pool, "Probed", "suspend_key").await.unwrap(),
+            "read the lower-cased schema's table"
+        );
+        assert!(has(&pool, "probed", "suspend_key").await.unwrap());
+
+        run(r#"ALTER TABLE "Probed".workflow_status ADD COLUMN suspend_key TEXT"#).await;
+        assert!(has(&pool, "Probed", "suspend_key").await.unwrap(), "added");
+        run(r#"ALTER TABLE "Probed".workflow_status DROP COLUMN suspend_key"#).await;
+        assert!(
+            !has(&pool, "Probed", "suspend_key").await.unwrap(),
+            "dropped"
+        );
+    }
+
+    /// The column probe sees a column the role holds no privilege on, which
+    /// `information_schema.columns` would hide. PostgreSQL only: it needs a role to switch to.
+    #[tokio::test]
+    async fn the_column_probe_sees_columns_without_privileges() {
+        use super::workflow_status_has_column as has;
+        let db = dbos_test_support::raw_database().await;
+        if db.backend() == dbos_test_support::Backend::Cockroach {
+            return;
+        }
+        let pool = db.pool().await;
+        let role = format!("probe_{}", uuid::Uuid::new_v4().simple());
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+            "CREATE SCHEMA unprivileged; \
+             CREATE TABLE unprivileged.workflow_status (workflow_uuid TEXT, suspend_key TEXT); \
+             CREATE ROLE {role}; \
+             GRANT USAGE ON SCHEMA unprivileged TO {role};"
+        )))
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        let as_role = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .after_connect({
+                let role = role.clone();
+                move |conn, _| {
+                    let role = role.clone();
+                    Box::pin(async move {
+                        sqlx::raw_sql(sqlx::AssertSqlSafe(format!("SET ROLE {role}")))
+                            .execute(conn)
+                            .await?;
+                        Ok(())
+                    })
+                }
+            })
+            .connect_with(db.options())
+            .await
+            .unwrap();
+        let listed: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM information_schema.columns \
+             WHERE table_schema = 'unprivileged' AND column_name = 'suspend_key')",
+        )
+        .fetch_one(&as_role)
+        .await
+        .unwrap();
+        assert!(
+            !listed,
+            "information_schema listed it, so this proves nothing"
+        );
+        assert!(has(&as_role, "unprivileged", "suspend_key").await.unwrap());
+        as_role.close().await;
     }
 }

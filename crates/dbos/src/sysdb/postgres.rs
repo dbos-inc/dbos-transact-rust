@@ -362,7 +362,23 @@ pub struct Settings<'a> {
     /// Bounds how many partition locks a sweep holds at once, and for how long. Set lower only to
     /// test batching with a handful of partitions.
     pub partition_batch_size: std::num::NonZeroUsize,
+    /// How long a handle that found no `suspend_key` column on `workflow_status` goes on with that
+    /// answer before asking the database again. Defaults to [`SUSPEND_KEY_RECHECK_INTERVAL`].
+    ///
+    /// The column arrives when an executor that suspends workflows migrates the shared schema
+    /// further than this build's own migrations go, which can happen while this handle runs. Until
+    /// it asks again, a send made here does not wake the receivers suspended on it, and the
+    /// timeout sweep does not see `SUSPENDED` rows. A column found present is never asked about
+    /// again, since no migration drops it. Set lower only to test the recheck.
+    pub suspend_key_recheck: Duration,
 }
+
+/// The default [`Settings::suspend_key_recheck`]: how stale a handle's "no `suspend_key`" may be.
+///
+/// Long enough that the catalog read is negligible beside the sends it decides for, and short
+/// enough that a receiver another executor suspends just after migrating waits at most this long
+/// past its message: the wake a send misses is one the suspending executor's own timeout covers.
+pub const SUSPEND_KEY_RECHECK_INTERVAL: Duration = Duration::from_secs(30);
 
 impl Default for Settings<'_> {
     /// The defaults.
@@ -379,6 +395,7 @@ impl Default for Settings<'_> {
             notification_coalesce: None,
             partition_sweep_cap: PARTITIONED_DEQUEUE_SWEEP_CAP,
             partition_batch_size: PARTITIONED_DEQUEUE_BATCH_SIZE,
+            suspend_key_recheck: SUSPEND_KEY_RECHECK_INTERVAL,
         }
     }
 }
@@ -537,10 +554,13 @@ pub struct PostgresSystemDatabase {
     /// receivers it is addressed to and the timeout sweep counts `SUSPENDED` rows; where it is not,
     /// no `SUSPENDED` row can exist, and neither statement may name the column or the status.
     ///
-    /// Asked once, like the dialect: set by [`connect`](Self::connect) after migrating, asked by
-    /// the first caller on a handle made by [`from_pool`](Self::from_pool). A schema migrated past
-    /// it after that is seen by the next handle, not this one.
-    suspend_key: tokio::sync::OnceCell<bool>,
+    /// Asked by [`connect`](Self::connect) after migrating, and by the first caller on a handle
+    /// made by [`from_pool`](Self::from_pool). "Present" is final; "absent" is asked again once it
+    /// is [`suspend_key_recheck`](Settings::suspend_key_recheck) old, since another executor may
+    /// migrate the schema while this handle runs. See [`has_suspend_key`](Self::has_suspend_key).
+    suspend_key: std::sync::Mutex<SuspendKeyProbe>,
+    /// See [`Settings::suspend_key_recheck`].
+    suspend_key_recheck: Duration,
     retry: RetryPolicy,
     /// See [`Settings::partition_sweep_cap`].
     partition_sweep_cap: u32,
@@ -644,11 +664,9 @@ impl PostgresSystemDatabase {
         // whether it is reported now or as a missing column on some later statement.
         //
         // The dialect is asked here once, for the migrations and for the handle, which keeps it.
-        // Whether the schema has `suspend_key` is asked once too, after migrating, so the answer
-        // describes the schema as this handle will read it.
         //
         // The runner has already retried what it could; whatever fails here is settled.
-        let (dialect, suspend_key) = async {
+        let dialect = async {
             let dialect = migrations::runner::detect_dialect(&pool).await?;
             if config.migrate {
                 migrations::runner::run_with(
@@ -661,8 +679,7 @@ impl PostgresSystemDatabase {
             } else {
                 migrations::runner::verify(&pool, config.settings.schema).await?;
             }
-            let suspend_key = ask_suspend_key(&pool, config.settings.schema).await?;
-            Ok::<_, migrations::runner::MigrateError>((dialect, suspend_key))
+            Ok::<_, migrations::runner::MigrateError>(dialect)
         }
         .await
         .map_err(|e| {
@@ -697,7 +714,8 @@ impl PostgresSystemDatabase {
             tables: Tables::new(config.settings.schema),
             schema: config.settings.schema.to_owned(),
             dialect: tokio::sync::OnceCell::new_with(Some(dialect)),
-            suspend_key: tokio::sync::OnceCell::new_with(Some(suspend_key)),
+            suspend_key: std::sync::Mutex::new(SuspendKeyProbe::Unasked),
+            suspend_key_recheck: config.settings.suspend_key_recheck,
             retry: config.settings.retry,
             partition_sweep_cap: config.settings.partition_sweep_cap,
             partition_batch_size: config.settings.partition_batch_size,
@@ -705,6 +723,10 @@ impl PostgresSystemDatabase {
             executor_id: config.settings.executor_id.map(str::to_owned),
             application_name: config.settings.application_name.map(str::to_owned),
         };
+
+        // Whether the schema has `suspend_key` is asked here too, after migrating, so the answer
+        // describes the schema as this handle will first read it, and a send never pays for it.
+        handle.has_suspend_key().await?;
 
         // The same flag that decided whether the database got its NOTIFY triggers decides whether
         // this process listens for them. A per-process flag deciding a shared schema is a problem
@@ -833,7 +855,8 @@ impl PostgresSystemDatabase {
             tables: Tables::new(settings.schema),
             schema: settings.schema.to_owned(),
             dialect: tokio::sync::OnceCell::new(),
-            suspend_key: tokio::sync::OnceCell::new(),
+            suspend_key: std::sync::Mutex::new(SuspendKeyProbe::Unasked),
+            suspend_key_recheck: settings.suspend_key_recheck,
             retry: settings.retry,
             partition_sweep_cap: settings.partition_sweep_cap,
             partition_batch_size: settings.partition_batch_size,
@@ -869,35 +892,78 @@ impl PostgresSystemDatabase {
             .copied()
     }
 
-    /// Whether `workflow_status` has the `suspend_key` column, asking only if
-    /// [`connect`](Self::connect) did not. Retried and remembered as [`dialect`](Self::dialect)
-    /// is. See the field for what depends on it.
+    /// Whether `workflow_status` has the `suspend_key` column. See the field for what depends on
+    /// it.
+    ///
+    /// Asked of the catalog rather than read off `dbos_migrations`, because the column is what
+    /// the statements that depend on it name, whatever number the schema records. The ask is
+    /// retried like any statement.
+    ///
+    /// - **Present is remembered for good.** No migration drops the column.
+    /// - **Absent is provisional**, kept for [`Settings::suspend_key_recheck`] and then asked
+    ///   again. One caller asks; the others go on with the old answer meanwhile, rather than every
+    ///   caller in the window asking at once. A recheck that fails keeps the old answer for
+    ///   another interval rather than failing the caller, which needed no column to proceed.
+    /// - **The first ask's failure is the caller's**, and is not remembered: there is no answer to
+    ///   fall back on, and the next caller asks again.
     async fn has_suspend_key(&self) -> Result<bool, Error> {
+        let rechecking = {
+            let mut probe = self
+                .suspend_key
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match *probe {
+                SuspendKeyProbe::Present => return Ok(true),
+                SuspendKeyProbe::Absent(at) if at.elapsed() < self.suspend_key_recheck => {
+                    return Ok(false);
+                }
+                SuspendKeyProbe::Absent(_) => {
+                    *probe = SuspendKeyProbe::Absent(std::time::Instant::now());
+                    true
+                }
+                SuspendKeyProbe::Unasked => false,
+            }
+        };
+
         let (pool, schema) = (&self.pool, self.schema.as_str());
-        self.suspend_key
-            .get_or_try_init(|| {
-                with_retry(&self.retry, "detect_suspend_key", move || async move {
-                    Ok(ask_suspend_key(pool, schema).await?)
-                })
-            })
-            .await
-            .copied()
+        let asked = with_retry(&self.retry, "detect_suspend_key", move || async move {
+            Ok(migrations::runner::workflow_status_has_column(pool, schema, "suspend_key").await?)
+        })
+        .await;
+        let present = match asked {
+            Ok(present) => present,
+            Err(error) if rechecking => {
+                tracing::warn!(%error, "rechecking for suspend_key failed; assuming it is absent");
+                return Ok(false);
+            }
+            Err(error) => return Err(error),
+        };
+
+        let mut probe = self
+            .suspend_key
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Never back from present, should a concurrent ask have found it first.
+        if present || matches!(*probe, SuspendKeyProbe::Present) {
+            *probe = SuspendKeyProbe::Present;
+            Ok(true)
+        } else {
+            *probe = SuspendKeyProbe::Absent(std::time::Instant::now());
+            Ok(false)
+        }
     }
 }
 
-/// Whether `schema`'s `workflow_status` table has the `suspend_key` column.
-///
-/// Asked of the catalog rather than read off `dbos_migrations`, because the column is what the
-/// statements that depend on it name, whatever number the schema records.
-async fn ask_suspend_key(pool: &PgPool, schema: &str) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM information_schema.columns \
-         WHERE table_schema = $1 AND table_name = 'workflow_status' \
-           AND column_name = 'suspend_key')",
-    )
-    .bind(schema)
-    .fetch_one(pool)
-    .await
+/// What a handle knows of whether `workflow_status` has `suspend_key`. See
+/// [`PostgresSystemDatabase::has_suspend_key`].
+#[derive(Debug, Clone, Copy)]
+enum SuspendKeyProbe {
+    /// Not asked yet, or the first ask failed.
+    Unasked,
+    /// Absent when last asked, at this instant.
+    Absent(std::time::Instant),
+    /// Present, for good.
+    Present,
 }
 
 /// A claim lock's name: its parts as a compact JSON array.
@@ -2211,7 +2277,14 @@ fn timed_out_set_sql() -> String {
 /// `suspend_key` and, from shared migration 128, an index that covers `SUSPENDED` as well, with
 /// 122's dropped at 129. Naming `SUSPENDED` against 122's index would leave its predicate
 /// unprovable, and leaving it out against 128's would never time out a suspended workflow. So
-/// `suspend_key` says which: where it is absent, no `SUSPENDED` row can exist to miss.
+/// `suspend_key` says which: where it is absent, no `SUSPENDED` row can exist to miss. A handle
+/// that has not yet seen a column added since it last asked misses those rows until it asks
+/// again; see [`Settings::suspend_key_recheck`].
+///
+/// **The column and the index arrive two migrations apart**: `suspend_key` at 126, the index
+/// covering `SUSPENDED` at 128. On a schema at 126 or 127 this names `SUSPENDED` with only 122's
+/// index in place, whose predicate it cannot prove, so the sweep may scan the table. A schema is
+/// at 126 or 127 only while another executor is migrating it, so the scan lasts no longer.
 fn timed_out_where_sql(suspend_key: bool) -> String {
     let statuses = if suspend_key {
         UNSETTLED
@@ -9569,7 +9642,8 @@ mod tests {
     /// also covers `SUSPENDED` (128), and the drop of 122's (129), through that index.
     #[tokio::test]
     async fn the_timeout_sweep_plans_through_the_deadline_index() {
-        let db = dbos_test_support::test_database().await;
+        // Of its own, since it alters the schema, which a pooled database would keep.
+        let db = dbos_test_support::migrated_database().await;
         if db.backend() == dbos_test_support::Backend::Cockroach {
             return; // CockroachDB's plans have another shape and no generic-plan setting.
         }

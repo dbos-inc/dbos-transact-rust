@@ -16947,11 +16947,24 @@ async fn a_hand_off_waits_for_an_owner_checked_write_to_commit() {
 // `delay_until_epoch_ms`.
 
 /// Adds `suspend_key` as shared migration 126 does, for a schema migrated past this build's own.
-async fn add_suspend_key(db: &support::TestDatabase) {
+///
+/// Only on a database of the test's own: a pooled one would keep the column for the next test.
+async fn add_suspend_key(pool: &sqlx::PgPool) {
     sqlx::query(r#"ALTER TABLE "dbos"."workflow_status" ADD COLUMN suspend_key TEXT DEFAULT NULL"#)
-        .execute(&db.pool().await)
+        .execute(pool)
         .await
         .unwrap();
+}
+
+/// [`sysdb`] on a database of its own, with `suspend_key` added before the handle first asks.
+async fn sysdb_with_suspend_key() -> (PostgresSystemDatabase, support::TestDatabase) {
+    let db = support::migrated_database().await;
+    let pool = db.pool().await;
+    add_suspend_key(&pool).await;
+    (
+        PostgresSystemDatabase::from_pool(pool, &Settings::default()),
+        db,
+    )
 }
 
 /// Starts `id` and then sets its row to `status` by hand, with `delay_until_epoch_ms` set to
@@ -17058,8 +17071,7 @@ async fn a_suspended_workflow_is_in_flight() {
 /// **A suspended workflow times out at its deadline**, on a schema that can hold one.
 #[tokio::test]
 async fn a_suspended_workflow_is_swept_at_its_deadline() {
-    let (sys, db) = sysdb().await;
-    add_suspend_key(&db).await;
+    let (sys, db) = sysdb_with_suspend_key().await;
     sys.init_workflow(
         &NewWorkflow {
             deadline: Some(Timestamp::from_epoch_ms(1_000)),
@@ -17165,8 +17177,7 @@ async fn an_unknown_status_reads_without_error() {
 /// with no topic wakes a receive waiting on the default topic.
 #[tokio::test]
 async fn a_send_wakes_the_receivers_suspended_on_its_topics() {
-    let (sys, db) = sysdb().await;
-    add_suspend_key(&db).await;
+    let (sys, db) = sysdb_with_suspend_key().await;
     const LATER: i64 = 4_000_000_000_000;
     for (id, status, key) in [
         ("wf-waiting", "SUSPENDED", "approvals"),
@@ -17236,6 +17247,103 @@ async fn a_send_wakes_the_receivers_suspended_on_its_topics() {
         delay_until(&db, "wf-untopicked").await,
         Some(0),
         "a send with no topic did not wake a receive on the default topic"
+    );
+}
+
+/// Sets `id` to `SUSPENDED` waiting on `key`, with its delay at `delay_until`, on a schema that has
+/// `suspend_key`. Starts it first if it does not exist.
+async fn suspend(
+    sys: &PostgresSystemDatabase,
+    db: &support::TestDatabase,
+    id: &str,
+    key: &str,
+    delay_until: i64,
+) {
+    start_and_set_status(sys, db, id, "SUSPENDED", delay_until).await;
+    sqlx::query(r#"UPDATE "dbos"."workflow_status" SET suspend_key = $2 WHERE workflow_uuid = $1"#)
+        .bind(id)
+        .bind(key)
+        .execute(&db.pool().await)
+        .await
+        .unwrap();
+}
+
+/// A message to `destination_id` on `approvals`.
+fn approval(destination_id: &str) -> Message<'_> {
+    Message {
+        destination_id,
+        topic: Some("approvals"),
+        message: "\"yes\"",
+        idempotency_key: None,
+    }
+}
+
+/// **A handle that found no `suspend_key` asks again once its answer is old enough**, so one that
+/// was running when another executor migrated the schema starts waking receivers without being
+/// restarted. A handle whose answer is still fresh goes on without the column until it is not.
+#[tokio::test]
+async fn a_handle_rechecks_for_suspend_key_after_its_interval() {
+    let db = support::migrated_database().await;
+    let pool = db.pool().await;
+    let handle = |recheck| {
+        PostgresSystemDatabase::from_pool(
+            pool.clone(),
+            &Settings {
+                suspend_key_recheck: recheck,
+                ..Settings::default()
+            },
+        )
+    };
+    let quick = handle(std::time::Duration::from_millis(200));
+    let slow = handle(std::time::Duration::from_secs(3600));
+    const LATER: i64 = 4_000_000_000_000;
+    start_and_set_status(&quick, &db, "wf-waiting", "SUSPENDED", LATER).await;
+    // Each handle asks on its first send, before the column exists.
+    for sys in [&quick, &slow] {
+        sys.send_message(
+            &approval("wf-waiting"),
+            Some(PORTABLE_JSON),
+            None,
+            false,
+            None,
+        )
+        .await
+        .unwrap();
+    }
+    assert_eq!(delay_until(&db, "wf-waiting").await, Some(LATER));
+
+    add_suspend_key(&pool).await;
+    suspend(&quick, &db, "wf-waiting", "approvals", LATER).await;
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+
+    slow.send_message(
+        &approval("wf-waiting"),
+        Some(PORTABLE_JSON),
+        None,
+        false,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        delay_until(&db, "wf-waiting").await,
+        Some(LATER),
+        "a handle asked again before its interval"
+    );
+    quick
+        .send_message(
+            &approval("wf-waiting"),
+            Some(PORTABLE_JSON),
+            None,
+            false,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        delay_until(&db, "wf-waiting").await,
+        Some(0),
+        "a handle past its interval did not ask again"
     );
 }
 
