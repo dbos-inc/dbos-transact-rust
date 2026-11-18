@@ -5226,7 +5226,7 @@ impl SystemDatabase for PostgresSystemDatabase {
                     // the history this would delete. `MAX_RECOVERY_ATTEMPTS_EXCEEDED` is not
                     // active and passes, deliberately — see the trait method.
                     let status = WorkflowStatus::parse(&status);
-                    if status.is_active() || matches!(status, WorkflowStatus::Unknown(_)) {
+                    if status.may_be_in_flight() {
                         return Err(Error::WorkflowNotRewindable {
                             workflow_id: workflow_id.to_owned(),
                             status: status.as_str().to_owned(),
@@ -6545,8 +6545,9 @@ impl SystemDatabase for PostgresSystemDatabase {
                 return Ok(AwaitedStream::Ended);
             }
             // A `DELAYED` producer has not started, and will write when it does; a parked one will
-            // not write unless someone resumes it.
-            if !read.status.is_active() {
+            // not write unless someone resumes it. One in a status this build does not know may
+            // still be writing, so it is waited on as a running one is.
+            if !read.status.may_be_in_flight() {
                 final_look = true;
                 continue;
             }
@@ -8935,9 +8936,9 @@ impl PostgresSystemDatabase {
             }
 
             // **Wakes the receivers another executor suspended waiting on these messages**, in the
-            // message's transaction, so a receiver is never left parked behind a message that
+            // message's transaction, so a receiver is never left suspended behind a message that
             // has committed. The protocol every SDK that suspends a workflow follows: a receive
-            // waiting on a topic parks its workflow as `SUSPENDED` with the topic in
+            // waiting on a topic suspends its workflow as `SUSPENDED` with the topic in
             // `suspend_key` and its timeout in `delay_until_epoch_ms`, and a sender sets that to 0,
             // which makes the workflow due for the suspending executor to run again.
             //

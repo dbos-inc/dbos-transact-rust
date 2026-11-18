@@ -493,7 +493,7 @@ pub trait SystemDatabase: Send + Sync {
     /// The workflow-timeout sweep, which every executor of an application runs. It matches on each
     /// row's own deadline, whoever owns the row and whichever unsettled status it is in, so a
     /// workflow nobody is running still times out: an `ENQUEUED` or `DELAYED` one no worker has
-    /// claimed, a `SUSPENDED` one another executor parked, or a `PENDING` one whose executor
+    /// claimed, a `SUSPENDED` one another executor suspended, or a `PENDING` one whose executor
     /// died. Scoped to this application's rows and unclaimed ones, like the other sweeps.
     /// `SUSPENDED` rows are swept only on a schema that has `suspend_key`, the only kind that can
     /// hold one.

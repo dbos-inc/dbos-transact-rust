@@ -280,7 +280,7 @@ pub enum WorkflowStatus {
     Enqueued,
     /// On a queue but not yet eligible, because a delay or a debounce holds it back.
     Delayed,
-    /// Parked by an executor that suspends workflows while they wait, rather than holding them
+    /// Suspended by an executor that releases workflows while they wait, rather than holding them
     /// in memory: a receive waiting on a message, or a durable sleep. Still in flight; a message
     /// or the end of the wait makes it due, and an executor runs it again from where it was.
     ///
@@ -298,12 +298,23 @@ pub enum WorkflowStatus {
     /// A status this build does not know, as stored.
     ///
     /// Neither [active](Self::is_active) nor [terminal](Self::is_terminal): nothing here can say
-    /// what it means, so nothing here acts on it as if it knew. A wait for the workflow's result
-    /// goes on waiting, and a rewind refuses it.
+    /// what it means, so nothing here acts on it as if it knew. Where that matters, it is read
+    /// one of two ways, and the split is deliberate:
     ///
-    /// Never holds a known spelling: [`parse`](Self::parse) maps those to their own variants,
-    /// and a value built by hand with one compares unequal to the variant it spells.
-    Unknown(String),
+    /// - **As possibly still running** ([`may_be_in_flight`](Self::may_be_in_flight)) wherever
+    ///   treating a running workflow as stopped would do harm. A rewind refuses it, since its own
+    ///   execution may be replaying from the history a rewind deletes, and a stream read goes on
+    ///   waiting for its producer rather than reporting the stream ended.
+    /// - **As settled** by a wait for the first or for all of a set of workflows, which waits for
+    ///   statuses to leave `PENDING`, `ENQUEUED`, `DELAYED` and `SUSPENDED`. A member in a status
+    ///   nothing here can wait out would otherwise hold the whole set open for good, and the
+    ///   caller can still ask for that member's result.
+    ///
+    /// A wait for one workflow's result goes on waiting: there is no outcome here to read.
+    ///
+    /// Never holds a known spelling: only [`parse`](Self::parse) builds an [`UnknownStatus`],
+    /// and it maps every known spelling to its own variant.
+    Unknown(UnknownStatus),
 }
 
 impl WorkflowStatus {
@@ -318,7 +329,7 @@ impl WorkflowStatus {
             WorkflowStatus::Error => "ERROR",
             WorkflowStatus::Cancelled => "CANCELLED",
             WorkflowStatus::MaxRecoveryAttemptsExceeded => "MAX_RECOVERY_ATTEMPTS_EXCEEDED",
-            WorkflowStatus::Unknown(status) => status,
+            WorkflowStatus::Unknown(status) => status.as_str(),
         }
     }
 
@@ -338,7 +349,7 @@ impl WorkflowStatus {
             "ERROR" => WorkflowStatus::Error,
             "CANCELLED" => WorkflowStatus::Cancelled,
             "MAX_RECOVERY_ATTEMPTS_EXCEEDED" => WorkflowStatus::MaxRecoveryAttemptsExceeded,
-            other => WorkflowStatus::Unknown(other.to_owned()),
+            other => WorkflowStatus::Unknown(UnknownStatus(other.to_owned())),
         }
     }
 
@@ -365,6 +376,35 @@ impl WorkflowStatus {
                 | WorkflowStatus::Delayed
                 | WorkflowStatus::Suspended
         )
+    }
+
+    /// Whether the workflow may still be running or due to run: [active](Self::is_active), or
+    /// [`Unknown`](Self::Unknown), which nothing here can say is not.
+    ///
+    /// For decisions that would do harm if they took a running workflow for a stopped one. A wait
+    /// for the first or for all of a set does not use it; see [`Unknown`](Self::Unknown).
+    pub fn may_be_in_flight(&self) -> bool {
+        self.is_active() || matches!(self, WorkflowStatus::Unknown(_))
+    }
+}
+
+/// The payload of [`WorkflowStatus::Unknown`]: a stored status this build does not know, kept as
+/// it was spelled.
+///
+/// Only [`WorkflowStatus::parse`] makes one, so it never holds a spelling of a known status.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct UnknownStatus(String);
+
+impl UnknownStatus {
+    /// The stored spelling.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for UnknownStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
     }
 }
 
@@ -1365,19 +1405,31 @@ mod tests {
     #[test]
     fn an_unrecognised_status_parses_as_unknown() {
         let newer = WorkflowStatus::parse("SOMETHING_NEWER");
-        assert_eq!(newer, WorkflowStatus::Unknown("SOMETHING_NEWER".to_owned()));
+        let WorkflowStatus::Unknown(unknown) = &newer else {
+            panic!("expected Unknown, got {newer:?}");
+        };
+        assert_eq!(unknown.as_str(), "SOMETHING_NEWER");
         assert_eq!(
             newer.as_str(),
             "SOMETHING_NEWER",
             "the stored spelling is kept"
         );
-        assert_eq!(
-            WorkflowStatus::parse("pending"),
-            WorkflowStatus::Unknown("pending".to_owned()),
+        assert!(
+            matches!(WorkflowStatus::parse("pending"), WorkflowStatus::Unknown(_)),
             "matching is exact"
         );
         assert!(!newer.is_active());
         assert!(!newer.is_terminal());
+    }
+
+    /// Unknown reads as possibly in flight, beside the four active statuses; nothing else does.
+    #[test]
+    fn may_be_in_flight_is_active_or_unknown() {
+        assert!(WorkflowStatus::Suspended.may_be_in_flight());
+        assert!(WorkflowStatus::Pending.may_be_in_flight());
+        assert!(WorkflowStatus::parse("SOMETHING_NEWER").may_be_in_flight());
+        assert!(!WorkflowStatus::Cancelled.may_be_in_flight());
+        assert!(!WorkflowStatus::MaxRecoveryAttemptsExceeded.may_be_in_flight());
     }
 
     /// A status round-trips through serde as its stored spelling, so a checkpointed listing reads
@@ -1387,7 +1439,7 @@ mod tests {
         for status in [
             WorkflowStatus::Suspended,
             WorkflowStatus::MaxRecoveryAttemptsExceeded,
-            WorkflowStatus::Unknown("SOMETHING_NEWER".to_owned()),
+            WorkflowStatus::parse("SOMETHING_NEWER"),
         ] {
             let json = serde_json::to_string(&status).unwrap();
             assert_eq!(json, format!("\"{}\"", status.as_str()));

@@ -16997,30 +16997,30 @@ async fn delay_until(db: &support::TestDatabase, id: &str) -> Option<i64> {
 async fn a_suspended_workflow_is_in_flight() {
     use dbos::sysdb::types::WorkflowFilter as F;
     let (sys, db) = sysdb().await;
-    start_and_set_status(&sys, &db, "wf-parked", "SUSPENDED", i64::MAX).await;
+    start_and_set_status(&sys, &db, "wf-suspended", "SUSPENDED", i64::MAX).await;
     sqlx::query(
         r#"UPDATE "dbos"."workflow_status" SET queue_name = 'orders'
-           WHERE workflow_uuid = 'wf-parked'"#,
+           WHERE workflow_uuid = 'wf-suspended'"#,
     )
     .execute(&db.pool().await)
     .await
     .unwrap();
 
-    let row = sys.get_workflow("wf-parked").await.unwrap().unwrap();
+    let row = sys.get_workflow("wf-suspended").await.unwrap().unwrap();
     assert_eq!(row.status, WorkflowStatus::Suspended);
     assert!(row.status.is_active());
 
-    assert_eq!(ids(&sys, &F::default()).await, ["wf-parked"]);
+    assert_eq!(ids(&sys, &F::default()).await, ["wf-suspended"]);
     let queued = F {
         queues_only: true,
         ..F::default()
     };
-    assert_eq!(ids(&sys, &queued).await, ["wf-parked"], "live work");
+    assert_eq!(ids(&sys, &queued).await, ["wf-suspended"], "live work");
 
     assert!(
         tokio::time::timeout(
             BRIEFLY,
-            sys.await_workflow_result("wf-parked", BRISK_POLL, true)
+            sys.await_workflow_result("wf-suspended", BRISK_POLL, true)
         )
         .await
         .is_err(),
@@ -17029,21 +17029,24 @@ async fn a_suspended_workflow_is_in_flight() {
     assert!(
         tokio::time::timeout(
             BRIEFLY,
-            sys.await_first_workflow_id(&["wf-parked"], BRISK_POLL)
+            sys.await_first_workflow_id(&["wf-suspended"], BRISK_POLL)
         )
         .await
         .is_err(),
         "the wait for the first of a set ended"
     );
     assert!(
-        tokio::time::timeout(BRIEFLY, sys.await_workflow_ids(&["wf-parked"], BRISK_POLL))
-            .await
-            .is_err(),
+        tokio::time::timeout(
+            BRIEFLY,
+            sys.await_workflow_ids(&["wf-suspended"], BRISK_POLL)
+        )
+        .await
+        .is_err(),
         "the wait for every one of a set ended"
     );
 
     let err = sys
-        .rewind_workflow("wf-parked", 0, &RewindOptions::default(), None)
+        .rewind_workflow("wf-suspended", 0, &RewindOptions::default(), None)
         .await
         .expect_err("a suspended workflow was rewound");
     let Error::WorkflowNotRewindable { status, .. } = err else {
@@ -17085,15 +17088,16 @@ async fn a_suspended_workflow_is_swept_at_its_deadline() {
 }
 
 /// **A status this build does not know reads without error**, keeping its spelling. A listing that
-/// meets it still lists, a wait for the workflow's result goes on waiting rather than failing, and
-/// a rewind refuses it, since nothing here can say it is not in flight.
+/// meets it still lists, a wait for the workflow's result goes on waiting rather than failing, a
+/// stream read goes on waiting for it to write, and a rewind refuses it, since nothing here can say
+/// it is not in flight. A wait for the first or for all of a set counts it as settled.
 #[tokio::test]
 async fn an_unknown_status_reads_without_error() {
     use dbos::sysdb::types::WorkflowFilter as F;
     let (sys, db) = sysdb().await;
     start_and_set_status(&sys, &db, "wf-newer", "SOMETHING_NEWER", 0).await;
 
-    let unknown = WorkflowStatus::Unknown("SOMETHING_NEWER".to_owned());
+    let unknown = WorkflowStatus::parse("SOMETHING_NEWER");
     let row = sys.get_workflow("wf-newer").await.unwrap().unwrap();
     assert_eq!(row.status, unknown);
     assert_eq!(ids(&sys, &F::default()).await, ["wf-newer"]);
@@ -17134,6 +17138,34 @@ async fn an_unknown_status_reads_without_error() {
 #[tokio::test]
 async fn a_send_wakes_the_receivers_suspended_on_its_topics() {
     let (sys, db) = sysdb().await;
+    let wait = std::time::Duration::from_millis(300);
+    let deadline = Timestamp::now().checked_add(wait).unwrap();
+    assert_eq!(
+        sys.await_stream_values("wf-newer", "progress", 0, 10, Some(deadline), BRISK_POLL)
+            .await
+            .unwrap(),
+        AwaitedStream::TimedOut,
+        "the stream read took the producer for stopped"
+    );
+
+    assert_eq!(
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            sys.await_first_workflow_id(&["wf-newer"], BRISK_POLL)
+        )
+        .await
+        .expect("the wait for the first of a set held on to it")
+        .unwrap(),
+        "wf-newer"
+    );
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        sys.await_workflow_ids(&["wf-newer"], BRISK_POLL),
+    )
+    .await
+    .expect("the wait for every one of a set held on to it")
+    .unwrap();
+
     add_suspend_key(&db).await;
     const LATER: i64 = 4_000_000_000_000;
     for (id, status, key) in [
