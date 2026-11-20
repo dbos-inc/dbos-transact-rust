@@ -772,11 +772,10 @@ pub trait SystemDatabase: Send + Sync {
     /// and [`Error::RewindInterrupted`] if its status changed while the rewind ran. Each writes
     /// nothing: the whole rewind is one transaction.
     ///
-    /// **`MAX_RECOVERY_ATTEMPTS_EXCEEDED` is rewindable**, though
-    /// [`WorkflowStatus::is_terminal`](types::WorkflowStatus::is_terminal) does not count it as
-    /// finished. Re-running a workflow that kept dying is one of the things a rewind is for, and
-    /// the line drawn here is the one a wait draws: the refused statuses are the ones a workflow
-    /// result is still waited for in.
+    /// **`MAX_RECOVERY_ATTEMPTS_EXCEEDED` is rewindable**, because it is not
+    /// [active](types::WorkflowStatus::is_active). Re-running a workflow that kept dying is one of
+    /// the things a rewind is for, and the line drawn here is the one a wait draws: the refused
+    /// statuses are the ones a workflow result is still waited for in.
     ///
     /// `caller` names the workflow step this runs as, when a workflow is doing it. Given one, the
     /// rewind and its step checkpoint **commit together**, so a recovered caller replays the step

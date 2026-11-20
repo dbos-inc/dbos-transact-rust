@@ -327,27 +327,10 @@ impl WorkflowStatus {
         })
     }
 
-    /// Whether the workflow has finished and will not run again.
-    pub fn is_terminal(self) -> bool {
-        // Exhaustive, with no wildcard, so that a new status does not compile until it is
-        // classified here.
-        match self {
-            WorkflowStatus::Success | WorkflowStatus::Error | WorkflowStatus::Cancelled => true,
-            WorkflowStatus::Pending
-            | WorkflowStatus::Enqueued
-            | WorkflowStatus::Delayed
-            | WorkflowStatus::Suspended
-            | WorkflowStatus::MaxRecoveryAttemptsExceeded => false,
-        }
-    }
-
     /// Whether the workflow is running or will run without anyone acting on it: `PENDING`,
     /// `ENQUEUED`, `DELAYED` until its delay elapses, or `SUSPENDED` until what it waits on
-    /// arrives.
-    ///
-    /// **Not the complement of [`is_terminal`](Self::is_terminal).**
-    /// `MAX_RECOVERY_ATTEMPTS_EXCEEDED` is neither: it is parked rather than finished, and runs
-    /// again only if someone resumes it.
+    /// arrives. `MAX_RECOVERY_ATTEMPTS_EXCEEDED` is not active: it runs again only if someone
+    /// resumes it.
     pub fn is_active(self) -> bool {
         // Exhaustive, with no wildcard, so that a new status does not compile until it is
         // classified here. [`ACTIVE`](Self::ACTIVE) lists the same set, and a test holds the two
@@ -1406,19 +1389,6 @@ mod tests {
         let active: Vec<_> = every.into_iter().filter(|s| s.is_active()).collect();
         assert_eq!(active, WorkflowStatus::ACTIVE);
     }
-
-    #[test]
-    fn terminal_states_are_the_three_that_stop_execution() {
-        assert!(WorkflowStatus::Success.is_terminal());
-        assert!(WorkflowStatus::Error.is_terminal());
-        assert!(WorkflowStatus::Cancelled.is_terminal());
-        assert!(!WorkflowStatus::Pending.is_terminal());
-        assert!(!WorkflowStatus::Enqueued.is_terminal());
-        assert!(!WorkflowStatus::Delayed.is_terminal());
-        assert!(!WorkflowStatus::Suspended.is_terminal());
-        // Parked rather than finished: it can still be resumed.
-        assert!(!WorkflowStatus::MaxRecoveryAttemptsExceeded.is_terminal());
-    }
 }
 
 /// Which applications' rows a query covers.
@@ -1712,10 +1682,9 @@ impl<'a> Outcome<'a> {
 /// be mistaken for the *awaiting* one having been cancelled. The same distinction is why the
 /// variants below are values — see the second bullet.
 ///
-/// Not named for terminality, because one variant is not terminal:
-/// [`WorkflowStatus::is_terminal`] is deliberately false for
+/// Not named for terminality, because one variant is not finished:
 /// [`MaxRecoveryAttemptsExceeded`](WorkflowStatus::MaxRecoveryAttemptsExceeded), which
-/// [`Parked`](Self::Parked) is. It ends a *wait* without ending the workflow, since the workflow can
+/// [`Parked`](Self::Parked) is, ends a *wait* without ending the workflow, since the workflow can
 /// still be resumed.
 ///
 /// **All four come back as values, including the two that are failures.** Two reasons, and the
