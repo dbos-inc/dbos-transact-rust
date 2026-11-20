@@ -333,10 +333,16 @@ impl WorkflowStatus {
 
     /// Whether the workflow has finished and will not run again.
     pub fn is_terminal(self) -> bool {
-        matches!(
-            self,
-            WorkflowStatus::Success | WorkflowStatus::Error | WorkflowStatus::Cancelled
-        )
+        // Exhaustive, with no wildcard, so that a new status does not compile until it is
+        // classified here.
+        match self {
+            WorkflowStatus::Success | WorkflowStatus::Error | WorkflowStatus::Cancelled => true,
+            WorkflowStatus::Pending
+            | WorkflowStatus::Enqueued
+            | WorkflowStatus::Delayed
+            | WorkflowStatus::Suspended
+            | WorkflowStatus::MaxRecoveryAttemptsExceeded => false,
+        }
     }
 
     /// Whether the workflow is running or will run without anyone acting on it: `PENDING`,
@@ -347,14 +353,29 @@ impl WorkflowStatus {
     /// `MAX_RECOVERY_ATTEMPTS_EXCEEDED` is neither: it is parked rather than finished, and runs
     /// again only if someone resumes it.
     pub fn is_active(self) -> bool {
-        matches!(
-            self,
+        // Exhaustive, with no wildcard, so that a new status does not compile until it is
+        // classified here. [`ACTIVE`](Self::ACTIVE) lists the same set, and a test holds the two
+        // together.
+        match self {
             WorkflowStatus::Pending
-                | WorkflowStatus::Enqueued
-                | WorkflowStatus::Delayed
-                | WorkflowStatus::Suspended
-        )
+            | WorkflowStatus::Enqueued
+            | WorkflowStatus::Delayed
+            | WorkflowStatus::Suspended => true,
+            WorkflowStatus::Success
+            | WorkflowStatus::Error
+            | WorkflowStatus::Cancelled
+            | WorkflowStatus::MaxRecoveryAttemptsExceeded => false,
+        }
     }
+
+    /// Every status [`is_active`](Self::is_active) holds for, in declaration order: the statuses
+    /// a workflow is in flight at, for a listing filter that wants only those.
+    pub const ACTIVE: [WorkflowStatus; 4] = [
+        WorkflowStatus::Pending,
+        WorkflowStatus::Enqueued,
+        WorkflowStatus::Delayed,
+        WorkflowStatus::Suspended,
+    ];
 }
 
 impl fmt::Display for WorkflowStatus {
@@ -1370,6 +1391,24 @@ mod tests {
         assert!(WorkflowStatus::Suspended.is_active());
         assert!(!WorkflowStatus::Success.is_active());
         assert!(!WorkflowStatus::MaxRecoveryAttemptsExceeded.is_active());
+    }
+
+    /// `ACTIVE` lists exactly the statuses `is_active` holds for, so neither can gain a status
+    /// the other lacks.
+    #[test]
+    fn the_active_list_is_what_is_active_holds_for() {
+        let every = [
+            WorkflowStatus::Pending,
+            WorkflowStatus::Enqueued,
+            WorkflowStatus::Delayed,
+            WorkflowStatus::Suspended,
+            WorkflowStatus::Success,
+            WorkflowStatus::Error,
+            WorkflowStatus::Cancelled,
+            WorkflowStatus::MaxRecoveryAttemptsExceeded,
+        ];
+        let active: Vec<_> = every.into_iter().filter(|s| s.is_active()).collect();
+        assert_eq!(active, WorkflowStatus::ACTIVE);
     }
 
     #[test]

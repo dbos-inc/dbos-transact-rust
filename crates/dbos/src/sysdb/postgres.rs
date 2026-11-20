@@ -2352,8 +2352,9 @@ fn timed_out_sweep_sql(workflow_table: &str, suspend_key: bool) -> String {
 
 /// The four statuses that mean a workflow has not finished doing anything yet.
 ///
-/// The SQL spelling of [`WorkflowStatus::is_active`](super::types::WorkflowStatus::is_active):
-/// the two must list the same statuses.
+/// The SQL spelling of [`WorkflowStatus::ACTIVE`](super::types::WorkflowStatus::ACTIVE), and so
+/// of [`is_active`](super::types::WorkflowStatus::is_active); a test holds them to the same
+/// statuses.
 ///
 /// Spelled into the SQL rather than bound, because these are this crate's own enum rendered by
 /// [`WorkflowStatus::as_str`](super::types::WorkflowStatus::as_str) and never a caller's string —
@@ -9119,7 +9120,7 @@ impl PostgresSystemDatabase {
 mod tests {
     use super::{
         AssertSqlSafe, NOW_MS_SQL, PgSeverity, PollingConcurrency, PostgresSystemDatabase,
-        RetryPolicy, Settings, SuspendKeyProbe, classify_sqlstate, is_transport_failure,
+        RetryPolicy, Settings, SuspendKeyProbe, UNSETTLED, classify_sqlstate, is_transport_failure,
         latest_version_sql, lock_name, partition_claim_lock_id, partition_claim_queue_id,
         queue_claim_lock_key, split_database, step_listing_query, timed_out_sweep_sql, with_retry,
     };
@@ -9130,6 +9131,17 @@ mod tests {
     use crate::sysdb::{BackendError, BackendErrorKind, Error, SystemDatabase};
     use std::sync::atomic::{AtomicU32, Ordering};
     use tokio::sync::Semaphore;
+
+    /// The waits' SQL list of in-flight statuses is the enum's, so a status added to one is not
+    /// missing from the other.
+    #[test]
+    fn the_unsettled_sql_names_the_active_statuses() {
+        let spelled: Vec<String> = WorkflowStatus::ACTIVE
+            .iter()
+            .map(|status| format!("'{}'", status.as_str()))
+            .collect();
+        assert_eq!(UNSETTLED, spelled.join(", "));
+    }
 
     /// Only the two codes that mean "rolled back so a peer could commit" are conflicts. The rest
     /// of class 40 is refused like any other error: `40002` failed a constraint at commit, and
