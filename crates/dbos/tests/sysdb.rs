@@ -17258,7 +17258,7 @@ async fn a_handle_rechecks_for_suspend_key_after_its_interval() {
         PostgresSystemDatabase::from_pool(
             pool.clone(),
             &Settings {
-                suspend_key_recheck: recheck,
+                suspend_key_recheck_interval: recheck,
                 ..Settings::default()
             },
         )
@@ -17487,6 +17487,40 @@ async fn cancel_resume_and_rewind_clear_suspend_key() {
         suspend_key(&db, "wf-source-fork").await,
         None,
         "the fork inherited it"
+    );
+}
+
+/// **A run's own timeout cancel clears `suspend_key`**, as the sweep's does: the run that a send
+/// woke is the one still holding the key its receive waited on.
+#[tokio::test]
+async fn a_timeout_cancel_clears_suspend_key() {
+    let (sys, db) = sysdb_with_suspend_key().await;
+    sys.init_workflow(
+        &NewWorkflow {
+            deadline: Some(Timestamp::from_epoch_ms(1_000)),
+            ..workflow("wf-expired")
+        },
+        None,
+        WorkflowIdReusePolicy::ReturnExisting,
+    )
+    .await
+    .unwrap();
+    sqlx::query(
+        r#"UPDATE "dbos"."workflow_status" SET suspend_key = 'approvals'
+           WHERE workflow_uuid = 'wf-expired'"#,
+    )
+    .execute(&db.pool().await)
+    .await
+    .unwrap();
+    let owner = owner_token(&sys, "wf-expired").await;
+
+    assert!(sys.cancel_if_timed_out("wf-expired", &owner).await.unwrap());
+    let row = sys.get_workflow("wf-expired").await.unwrap().unwrap();
+    assert_eq!(row.status, WorkflowStatus::Cancelled);
+    assert_eq!(
+        suspend_key(&db, "wf-expired").await,
+        None,
+        "the key was kept"
     );
 }
 

@@ -369,11 +369,19 @@ pub struct Settings<'a> {
     /// further than this build's own migrations go, which can happen while this handle runs. Until
     /// it asks again, a send made here does not wake the receivers suspended on it, and the
     /// timeout sweep does not see `SUSPENDED` rows. A column found present is never asked about
-    /// again, since no migration drops it. Set lower only to test the recheck.
-    pub suspend_key_recheck: Duration,
+    /// again, since no migration drops it.
+    ///
+    /// `Duration::ZERO` is allowed and means no answer of "absent" is reused: every call that
+    /// depends on the column asks the catalog again until it is found.
+    //
+    // A test knob, not a tuning setting: public only so the integration tests can shorten the
+    // interval, and hidden from the docs for that reason.
+    #[doc(hidden)]
+    pub suspend_key_recheck_interval: Duration,
 }
 
-/// The default [`Settings::suspend_key_recheck`]: how stale a handle's "no `suspend_key`" may be.
+/// How long a handle that found no `suspend_key` column on `workflow_status` goes on with that
+/// answer before asking the database again: how stale its "no `suspend_key`" may be.
 ///
 /// Long enough that the catalog read is negligible beside the sends it decides for. A send made
 /// while the handle still believes the column absent does not wake the receiver it is addressed
@@ -395,7 +403,7 @@ impl Default for Settings<'_> {
             notification_coalesce: None,
             partition_sweep_cap: PARTITIONED_DEQUEUE_SWEEP_CAP,
             partition_batch_size: PARTITIONED_DEQUEUE_BATCH_SIZE,
-            suspend_key_recheck: SUSPEND_KEY_RECHECK_INTERVAL,
+            suspend_key_recheck_interval: SUSPEND_KEY_RECHECK_INTERVAL,
         }
     }
 }
@@ -556,11 +564,12 @@ pub struct PostgresSystemDatabase {
     ///
     /// Asked by [`connect`](Self::connect) after migrating, and by the first caller on a handle
     /// made by [`from_pool`](Self::from_pool). "Present" is final; "absent" is asked again once it
-    /// is [`suspend_key_recheck`](Settings::suspend_key_recheck) old, since another executor may
-    /// migrate the schema while this handle runs. See [`has_suspend_key`](Self::has_suspend_key).
+    /// is [`suspend_key_recheck_interval`](Settings::suspend_key_recheck_interval) old, since
+    /// another executor may migrate the schema while this handle runs. See
+    /// [`has_suspend_key`](Self::has_suspend_key).
     suspend_key: std::sync::Mutex<SuspendKeyProbe>,
-    /// See [`Settings::suspend_key_recheck`].
-    suspend_key_recheck: Duration,
+    /// See [`Settings::suspend_key_recheck_interval`].
+    suspend_key_recheck_interval: Duration,
     retry: RetryPolicy,
     /// See [`Settings::partition_sweep_cap`].
     partition_sweep_cap: u32,
@@ -715,7 +724,7 @@ impl PostgresSystemDatabase {
             schema: config.settings.schema.to_owned(),
             dialect: tokio::sync::OnceCell::new_with(Some(dialect)),
             suspend_key: std::sync::Mutex::new(SuspendKeyProbe::Unasked),
-            suspend_key_recheck: config.settings.suspend_key_recheck,
+            suspend_key_recheck_interval: config.settings.suspend_key_recheck_interval,
             retry: config.settings.retry,
             partition_sweep_cap: config.settings.partition_sweep_cap,
             partition_batch_size: config.settings.partition_batch_size,
@@ -856,7 +865,7 @@ impl PostgresSystemDatabase {
             schema: settings.schema.to_owned(),
             dialect: tokio::sync::OnceCell::new(),
             suspend_key: std::sync::Mutex::new(SuspendKeyProbe::Unasked),
-            suspend_key_recheck: settings.suspend_key_recheck,
+            suspend_key_recheck_interval: settings.suspend_key_recheck_interval,
             retry: settings.retry,
             partition_sweep_cap: settings.partition_sweep_cap,
             partition_batch_size: settings.partition_batch_size,
@@ -899,11 +908,11 @@ impl PostgresSystemDatabase {
     /// the statements that depend on it name, whatever number the schema records.
     ///
     /// - **Present is remembered for good.** No migration drops the column.
-    /// - **Absent is provisional**, kept for [`Settings::suspend_key_recheck`] and then asked
-    ///   again. One caller asks; the others go on with the old answer meanwhile, rather than every
-    ///   caller in the window asking at once. A recheck is **a single attempt, not retried**: any
-    ///   error is logged and keeps the old answer for another interval rather than failing or
-    ///   holding up the caller, which needed no column to proceed.
+    /// - **Absent is provisional**, kept for [`Settings::suspend_key_recheck_interval`] and then
+    ///   asked again. One caller asks; the others go on with the old answer meanwhile, rather than
+    ///   every caller in the window asking at once. A recheck is **a single attempt, not
+    ///   retried**: any error is logged and keeps the old answer for another interval rather than
+    ///   failing or holding up the caller, which needed no column to proceed.
     /// - **The first ask is retried like any statement, and its failure is the caller's**. It is
     ///   not remembered: there is no answer to fall back on, and the next caller asks again.
     async fn has_suspend_key(&self) -> Result<bool, Error> {
@@ -914,7 +923,7 @@ impl PostgresSystemDatabase {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             match *probe {
                 SuspendKeyProbe::Present => return Ok(true),
-                SuspendKeyProbe::Absent(at) if at.elapsed() < self.suspend_key_recheck => {
+                SuspendKeyProbe::Absent(at) if at.elapsed() < self.suspend_key_recheck_interval => {
                     return Ok(false);
                 }
                 SuspendKeyProbe::Absent(_) => {
@@ -932,7 +941,10 @@ impl PostgresSystemDatabase {
             match ask().await {
                 Ok(present) => present,
                 Err(error) => {
-                    tracing::warn!(%error, "rechecking for suspend_key failed; assuming it is absent");
+                    tracing::warn!(
+                        %error,
+                        "rechecking for suspend_key failed; assuming it is absent"
+                    );
                     return Ok(false);
                 }
             }
@@ -2302,7 +2314,7 @@ fn clear_suspend_key_sql(suspend_key: bool) -> &'static str {
 /// unprovable, and leaving it out against 128's would never time out a suspended workflow. So
 /// `suspend_key` says which: where it is absent, no `SUSPENDED` row can exist to miss. A handle
 /// that has not yet seen a column added since it last asked misses those rows until it asks
-/// again; see [`Settings::suspend_key_recheck`].
+/// again; see [`Settings::suspend_key_recheck_interval`].
 ///
 /// **The column and the index arrive two migrations apart**: `suspend_key` at 126, the index
 /// covering `SUSPENDED` at 128. On a schema at 126 or 127 this names `SUSPENDED` with only 122's
@@ -9107,9 +9119,9 @@ impl PostgresSystemDatabase {
 mod tests {
     use super::{
         AssertSqlSafe, NOW_MS_SQL, PgSeverity, PollingConcurrency, PostgresSystemDatabase,
-        RetryPolicy, Settings, classify_sqlstate, is_transport_failure, latest_version_sql,
-        lock_name, partition_claim_lock_id, partition_claim_queue_id, queue_claim_lock_key,
-        split_database, step_listing_query, timed_out_sweep_sql, with_retry,
+        RetryPolicy, Settings, SuspendKeyProbe, classify_sqlstate, is_transport_failure,
+        latest_version_sql, lock_name, partition_claim_lock_id, partition_claim_queue_id,
+        queue_claim_lock_key, split_database, step_listing_query, timed_out_sweep_sql, with_retry,
     };
     use crate::sysdb::types::{
         EncodedValue, NewWorkflow, Outcome, StepCaller, StepCodec, Timestamp,
@@ -9734,6 +9746,65 @@ mod tests {
         let sys = PostgresSystemDatabase::from_pool(pool.clone(), &Settings::default());
         assert!(sys.has_suspend_key().await.unwrap());
         assert_sweep_uses(&pool, table, true, "idx_workflow_status_deadline_v2").await;
+    }
+
+    /// **A first ask for `suspend_key` that fails is the caller's error, and is not remembered**: a
+    /// handle with no answer to fall back on fails the call that needed one, and the next call asks
+    /// again rather than taking the column for absent.
+    ///
+    /// The pool refuses every connection until told otherwise, and the handle does not retry
+    /// connection failures, so the first ask fails as a database that cannot be reached does.
+    #[tokio::test]
+    async fn a_failed_first_ask_for_suspend_key_fails_the_caller() {
+        use std::sync::atomic::AtomicBool;
+        let db = dbos_test_support::test_database().await;
+        let refuse = std::sync::Arc::new(AtomicBool::new(true));
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .acquire_timeout(std::time::Duration::from_millis(500))
+            .after_connect({
+                let refuse = std::sync::Arc::clone(&refuse);
+                move |_, _| {
+                    let refused = refuse.load(Ordering::SeqCst);
+                    Box::pin(async move {
+                        if refused {
+                            Err(sqlx::Error::Protocol("refused by the test".into()))
+                        } else {
+                            Ok(())
+                        }
+                    })
+                }
+            })
+            .connect_lazy_with(db.options());
+        let sys = PostgresSystemDatabase::from_pool(
+            pool,
+            &Settings {
+                retry: RetryPolicy {
+                    retry_connection_errors: false,
+                    ..RetryPolicy::default()
+                },
+                ..Settings::default()
+            },
+        );
+        let probe = || *sys.suspend_key.lock().unwrap();
+
+        let err = sys
+            .cancel_timed_out_workflows(10)
+            .await
+            .expect_err("the sweep ran without knowing whether suspend_key exists");
+        assert!(
+            matches!(&err, Error::Backend(backend) if backend.kind == BackendErrorKind::Connection),
+            "{err:?}"
+        );
+        assert!(matches!(probe(), SuspendKeyProbe::Unasked), "{:?}", probe());
+
+        refuse.store(false, Ordering::SeqCst);
+        assert!(sys.cancel_timed_out_workflows(10).await.unwrap().is_empty());
+        assert!(
+            matches!(probe(), SuspendKeyProbe::Absent(_)),
+            "{:?}",
+            probe()
+        );
     }
 
     /// Plans the timeout sweep over `table` as [`timed_out_sweep_sql`] writes it for `suspend_key`,

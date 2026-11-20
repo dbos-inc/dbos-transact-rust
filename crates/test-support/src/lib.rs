@@ -690,9 +690,10 @@ pub async fn test_database() -> TestDatabase {
 /// For a test that changes the DBOS schema, by adding a column a later migration would or by
 /// dropping an index. [`test_database`]'s reset empties tables and undoes nothing else, so a pooled
 /// database a test altered would reach the next test to lease it still altered. Built from the
-/// same baseline the pool's databases are, so it costs what one more pooled database does.
+/// same baseline the pool's databases are, so it costs what one more pooled database does, but
+/// like [`raw_database`] it is not counted in the pool's timings.
 pub async fn migrated_database() -> TestDatabase {
-    shared_server().await.create_migrated().await
+    shared_server().await.build_from_baseline().await
 }
 
 /// A fresh, unmigrated database of its own, never pooled and never reset.
@@ -1026,15 +1027,24 @@ impl TestServer {
             .await
     }
 
-    /// Creates a database already in the state the migrations leave one in, without running
-    /// them.
+    /// Creates a database for the pool already in the state the migrations leave one in, without
+    /// running them, and counts it in the pool's timings.
     async fn create_migrated(self: &Arc<Self>) -> TestDatabase {
         // Resolved before the clock starts: building the baseline is the fixed cost of the
         // binary, and charging the first pooled database for it would make the two
         // indistinguishable — which is the distinction this measurement exists to draw.
-        let baseline = self.baseline().await;
+        self.baseline().await;
         let building = Instant::now();
-        let db = match baseline {
+        let db = self.build_from_baseline().await;
+        self.timings.pooled_builds.fetch_add(1, Ordering::Relaxed);
+        Timings::add(&self.timings.pooled_build_nanos, building.elapsed());
+        db
+    }
+
+    /// Creates a database already in the state the migrations leave one in, without running
+    /// them. Counted nowhere: [`create_migrated`](Self::create_migrated) counts the pool's.
+    async fn build_from_baseline(self: &Arc<Self>) -> TestDatabase {
+        match self.baseline().await {
             Baseline::Template(template) => self.create_database_from(Some(template)).await,
             Baseline::Replay(schema_sql) => {
                 let db = self.create_database().await;
@@ -1052,10 +1062,7 @@ impl TestServer {
                 pool.close().await;
                 db
             }
-        };
-        self.timings.pooled_builds.fetch_add(1, Ordering::Relaxed);
-        Timings::add(&self.timings.pooled_build_nanos, building.elapsed());
-        db
+        }
     }
 
     /// Leases a database with the DBOS schema applied, building one if the pool is empty.

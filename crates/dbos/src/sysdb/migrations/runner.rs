@@ -238,8 +238,8 @@ pub(crate) fn dialect_of(version: &str) -> Dialect {
 /// the current role holds some privilege on, so a role granted column by column could read a
 /// present column as absent. A schema or table that does not exist is not an error: `to_regclass`
 /// gives NULL, which matches no row. Its `regclass` is cast to `oid` explicitly to compare with
-/// `attrelid`, rather than left to an implicit cast. The schema is quoted with `%I`, so a mixed-case name finds
-/// its own table rather than its lower-cased namesake.
+/// `attrelid`, rather than left to an implicit cast. The schema is quoted with `%I`, so a
+/// mixed-case name finds its own table rather than its lower-cased namesake.
 pub(crate) async fn workflow_status_has_column(
     pool: &PgPool,
     schema: &str,
@@ -712,8 +712,9 @@ mod tests {
 
         run(r#"CREATE TABLE "Probed".workflow_status (workflow_uuid TEXT PRIMARY KEY)"#).await;
         run("CREATE SCHEMA probed").await;
-        run("CREATE TABLE probed.workflow_status (workflow_uuid TEXT PRIMARY KEY, suspend_key TEXT)")
-            .await;
+        run("CREATE TABLE probed.workflow_status \
+             (workflow_uuid TEXT PRIMARY KEY, suspend_key TEXT)")
+        .await;
         assert!(has(&pool, "Probed", "workflow_uuid").await.unwrap());
         assert!(
             !has(&pool, "Probed", "suspend_key").await.unwrap(),
@@ -732,6 +733,9 @@ mod tests {
 
     /// The column probe sees a column the role holds no privilege on, which
     /// `information_schema.columns` would hide. PostgreSQL only: it needs a role to switch to.
+    ///
+    /// Roles belong to the server, not the test's database, so the role is dropped at the end,
+    /// and one a failed run left behind is taken over rather than refused.
     #[tokio::test]
     async fn the_column_probe_sees_columns_without_privileges() {
         use super::workflow_status_has_column as has;
@@ -740,12 +744,13 @@ mod tests {
             return;
         }
         let pool = db.pool().await;
-        let role = format!("probe_{}", uuid::Uuid::new_v4().simple());
+        const ROLE: &str = "dbos_probe_unprivileged";
         sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
             "CREATE SCHEMA unprivileged; \
              CREATE TABLE unprivileged.workflow_status (workflow_uuid TEXT, suspend_key TEXT); \
-             CREATE ROLE {role}; \
-             GRANT USAGE ON SCHEMA unprivileged TO {role};"
+             DO $$ BEGIN CREATE ROLE {ROLE}; \
+               EXCEPTION WHEN duplicate_object THEN NULL; END $$; \
+             GRANT USAGE ON SCHEMA unprivileged TO {ROLE};"
         )))
         .execute(&pool)
         .await
@@ -753,17 +758,13 @@ mod tests {
 
         let as_role = sqlx::postgres::PgPoolOptions::new()
             .max_connections(1)
-            .after_connect({
-                let role = role.clone();
-                move |conn, _| {
-                    let role = role.clone();
-                    Box::pin(async move {
-                        sqlx::raw_sql(sqlx::AssertSqlSafe(format!("SET ROLE {role}")))
-                            .execute(conn)
-                            .await?;
-                        Ok(())
-                    })
-                }
+            .after_connect(|conn, _| {
+                Box::pin(async move {
+                    sqlx::raw_sql(sqlx::AssertSqlSafe(format!("SET ROLE {ROLE}")))
+                        .execute(conn)
+                        .await?;
+                    Ok(())
+                })
             })
             .connect_with(db.options())
             .await
@@ -781,5 +782,12 @@ mod tests {
         );
         assert!(has(&as_role, "unprivileged", "suspend_key").await.unwrap());
         as_role.close().await;
+
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+            "DROP OWNED BY {ROLE}; DROP ROLE {ROLE};"
+        )))
+        .execute(&pool)
+        .await
+        .unwrap();
     }
 }
