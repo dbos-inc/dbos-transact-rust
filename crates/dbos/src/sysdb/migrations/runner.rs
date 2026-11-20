@@ -237,7 +237,8 @@ pub(crate) fn dialect_of(version: &str) -> Dialect {
 /// Asked of `pg_attribute` rather than `information_schema.columns`, which lists only the columns
 /// the current role holds some privilege on, so a role granted column by column could read a
 /// present column as absent. A schema or table that does not exist is not an error: `to_regclass`
-/// gives NULL, which matches no row. The schema is quoted with `%I`, so a mixed-case name finds
+/// gives NULL, which matches no row. Its `regclass` is cast to `oid` explicitly to compare with
+/// `attrelid`, rather than left to an implicit cast. The schema is quoted with `%I`, so a mixed-case name finds
 /// its own table rather than its lower-cased namesake.
 pub(crate) async fn workflow_status_has_column(
     pool: &PgPool,
@@ -246,7 +247,7 @@ pub(crate) async fn workflow_status_has_column(
 ) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_attribute \
-         WHERE attrelid = to_regclass(format('%I.workflow_status', $1::text)) \
+         WHERE attrelid = to_regclass(format('%I.workflow_status', $1::text))::oid \
            AND attname = $2 AND NOT attisdropped)",
     )
     .bind(schema)

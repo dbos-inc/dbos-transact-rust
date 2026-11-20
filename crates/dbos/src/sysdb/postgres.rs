@@ -375,9 +375,9 @@ pub struct Settings<'a> {
 
 /// The default [`Settings::suspend_key_recheck`]: how stale a handle's "no `suspend_key`" may be.
 ///
-/// Long enough that the catalog read is negligible beside the sends it decides for, and short
-/// enough that a receiver another executor suspends just after migrating waits at most this long
-/// past its message: the wake a send misses is one the suspending executor's own timeout covers.
+/// Long enough that the catalog read is negligible beside the sends it decides for. A send made
+/// while the handle still believes the column absent does not wake the receiver it is addressed
+/// to, which then waits out its own receive timeout before it runs again and finds the message.
 pub const SUSPEND_KEY_RECHECK_INTERVAL: Duration = Duration::from_secs(30);
 
 impl Default for Settings<'_> {
@@ -896,16 +896,16 @@ impl PostgresSystemDatabase {
     /// it.
     ///
     /// Asked of the catalog rather than read off `dbos_migrations`, because the column is what
-    /// the statements that depend on it name, whatever number the schema records. The ask is
-    /// retried like any statement.
+    /// the statements that depend on it name, whatever number the schema records.
     ///
     /// - **Present is remembered for good.** No migration drops the column.
     /// - **Absent is provisional**, kept for [`Settings::suspend_key_recheck`] and then asked
     ///   again. One caller asks; the others go on with the old answer meanwhile, rather than every
-    ///   caller in the window asking at once. A recheck that fails keeps the old answer for
-    ///   another interval rather than failing the caller, which needed no column to proceed.
-    /// - **The first ask's failure is the caller's**, and is not remembered: there is no answer to
-    ///   fall back on, and the next caller asks again.
+    ///   caller in the window asking at once. A recheck is **a single attempt, not retried**: any
+    ///   error is logged and keeps the old answer for another interval rather than failing or
+    ///   holding up the caller, which needed no column to proceed.
+    /// - **The first ask is retried like any statement, and its failure is the caller's**. It is
+    ///   not remembered: there is no answer to fall back on, and the next caller asks again.
     async fn has_suspend_key(&self) -> Result<bool, Error> {
         let rechecking = {
             let mut probe = self
@@ -926,17 +926,21 @@ impl PostgresSystemDatabase {
         };
 
         let (pool, schema) = (&self.pool, self.schema.as_str());
-        let asked = with_retry(&self.retry, "detect_suspend_key", move || async move {
-            Ok(migrations::runner::workflow_status_has_column(pool, schema, "suspend_key").await?)
-        })
-        .await;
-        let present = match asked {
-            Ok(present) => present,
-            Err(error) if rechecking => {
-                tracing::warn!(%error, "rechecking for suspend_key failed; assuming it is absent");
-                return Ok(false);
+        let ask =
+            move || migrations::runner::workflow_status_has_column(pool, schema, "suspend_key");
+        let present = if rechecking {
+            match ask().await {
+                Ok(present) => present,
+                Err(error) => {
+                    tracing::warn!(%error, "rechecking for suspend_key failed; assuming it is absent");
+                    return Ok(false);
+                }
             }
-            Err(error) => return Err(error),
+        } else {
+            with_retry(&self.retry, "detect_suspend_key", move || async move {
+                Ok(ask().await?)
+            })
+            .await?
         };
 
         let mut probe = self
@@ -9673,9 +9677,11 @@ mod tests {
     /// limit unknown, the planner may join the chosen ids back to this small table by scanning it,
     /// a plan that costs more than the custom one on any table large enough to matter.
     ///
-    /// Twice: on the schema as this build migrates it, through migration 122's index, and then on
-    /// one carried on through the shared migrations that add `suspend_key` (126), the index that
-    /// also covers `SUSPENDED` (128), and the drop of 122's (129), through that index.
+    /// On the schema as this build migrates it, through migration 122's index. Then on one carried
+    /// on through the shared migrations that add `suspend_key` (126), the index that also covers
+    /// `SUSPENDED` (128), and the drop of 122's (129), through that index: both as a fresh handle
+    /// writes the sweep, naming four statuses, and as a handle whose "no `suspend_key`" is not yet
+    /// due a recheck writes it, naming three, whose predicate implies the new index's.
     #[tokio::test]
     async fn the_timeout_sweep_plans_through_the_deadline_index() {
         // Of its own, since it alters the schema, which a pooled database would keep.
@@ -9719,6 +9725,12 @@ mod tests {
                 .await
                 .unwrap();
         }
+        assert!(
+            !sys.has_suspend_key().await.unwrap(),
+            "the handle asked again before its interval"
+        );
+        assert_sweep_uses(&pool, table, false, "idx_workflow_status_deadline_v2").await;
+
         let sys = PostgresSystemDatabase::from_pool(pool.clone(), &Settings::default());
         assert!(sys.has_suspend_key().await.unwrap());
         assert_sweep_uses(&pool, table, true, "idx_workflow_status_deadline_v2").await;
