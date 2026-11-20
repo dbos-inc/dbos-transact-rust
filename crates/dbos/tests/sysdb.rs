@@ -1896,7 +1896,7 @@ async fn a_queue_listing_with_no_status_is_the_live_work() {
     ] {
         let named = F {
             queues_only: true,
-            status: vec![status.clone()],
+            status: vec![status],
             ..F::default()
         };
         assert_eq!(ids(&sys, &named).await, [expected], "{status:?}");
@@ -16939,7 +16939,7 @@ async fn a_hand_off_waits_for_an_owner_checked_write_to_commit() {
     assert_eq!(cancelled, ["wf-locked"]);
 }
 
-// --- Suspended workflows and unknown statuses ------------------------------------------------
+// --- Suspended workflows ---------------------------------------------------------------------
 //
 // This build never suspends a workflow, so the rows here are written by hand, as an executor that
 // does would leave them: `SUSPENDED`, with the topic a receive waits on in `suspend_key` (shared
@@ -17104,76 +17104,29 @@ async fn a_suspended_workflow_is_swept_at_its_deadline() {
     );
 }
 
-/// **A status this build does not know reads without error**, keeping its spelling. A listing that
-/// meets it still lists, a wait for the workflow's result goes on waiting rather than failing, a
-/// stream read goes on waiting for it to write, and a rewind refuses it, since nothing here can say
-/// it is not in flight. A wait for the first or for all of a set counts it as settled.
+/// **A status this build does not know fails the read**, with [`Error::Malformed`] naming it,
+/// rather than being guessed at: a listing that meets the row fails, and so does a read of the
+/// workflow alone.
 #[tokio::test]
-async fn an_unknown_status_reads_without_error() {
+async fn an_unknown_status_fails_the_read() {
     use dbos::sysdb::types::WorkflowFilter as F;
     let (sys, db) = sysdb().await;
     start_and_set_status(&sys, &db, "wf-newer", "SOMETHING_NEWER", 0).await;
 
-    let unknown = WorkflowStatus::parse("SOMETHING_NEWER");
-    let row = sys.get_workflow("wf-newer").await.unwrap().unwrap();
-    assert_eq!(row.status, unknown);
-    assert_eq!(ids(&sys, &F::default()).await, ["wf-newer"]);
-    let named = F {
-        status: vec![unknown],
-        ..F::default()
+    let malformed = |err: Error| match err {
+        Error::Malformed(message) => assert!(message.contains("SOMETHING_NEWER"), "{message}"),
+        other => panic!("expected Malformed, got {other:?}"),
     };
-    assert_eq!(
-        ids(&sys, &named).await,
-        ["wf-newer"],
-        "and can be asked for"
-    );
-
-    assert!(
-        tokio::time::timeout(
-            BRIEFLY,
-            sys.await_workflow_result("wf-newer", BRISK_POLL, true)
-        )
-        .await
-        .is_err(),
-        "the wait for its result ended"
-    );
-
-    let wait = std::time::Duration::from_millis(300);
-    let deadline = Timestamp::now().checked_add(wait).unwrap();
-    assert_eq!(
-        sys.await_stream_values("wf-newer", "progress", 0, 10, Some(deadline), BRISK_POLL)
+    malformed(
+        sys.list_workflows(&F::default(), None)
             .await
-            .unwrap(),
-        AwaitedStream::TimedOut,
-        "the stream read took the producer for stopped"
+            .expect_err("a listing read an unknown status"),
     );
-
-    assert_eq!(
-        tokio::time::timeout(
-            std::time::Duration::from_secs(10),
-            sys.await_first_workflow_id(&["wf-newer"], BRISK_POLL)
-        )
-        .await
-        .expect("the wait for the first of a set held on to it")
-        .unwrap(),
-        "wf-newer"
+    malformed(
+        sys.get_workflow("wf-newer")
+            .await
+            .expect_err("a read of the workflow read an unknown status"),
     );
-    tokio::time::timeout(
-        std::time::Duration::from_secs(10),
-        sys.await_workflow_ids(&["wf-newer"], BRISK_POLL),
-    )
-    .await
-    .expect("the wait for every one of a set held on to it")
-    .unwrap();
-
-    let err = sys
-        .rewind_workflow("wf-newer", 0, &RewindOptions::default(), None)
-        .await
-        .expect_err("a workflow in an unknown status was rewound");
-    let Error::WorkflowNotRewindable { status, .. } = err else {
-        panic!("expected WorkflowNotRewindable, got {err:?}");
-    };
-    assert_eq!(status, "SOMETHING_NEWER");
 }
 
 /// **A send wakes the receivers suspended on its topics**, and nothing else: on a schema with

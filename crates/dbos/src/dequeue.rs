@@ -774,7 +774,7 @@ async fn dispatch(
         return Ok(());
     }
 
-    match admission(&row.status, row.recovery_attempts) {
+    match admission(row.status, row.recovery_attempts) {
         Admission::Run => {}
         Admission::NotPending => {
             tracing::warn!(
@@ -907,8 +907,8 @@ enum Admission {
 }
 
 /// The status first, so a row that is no longer `PENDING` is left as it is whatever its count.
-fn admission(status: &WorkflowStatus, recovery_attempts: i64) -> Admission {
-    if *status != WorkflowStatus::Pending {
+fn admission(status: WorkflowStatus, recovery_attempts: i64) -> Admission {
+    if status != WorkflowStatus::Pending {
         Admission::NotPending
     } else if recovery_attempts > MAX_RECOVERY_ATTEMPTS + 1 {
         Admission::Park
@@ -1422,17 +1422,17 @@ mod tests {
             WorkflowStatus::Enqueued,
             WorkflowStatus::Success,
         ] {
-            assert_eq!(admission(&status, 1), Admission::NotPending, "{status}");
+            assert_eq!(admission(status, 1), Admission::NotPending, "{status}");
             assert_eq!(
-                admission(&status, limit + 1),
+                admission(status, limit + 1),
                 Admission::NotPending,
                 "{status}"
             );
         }
-        assert_eq!(admission(&WorkflowStatus::Pending, 1), Admission::Run);
-        assert_eq!(admission(&WorkflowStatus::Pending, limit), Admission::Run);
+        assert_eq!(admission(WorkflowStatus::Pending, 1), Admission::Run);
+        assert_eq!(admission(WorkflowStatus::Pending, limit), Admission::Run);
         assert_eq!(
-            admission(&WorkflowStatus::Pending, limit + 1),
+            admission(WorkflowStatus::Pending, limit + 1),
             Admission::Park
         );
     }

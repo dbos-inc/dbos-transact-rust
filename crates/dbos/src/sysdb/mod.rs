@@ -245,9 +245,7 @@ pub trait SystemDatabase: Send + Sync {
     /// **No timeout.** A wait ends when the workflow does, and a caller that wants to stop sooner
     /// drops the future.
     ///
-    /// `SUSPENDED` keeps the wait open as `PENDING`, `ENQUEUED` and `DELAYED` do. So does a status
-    /// this build does not know: it has no outcome this build can read, and failing the wait over
-    /// it would fail every waiter on a row another SDK wrote.
+    /// `SUSPENDED` keeps the wait open as `PENDING`, `ENQUEUED` and `DELAYED` do.
     ///
     /// **A missing row means "not inserted yet", and `fail_if_missing` is how a caller says
     /// otherwise.** This waits for a workflow to *finish*, and by default a row that is not there
@@ -298,9 +296,8 @@ pub trait SystemDatabase: Send + Sync {
     /// Waits until one of these workflows has settled, and reports which.
     ///
     /// "Settled" is the *status* leaving `PENDING`, `ENQUEUED`, `DELAYED` and `SUSPENDED`. So a
-    /// cancelled or dead-lettered workflow counts as settled and can be the one reported, as can
-    /// one in a status this build does not know, which is deliberate:
-    /// the caller asked which race finished first, not which succeeded, and it has
+    /// cancelled or dead-lettered workflow counts as settled and can be the one reported, which is
+    /// deliberate: the caller asked which race finished first, not which succeeded, and it has
     /// [`await_workflow_result`](Self::await_workflow_result) to ask the second question with.
     /// Reporting only successes would leave a caller waiting out its whole fan-out because one
     /// member was cancelled.
@@ -771,9 +768,8 @@ pub trait SystemDatabase: Send + Sync {
     /// then of the parent to the step that awaited it.
     ///
     /// Fails with [`Error::NonExistentWorkflow`] if there is no such workflow,
-    /// [`Error::WorkflowNotRewindable`] if it is `PENDING`, `ENQUEUED`, `DELAYED`, `SUSPENDED` or
-    /// in a status this build does not know, and
-    /// [`Error::RewindInterrupted`] if its status changed while the rewind ran. Each writes
+    /// [`Error::WorkflowNotRewindable`] if it is `PENDING`, `ENQUEUED`, `DELAYED` or `SUSPENDED`,
+    /// and [`Error::RewindInterrupted`] if its status changed while the rewind ran. Each writes
     /// nothing: the whole rewind is one transaction.
     ///
     /// **`MAX_RECOVERY_ATTEMPTS_EXCEEDED` is rewindable**, though
