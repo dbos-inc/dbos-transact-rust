@@ -255,6 +255,30 @@ pub fn duration_to_ms(field: &'static str, duration: Duration) -> Result<i64, Er
     })
 }
 
+/// Serializes a status enum as its stored spelling, through its own `as_str` and `parse`, so the
+/// spelling is written once: in those methods.
+macro_rules! serde_as_stored_spelling {
+    ($ty:ty, $what:literal) => {
+        impl serde::Serialize for $ty {
+            fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+                serializer.serialize_str(self.as_str())
+            }
+        }
+
+        impl<'de> serde::Deserialize<'de> for $ty {
+            fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+                let stored = <String as serde::Deserialize>::deserialize(deserializer)?;
+                <$ty>::parse(&stored).ok_or_else(|| {
+                    serde::de::Error::custom(format!(concat!("unknown ", $what, " {:?}"), stored))
+                })
+            }
+        }
+    };
+}
+
+serde_as_stored_spelling!(WorkflowStatus, "workflow status");
+serde_as_stored_spelling!(ScheduleStatus, "schedule status");
+
 /// Where a workflow is in its lifecycle.
 ///
 /// Stored as text and shared with the other SDKs on the same database, so the spellings are a
@@ -265,13 +289,12 @@ pub fn duration_to_ms(field: &'static str, duration: Duration) -> Result<i64, Er
 /// variant of its own. A status this build does not know is not a value of this type: reading a
 /// row that holds one fails with [`Error::Malformed`] rather than guessing at what it means.
 ///
-/// The serde representation is the stored spellings, which is what the rename on the derive is
-/// for: a status that round-trips through a checkpoint — see [`DBOS::list_workflows`] — must
-/// come back as what [`as_str`](Self::as_str) would have written.
+/// The serde representation is the stored spelling, through [`as_str`](Self::as_str) and
+/// [`parse`](Self::parse), so a status that round-trips through a checkpoint — see
+/// [`DBOS::list_workflows`] — comes back as what was stored.
 ///
 /// [`DBOS::list_workflows`]: crate::DBOS::list_workflows
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum WorkflowStatus {
     /// Claimed by an executor and running.
@@ -1349,7 +1372,13 @@ mod tests {
     #[test]
     fn status_serializes_as_its_stored_spelling() {
         for status in [
+            WorkflowStatus::Pending,
+            WorkflowStatus::Enqueued,
+            WorkflowStatus::Delayed,
             WorkflowStatus::Suspended,
+            WorkflowStatus::Success,
+            WorkflowStatus::Error,
+            WorkflowStatus::Cancelled,
             WorkflowStatus::MaxRecoveryAttemptsExceeded,
         ] {
             let json = serde_json::to_string(&status).unwrap();
@@ -1359,6 +1388,23 @@ mod tests {
                 status
             );
         }
+        let unknown = serde_json::from_str::<WorkflowStatus>("\"SOMETHING_NEWER\"").unwrap_err();
+        assert!(unknown.to_string().contains("SOMETHING_NEWER"), "{unknown}");
+    }
+
+    /// A schedule's status round-trips through serde as its stored spelling, and an unknown one
+    /// is refused.
+    #[test]
+    fn schedule_status_serializes_as_its_stored_spelling() {
+        for status in [ScheduleStatus::Active, ScheduleStatus::Paused] {
+            let json = serde_json::to_string(&status).unwrap();
+            assert_eq!(json, format!("\"{}\"", status.as_str()));
+            assert_eq!(
+                serde_json::from_str::<ScheduleStatus>(&json).unwrap(),
+                status
+            );
+        }
+        assert!(serde_json::from_str::<ScheduleStatus>("\"active\"").is_err());
     }
 
     /// The statuses a workflow is in flight at, which every wait, sweep and in-flight set counts.
@@ -3395,8 +3441,10 @@ pub enum WrittenBy {
 ///
 /// Two states. Pausing does not delete the row or forget [`ScheduleRecord::last_fired_at`], so
 /// resuming picks up where it left off.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "UPPERCASE")]
+///
+/// Serialized as its stored spelling, through [`as_str`](Self::as_str) and
+/// [`parse`](Self::parse).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScheduleStatus {
     /// Firing on its cron expression.
     Active,
