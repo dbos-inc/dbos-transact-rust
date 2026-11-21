@@ -362,31 +362,19 @@ pub struct Settings<'a> {
     /// Bounds how many partition locks a sweep holds at once, and for how long. Set lower only to
     /// test batching with a handful of partitions.
     pub partition_batch_size: std::num::NonZeroUsize,
-    /// How long a handle that found no `suspend_key` column on `workflow_status` goes on with that
-    /// answer before asking the database again. Defaults to [`SUSPEND_KEY_RECHECK_INTERVAL`].
-    ///
-    /// The column arrives when an executor that suspends workflows migrates the shared schema
-    /// further than this build's own migrations go, which can happen while this handle runs. Until
-    /// it asks again, a send made here does not wake the receivers suspended on it, and the
-    /// timeout sweep does not see `SUSPENDED` rows. A column found present is never asked about
-    /// again, since no migration drops it.
-    ///
-    /// `Duration::ZERO` is allowed and means no answer of "absent" is reused: every call that
-    /// depends on the column asks the catalog again until it is found.
-    //
-    // A test knob, not a tuning setting: public only so the integration tests can shorten the
-    // interval, and hidden from the docs for that reason.
-    #[doc(hidden)]
-    pub suspend_key_recheck_interval: Duration,
 }
 
 /// How long a handle that found no `suspend_key` column on `workflow_status` goes on with that
 /// answer before asking the database again: how stale its "no `suspend_key`" may be.
 ///
-/// Long enough that the catalog read is negligible beside the sends it decides for. A send made
-/// while the handle still believes the column absent does not wake the receiver it is addressed
-/// to, which then waits out its own receive timeout before it runs again and finds the message.
-pub const SUSPEND_KEY_RECHECK_INTERVAL: Duration = Duration::from_secs(30);
+/// The column arrives when an executor that suspends workflows migrates the shared schema further
+/// than this build's own migrations go, which can happen while a handle runs. Until the handle
+/// asks again, a send made through it does not wake the receiver it is addressed to, which then
+/// waits out its own receive timeout before it runs again and finds the message, and the timeout
+/// sweep does not see `SUSPENDED` rows. Long enough that the catalog read is negligible beside the
+/// sends it decides for. A column found present is never asked about again, since no migration
+/// drops it.
+const SUSPEND_KEY_RECHECK_INTERVAL: Duration = Duration::from_secs(30);
 
 impl Default for Settings<'_> {
     /// The defaults.
@@ -403,7 +391,6 @@ impl Default for Settings<'_> {
             notification_coalesce: None,
             partition_sweep_cap: PARTITIONED_DEQUEUE_SWEEP_CAP,
             partition_batch_size: PARTITIONED_DEQUEUE_BATCH_SIZE,
-            suspend_key_recheck_interval: SUSPEND_KEY_RECHECK_INTERVAL,
         }
     }
 }
@@ -564,11 +551,11 @@ pub struct PostgresSystemDatabase {
     ///
     /// Asked by [`connect`](Self::connect) after migrating, and by the first caller on a handle
     /// made by [`from_pool`](Self::from_pool). "Present" is final; "absent" is asked again once it
-    /// is [`suspend_key_recheck_interval`](Settings::suspend_key_recheck_interval) old, since
+    /// is [`SUSPEND_KEY_RECHECK_INTERVAL`] old, since
     /// another executor may migrate the schema while this handle runs. See
     /// [`has_suspend_key`](Self::has_suspend_key).
     suspend_key: std::sync::Mutex<SuspendKeyProbe>,
-    /// See [`Settings::suspend_key_recheck_interval`].
+    /// [`SUSPEND_KEY_RECHECK_INTERVAL`], held per handle so this module's tests can shorten it.
     suspend_key_recheck_interval: Duration,
     retry: RetryPolicy,
     /// See [`Settings::partition_sweep_cap`].
@@ -724,7 +711,7 @@ impl PostgresSystemDatabase {
             schema: config.settings.schema.to_owned(),
             dialect: tokio::sync::OnceCell::new_with(Some(dialect)),
             suspend_key: std::sync::Mutex::new(SuspendKeyProbe::Unasked),
-            suspend_key_recheck_interval: config.settings.suspend_key_recheck_interval,
+            suspend_key_recheck_interval: SUSPEND_KEY_RECHECK_INTERVAL,
             retry: config.settings.retry,
             partition_sweep_cap: config.settings.partition_sweep_cap,
             partition_batch_size: config.settings.partition_batch_size,
@@ -865,7 +852,7 @@ impl PostgresSystemDatabase {
             schema: settings.schema.to_owned(),
             dialect: tokio::sync::OnceCell::new(),
             suspend_key: std::sync::Mutex::new(SuspendKeyProbe::Unasked),
-            suspend_key_recheck_interval: settings.suspend_key_recheck_interval,
+            suspend_key_recheck_interval: SUSPEND_KEY_RECHECK_INTERVAL,
             retry: settings.retry,
             partition_sweep_cap: settings.partition_sweep_cap,
             partition_batch_size: settings.partition_batch_size,
@@ -908,7 +895,7 @@ impl PostgresSystemDatabase {
     /// the statements that depend on it name, whatever number the schema records.
     ///
     /// - **Present is remembered for good.** No migration drops the column.
-    /// - **Absent is provisional**, kept for [`Settings::suspend_key_recheck_interval`] and then
+    /// - **Absent is provisional**, kept for [`SUSPEND_KEY_RECHECK_INTERVAL`] and then
     ///   asked again. One caller asks; the others go on with the old answer meanwhile, rather than
     ///   every caller in the window asking at once. A recheck is **a single attempt, not
     ///   retried**: any error is logged and keeps the old answer for another interval rather than
@@ -2314,7 +2301,7 @@ fn clear_suspend_key_sql(suspend_key: bool) -> &'static str {
 /// unprovable, and leaving it out against 128's would never time out a suspended workflow. So
 /// `suspend_key` says which: where it is absent, no `SUSPENDED` row can exist to miss. A handle
 /// that has not yet seen a column added since it last asked misses those rows until it asks
-/// again; see [`Settings::suspend_key_recheck_interval`].
+/// again; see [`SUSPEND_KEY_RECHECK_INTERVAL`].
 ///
 /// **The column and the index arrive two migrations apart**: `suspend_key` at 126, the index
 /// covering `SUSPENDED` at 128. On a schema at 126 or 127 this names `SUSPENDED` with only 122's
@@ -9758,6 +9745,94 @@ mod tests {
         let sys = PostgresSystemDatabase::from_pool(pool.clone(), &Settings::default());
         assert!(sys.has_suspend_key().await.unwrap());
         assert_sweep_uses(&pool, table, true, "idx_workflow_status_deadline_v2").await;
+    }
+
+    /// **A handle that found no `suspend_key` asks again once its answer is old enough**, so one
+    /// that was running when another executor migrated the schema starts waking receivers without
+    /// being restarted. A handle whose answer is still fresh goes on without the column until it is
+    /// not.
+    #[tokio::test]
+    async fn a_handle_rechecks_for_suspend_key_after_its_interval() {
+        use crate::sysdb::PORTABLE_JSON;
+        use crate::sysdb::types::Message;
+        const LATER: i64 = 4_000_000_000_000;
+        let db = dbos_test_support::migrated_database().await;
+        let pool = db.pool().await;
+        let handle = |recheck| {
+            let mut sys = PostgresSystemDatabase::from_pool(pool.clone(), &Settings::default());
+            sys.suspend_key_recheck_interval = recheck;
+            sys
+        };
+        let quick = handle(std::time::Duration::from_millis(200));
+        let slow = handle(std::time::Duration::from_secs(3600));
+        let approval = Message {
+            destination_id: "wf-waiting",
+            topic: Some("approvals"),
+            message: "\"yes\"",
+            idempotency_key: None,
+        };
+        let delay_until = || async {
+            sqlx::query_scalar::<_, Option<i64>>(
+                r#"SELECT delay_until_epoch_ms FROM "dbos"."workflow_status"
+                   WHERE workflow_uuid = 'wf-waiting'"#,
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        };
+
+        quick
+            .init_workflow(
+                &NewWorkflow::new("wf-waiting"),
+                None,
+                WorkflowIdReusePolicy::ReturnExisting,
+            )
+            .await
+            .unwrap();
+        sqlx::query(
+            r#"UPDATE "dbos"."workflow_status"
+               SET status = 'SUSPENDED', delay_until_epoch_ms = $1, owner_xid = NULL
+               WHERE workflow_uuid = 'wf-waiting'"#,
+        )
+        .bind(LATER)
+        .execute(&pool)
+        .await
+        .unwrap();
+        // Each handle asks on its first send, before the column exists.
+        for sys in [&quick, &slow] {
+            sys.send_message(&approval, Some(PORTABLE_JSON), None, false, None)
+                .await
+                .unwrap();
+        }
+        assert_eq!(delay_until().await, Some(LATER));
+
+        sqlx::raw_sql(
+            r#"ALTER TABLE "dbos"."workflow_status" ADD COLUMN suspend_key TEXT DEFAULT NULL;
+               UPDATE "dbos"."workflow_status" SET suspend_key = 'approvals'
+               WHERE workflow_uuid = 'wf-waiting'"#,
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        crate::rt::sleep(std::time::Duration::from_millis(300)).await;
+
+        slow.send_message(&approval, Some(PORTABLE_JSON), None, false, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            delay_until().await,
+            Some(LATER),
+            "a handle asked again before its interval"
+        );
+        quick
+            .send_message(&approval, Some(PORTABLE_JSON), None, false, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            delay_until().await,
+            Some(0),
+            "a handle past its interval did not ask again"
+        );
     }
 
     /// **A first ask for `suspend_key` that fails is the caller's error, and is not remembered**: a
