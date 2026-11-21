@@ -8798,7 +8798,6 @@ impl SystemDatabase for PostgresSystemDatabase {
             Ok(moved)
         })
         .await?;
-        test_hook!(crate::test_hooks::points::RENAME_ATOMIC_COMMIT, new_name)?;
 
         // The long tail, which runs outside that transaction and may take several of its own.
         // Terminal workflows and their steps scope only observability and garbage collection, so

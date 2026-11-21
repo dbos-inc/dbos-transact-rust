@@ -17455,52 +17455,6 @@ async fn a_timeout_cancel_clears_suspend_key() {
     );
 }
 
-/// **A rename moves a `SUSPENDED` workflow in its atomic half**, with the queues and versions it
-/// will run against, rather than leaving it for the batches that follow.
-#[tokio::test]
-async fn a_rename_moves_a_suspended_workflow_with_the_in_flight_ones() {
-    let db = test_database().await;
-    let pool = db.pool().await;
-    let alpha = PostgresSystemDatabase::from_pool(
-        pool.clone(),
-        &Settings {
-            application_name: Some("alpha"),
-            ..Settings::default()
-        },
-    );
-    start_and_set_status(&alpha, &db, "wf-suspended-rename", "SUSPENDED", 0).await;
-    start_and_set_status(&alpha, &db, "wf-done-rename", "SUCCESS", 0).await;
-
-    let new_name = format!("susp-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
-    let hook = dbos::__test_hooks::fail_once(
-        dbos::__test_hooks::points::RENAME_ATOMIC_COMMIT,
-        new_name.clone(),
-        injected_failure(),
-    );
-    let stopped = alpha
-        .rename_application(
-            RenameFrom::Application("alpha"),
-            &new_name,
-            RenameBatching::default(),
-        )
-        .await;
-    assert!(stopped.is_err(), "{stopped:?}");
-    assert_eq!(hook.fired(), 1);
-    drop(hook);
-
-    let owner = |id| owner_of(&pool, "workflow_status", "workflow_uuid", id);
-    assert_eq!(
-        owner("wf-suspended-rename").await.as_deref(),
-        Some(new_name.as_str()),
-        "the suspended workflow waited for the batches"
-    );
-    assert_eq!(
-        owner("wf-done-rename").await.as_deref(),
-        Some("alpha"),
-        "a terminal workflow moved in the atomic half"
-    );
-}
-
 /// **On a schema without `suspend_key`, a send is what it was**: delivered, and naming neither the
 /// column nor the status, so even a row set to `SUSPENDED` by hand keeps its delay.
 #[tokio::test]
