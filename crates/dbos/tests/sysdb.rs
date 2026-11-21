@@ -16942,30 +16942,8 @@ async fn a_hand_off_waits_for_an_owner_checked_write_to_commit() {
 // --- Suspended workflows ---------------------------------------------------------------------
 //
 // This build never suspends a workflow, so the rows here are written by hand, as an executor that
-// does would leave them: `SUSPENDED`, with the topic a receive waits on in `suspend_key` (shared
-// migration 126, which this build's own migrations stop short of) and its timeout in
-// `delay_until_epoch_ms`.
-
-/// Adds `suspend_key` as shared migration 126 does, for a schema migrated past this build's own.
-///
-/// Only on a database of the test's own: a pooled one would keep the column for the next test.
-async fn add_suspend_key(pool: &sqlx::PgPool) {
-    sqlx::query(r#"ALTER TABLE "dbos"."workflow_status" ADD COLUMN suspend_key TEXT DEFAULT NULL"#)
-        .execute(pool)
-        .await
-        .unwrap();
-}
-
-/// [`sysdb`] on a database of its own, with `suspend_key` added before the handle first asks.
-async fn sysdb_with_suspend_key() -> (PostgresSystemDatabase, support::TestDatabase) {
-    let db = support::migrated_database().await;
-    let pool = db.pool().await;
-    add_suspend_key(&pool).await;
-    (
-        PostgresSystemDatabase::from_pool(pool, &Settings::default()),
-        db,
-    )
-}
+// does would leave them: `SUSPENDED`, with the topic a receive waits on in `suspend_key` and its
+// timeout in `delay_until_epoch_ms`.
 
 /// Starts `id` and then sets its row to `status` by hand, with `delay_until_epoch_ms` set to
 /// `delay_until`.
@@ -17068,10 +17046,10 @@ async fn a_suspended_workflow_is_in_flight() {
     assert_eq!(status, "SUSPENDED");
 }
 
-/// **A suspended workflow times out at its deadline**, on a schema that can hold one.
+/// **A suspended workflow times out at its deadline**, and the sweep clears its `suspend_key`.
 #[tokio::test]
 async fn a_suspended_workflow_is_swept_at_its_deadline() {
-    let (sys, db) = sysdb_with_suspend_key().await;
+    let (sys, db) = sysdb().await;
     sys.init_workflow(
         &NewWorkflow {
             deadline: Some(Timestamp::from_epoch_ms(1_000)),
@@ -17129,13 +17107,13 @@ async fn an_unknown_status_fails_the_read() {
     );
 }
 
-/// **A send wakes the receivers suspended on its topics**, and nothing else: on a schema with
-/// `suspend_key`, a `SUSPENDED` destination waiting on the topic is made due at once, while one
-/// waiting on another topic, and a destination that is not suspended, keep their delay. A send
-/// with no topic wakes a receive waiting on the default topic.
+/// **A send wakes the receivers suspended on its topics**, and nothing else: a `SUSPENDED`
+/// destination waiting on the topic is made due at once, while one waiting on another topic, and a
+/// destination that is not suspended, keep their delay. A send with no topic wakes a receive
+/// waiting on the default topic.
 #[tokio::test]
 async fn a_send_wakes_the_receivers_suspended_on_its_topics() {
-    let (sys, db) = sysdb_with_suspend_key().await;
+    let (sys, db) = sysdb().await;
     const LATER: i64 = 4_000_000_000_000;
     for (id, status, key) in [
         ("wf-waiting", "SUSPENDED", "approvals"),
@@ -17208,7 +17186,7 @@ async fn a_send_wakes_the_receivers_suspended_on_its_topics() {
     );
 }
 
-/// `id`'s `suspend_key`, on a schema that has the column.
+/// `id`'s `suspend_key`.
 async fn suspend_key(db: &support::TestDatabase, id: &str) -> Option<String> {
     sqlx::query_scalar(
         r#"SELECT suspend_key FROM "dbos"."workflow_status" WHERE workflow_uuid = $1"#,
@@ -17219,8 +17197,8 @@ async fn suspend_key(db: &support::TestDatabase, id: &str) -> Option<String> {
     .unwrap()
 }
 
-/// Sets `id` to `SUSPENDED` waiting on `key`, with its delay at `delay_until`, on a schema that has
-/// `suspend_key`. Starts it first if it does not exist.
+/// Sets `id` to `SUSPENDED` waiting on `key`, with its delay at `delay_until`. Starts it first if
+/// it does not exist.
 async fn suspend(
     sys: &PostgresSystemDatabase,
     db: &support::TestDatabase,
@@ -17253,7 +17231,7 @@ fn approval(destination_id: &str) -> Message<'_> {
 /// wakes too.
 #[tokio::test]
 async fn a_send_from_a_workflow_wakes_once() {
-    let (sys, db) = sysdb_with_suspend_key().await;
+    let (sys, db) = sysdb().await;
     const LATER: i64 = 4_000_000_000_000;
     sys.init_workflow(
         &workflow("wf-sender"),
@@ -17323,7 +17301,7 @@ async fn a_send_from_a_workflow_wakes_once() {
 /// the send names.
 #[tokio::test]
 async fn a_send_to_forks_wakes_a_suspended_fork() {
-    let (sys, db) = sysdb_with_suspend_key().await;
+    let (sys, db) = sysdb().await;
     const LATER: i64 = 4_000_000_000_000;
     sys.init_workflow(
         &workflow("wf-root"),
@@ -17352,12 +17330,12 @@ async fn a_send_to_forks_wakes_a_suspended_fork() {
 }
 
 /// **Every write that takes a workflow out of `SUSPENDED` without running it clears its
-/// `suspend_key`**: cancel, resume, and rewind (of a row a cancel that predates the column's
-/// clearing left a key on). A fork never inherits its source's key. The timeout sweep's clearing
+/// `suspend_key`**: cancel, resume, and rewind (of a cancelled row still holding a key). A fork
+/// never inherits its source's key. The timeout sweep's clearing
 /// is checked where it sweeps one.
 #[tokio::test]
 async fn cancel_resume_and_rewind_clear_suspend_key() {
-    let (sys, db) = sysdb_with_suspend_key().await;
+    let (sys, db) = sysdb().await;
     const LATER: i64 = 4_000_000_000_000;
 
     suspend(&sys, &db, "wf-cancelled", "approvals", LATER).await;
@@ -17425,7 +17403,7 @@ async fn cancel_resume_and_rewind_clear_suspend_key() {
 /// woke is the one still holding the key its receive waited on.
 #[tokio::test]
 async fn a_timeout_cancel_clears_suspend_key() {
-    let (sys, db) = sysdb_with_suspend_key().await;
+    let (sys, db) = sysdb().await;
     sys.init_workflow(
         &NewWorkflow {
             deadline: Some(Timestamp::from_epoch_ms(1_000)),
@@ -17453,33 +17431,4 @@ async fn a_timeout_cancel_clears_suspend_key() {
         None,
         "the key was kept"
     );
-}
-
-/// **On a schema without `suspend_key`, a send is what it was**: delivered, and naming neither the
-/// column nor the status, so even a row set to `SUSPENDED` by hand keeps its delay.
-#[tokio::test]
-async fn a_send_on_a_schema_without_suspend_key_wakes_nothing() {
-    let (sys, db) = sysdb().await;
-    const LATER: i64 = 4_000_000_000_000;
-    start_and_set_status(&sys, &db, "wf-waiting", "SUSPENDED", LATER).await;
-
-    sys.send_message(
-        &Message {
-            destination_id: "wf-waiting",
-            topic: Some("approvals"),
-            message: "\"yes\"",
-            idempotency_key: None,
-        },
-        Some(PORTABLE_JSON),
-        None,
-        false,
-        None,
-    )
-    .await
-    .unwrap();
-    assert_eq!(
-        sys.get_all_notifications("wf-waiting").await.unwrap().len(),
-        1
-    );
-    assert_eq!(delay_until(&db, "wf-waiting").await, Some(LATER));
 }
