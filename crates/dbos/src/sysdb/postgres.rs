@@ -364,18 +364,6 @@ pub struct Settings<'a> {
     pub partition_batch_size: std::num::NonZeroUsize,
 }
 
-/// How long a handle that found no `suspend_key` column on `workflow_status` goes on with that
-/// answer before asking the database again: how stale its "no `suspend_key`" may be.
-///
-/// The column arrives when an executor that suspends workflows migrates the shared schema further
-/// than this build's own migrations go, which can happen while a handle runs. Until the handle
-/// asks again, a send made through it does not wake the receiver it is addressed to, which then
-/// waits out its own receive timeout before it runs again and finds the message, and the timeout
-/// sweep does not see `SUSPENDED` rows. Long enough that the catalog read is negligible beside the
-/// sends it decides for. A column found present is never asked about again, since no migration
-/// drops it.
-const SUSPEND_KEY_RECHECK_INTERVAL: Duration = Duration::from_secs(30);
-
 impl Default for Settings<'_> {
     /// The defaults.
     ///
@@ -541,22 +529,6 @@ pub struct PostgresSystemDatabase {
     /// know. A handle made by [`from_pool`](Self::from_pool) does no I/O, so its first caller asks;
     /// see [`dialect`](Self::dialect).
     dialect: tokio::sync::OnceCell<migrations::Dialect>,
-    /// Whether `workflow_status` has the `suspend_key` column, which shared migration 126 adds:
-    /// the column a workflow suspended waiting on a message records its topic in.
-    ///
-    /// This build's own migrations stop short of it, so a schema has it only when an executor that
-    /// suspends workflows has migrated the database further. Where it is, a send wakes the
-    /// receivers it is addressed to and the timeout sweep counts `SUSPENDED` rows; where it is not,
-    /// no `SUSPENDED` row can exist, and neither statement may name the column or the status.
-    ///
-    /// Asked by [`connect`](Self::connect) after migrating, and by the first caller on a handle
-    /// made by [`from_pool`](Self::from_pool). "Present" is final; "absent" is asked again once it
-    /// is [`SUSPEND_KEY_RECHECK_INTERVAL`] old, since
-    /// another executor may migrate the schema while this handle runs. See
-    /// [`has_suspend_key`](Self::has_suspend_key).
-    suspend_key: std::sync::Mutex<SuspendKeyProbe>,
-    /// [`SUSPEND_KEY_RECHECK_INTERVAL`], held per handle so this module's tests can shorten it.
-    suspend_key_recheck_interval: Duration,
     retry: RetryPolicy,
     /// See [`Settings::partition_sweep_cap`].
     partition_sweep_cap: u32,
@@ -710,8 +682,6 @@ impl PostgresSystemDatabase {
             tables: Tables::new(config.settings.schema),
             schema: config.settings.schema.to_owned(),
             dialect: tokio::sync::OnceCell::new_with(Some(dialect)),
-            suspend_key: std::sync::Mutex::new(SuspendKeyProbe::Unasked),
-            suspend_key_recheck_interval: SUSPEND_KEY_RECHECK_INTERVAL,
             retry: config.settings.retry,
             partition_sweep_cap: config.settings.partition_sweep_cap,
             partition_batch_size: config.settings.partition_batch_size,
@@ -719,10 +689,6 @@ impl PostgresSystemDatabase {
             executor_id: config.settings.executor_id.map(str::to_owned),
             application_name: config.settings.application_name.map(str::to_owned),
         };
-
-        // Whether the schema has `suspend_key` is asked here too, after migrating, so the answer
-        // describes the schema as this handle will first read it, and a send never pays for it.
-        handle.has_suspend_key().await?;
 
         // The same flag that decided whether the database got its NOTIFY triggers decides whether
         // this process listens for them. A per-process flag deciding a shared schema is a problem
@@ -851,8 +817,6 @@ impl PostgresSystemDatabase {
             tables: Tables::new(settings.schema),
             schema: settings.schema.to_owned(),
             dialect: tokio::sync::OnceCell::new(),
-            suspend_key: std::sync::Mutex::new(SuspendKeyProbe::Unasked),
-            suspend_key_recheck_interval: SUSPEND_KEY_RECHECK_INTERVAL,
             retry: settings.retry,
             partition_sweep_cap: settings.partition_sweep_cap,
             partition_batch_size: settings.partition_batch_size,
@@ -887,86 +851,6 @@ impl PostgresSystemDatabase {
             .await
             .copied()
     }
-
-    /// Whether `workflow_status` has the `suspend_key` column. See the field for what depends on
-    /// it.
-    ///
-    /// Asked of the catalog rather than read off `dbos_migrations`, because the column is what
-    /// the statements that depend on it name, whatever number the schema records.
-    ///
-    /// - **Present is remembered for good.** No migration drops the column.
-    /// - **Absent is provisional**, kept for [`SUSPEND_KEY_RECHECK_INTERVAL`] and then
-    ///   asked again. One caller asks; the others go on with the old answer meanwhile, rather than
-    ///   every caller in the window asking at once. A recheck is **a single attempt, not
-    ///   retried**: any error is logged and keeps the old answer for another interval rather than
-    ///   failing or holding up the caller, which needed no column to proceed.
-    /// - **The first ask is retried like any statement, and its failure is the caller's**. It is
-    ///   not remembered: there is no answer to fall back on, and the next caller asks again.
-    async fn has_suspend_key(&self) -> Result<bool, Error> {
-        let rechecking = {
-            let mut probe = self
-                .suspend_key
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            match *probe {
-                SuspendKeyProbe::Present => return Ok(true),
-                SuspendKeyProbe::Absent(at) if at.elapsed() < self.suspend_key_recheck_interval => {
-                    return Ok(false);
-                }
-                SuspendKeyProbe::Absent(_) => {
-                    *probe = SuspendKeyProbe::Absent(std::time::Instant::now());
-                    true
-                }
-                SuspendKeyProbe::Unasked => false,
-            }
-        };
-
-        let (pool, schema) = (&self.pool, self.schema.as_str());
-        let ask =
-            move || migrations::runner::workflow_status_has_column(pool, schema, "suspend_key");
-        let present = if rechecking {
-            match ask().await {
-                Ok(present) => present,
-                Err(error) => {
-                    tracing::warn!(
-                        %error,
-                        "rechecking for suspend_key failed; assuming it is absent"
-                    );
-                    return Ok(false);
-                }
-            }
-        } else {
-            with_retry(&self.retry, "detect_suspend_key", move || async move {
-                Ok(ask().await?)
-            })
-            .await?
-        };
-
-        let mut probe = self
-            .suspend_key
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        // Never back from present, should a concurrent ask have found it first.
-        if present || matches!(*probe, SuspendKeyProbe::Present) {
-            *probe = SuspendKeyProbe::Present;
-            Ok(true)
-        } else {
-            *probe = SuspendKeyProbe::Absent(std::time::Instant::now());
-            Ok(false)
-        }
-    }
-}
-
-/// What a handle knows of whether `workflow_status` has `suspend_key`. See
-/// [`PostgresSystemDatabase::has_suspend_key`].
-#[derive(Debug, Clone, Copy)]
-enum SuspendKeyProbe {
-    /// Not asked yet, or the first ask failed.
-    Unasked,
-    /// Absent when last asked, at this instant.
-    Absent(std::time::Instant),
-    /// Present, for good.
-    Present,
 }
 
 /// A claim lock's name: its parts as a compact JSON array.
@@ -2260,17 +2144,15 @@ fn now_ms_plus_sql(operand: &str) -> String {
 }
 
 /// What a timeout writes: a cancel's columns plus `owner_xid`, so no execution holds the row.
-/// `suspend_key` is as for [`clear_suspend_key_sql`].
-fn timed_out_set_sql(suspend_key: bool) -> String {
+fn timed_out_set_sql() -> String {
     format!(
         "status = 'CANCELLED', owner_xid = NULL, deduplication_id = NULL, \
-         started_at_epoch_ms = NULL, updated_at = {NOW_MS_SQL}, completed_at = {NOW_MS_SQL}{clear}",
-        clear = clear_suspend_key_sql(suspend_key),
+         started_at_epoch_ms = NULL, updated_at = {NOW_MS_SQL}, completed_at = {NOW_MS_SQL}, \
+         {CLEAR_SUSPEND_KEY_SQL}"
     )
 }
 
-/// The `SET` item that clears a row's `suspend_key`, led by a comma, or nothing on a schema
-/// without the column.
+/// The `SET` item that clears a row's `suspend_key`.
 ///
 /// **Every write that takes a workflow out of `SUSPENDED` other than by running it clears the
 /// key**: cancel, resume, rewind and timeout. The key names the topic a suspended receive waits
@@ -2278,50 +2160,25 @@ fn timed_out_set_sql(suspend_key: bool) -> String {
 /// on a row that is no longer suspended makes every later send on that topic match the row and
 /// rewrite it unchanged: a row lock and a dead tuple for nothing, taken against whichever
 /// execution is running it by then.
-fn clear_suspend_key_sql(suspend_key: bool) -> &'static str {
-    if suspend_key {
-        ", suspend_key = NULL"
-    } else {
-        ""
-    }
-}
+const CLEAR_SUSPEND_KEY_SQL: &str = "suspend_key = NULL";
 
 /// Which rows have timed out: unsettled, with a deadline the database's clock has passed.
 ///
 /// The database's clock, so every executor deciding on the same rows agrees on when a deadline has
 /// passed; with process clocks, the executor whose clock ran fastest would decide for all of them.
 /// This is the one place that choice is made. The statuses are spelled into the SQL, not bound:
-/// with a bound list a generic plan cannot prove the partial deadline index's predicate, and the
-/// sweep would scan the table.
-///
-/// **Which statuses depends on the schema**, for the same reason. Migration 122's index covers
-/// `PENDING`, `ENQUEUED` and `DELAYED`; a schema migrated past this build's own migrations has
-/// `suspend_key` and, from shared migration 128, an index that covers `SUSPENDED` as well, with
-/// 122's dropped at 129. Naming `SUSPENDED` against 122's index would leave its predicate
-/// unprovable, and leaving it out against 128's would never time out a suspended workflow. So
-/// `suspend_key` says which: where it is absent, no `SUSPENDED` row can exist to miss. A handle
-/// that has not yet seen a column added since it last asked misses those rows until it asks
-/// again; see [`SUSPEND_KEY_RECHECK_INTERVAL`].
-///
-/// **The column and the index arrive two migrations apart**: `suspend_key` at 126, the index
-/// covering `SUSPENDED` at 128. On a schema at 126 or 127 this names `SUSPENDED` with only 122's
-/// index in place, whose predicate it cannot prove, so the sweep may scan the table. A schema is
-/// at 126 or 127 only while another executor is migrating it, so the scan lasts no longer.
-fn timed_out_where_sql(suspend_key: bool) -> String {
-    let statuses = if suspend_key {
-        UNSETTLED
-    } else {
-        UNSETTLED_WITHOUT_SUSPENDED
-    };
+/// with a bound list a generic plan cannot prove the partial deadline index's predicate (migration
+/// 128), and the sweep would scan the table.
+fn timed_out_where_sql() -> String {
     format!(
-        "status IN ({statuses}) AND workflow_deadline_epoch_ms IS NOT NULL \
+        "status IN ({UNSETTLED}) AND workflow_deadline_epoch_ms IS NOT NULL \
          AND workflow_deadline_epoch_ms <= {NOW_MS_SQL}"
     )
 }
 
 /// The timeout sweep's statement, against `workflow_table`: `$1` is the application name or NULL
-/// for every application, `$2` the batch limit. `suspend_key` is as for [`timed_out_where_sql`].
-fn timed_out_sweep_sql(workflow_table: &str, suspend_key: bool) -> String {
+/// for every application, `$2` the batch limit.
+fn timed_out_sweep_sql(workflow_table: &str) -> String {
     format!(
         "UPDATE {workflow_table} SET {set} \
          WHERE workflow_uuid IN ( \
@@ -2332,8 +2189,8 @@ fn timed_out_sweep_sql(workflow_table: &str, suspend_key: bool) -> String {
            LIMIT $2 \
            FOR UPDATE SKIP LOCKED) \
          RETURNING workflow_uuid",
-        set = timed_out_set_sql(suspend_key),
-        timed_out = timed_out_where_sql(suspend_key),
+        set = timed_out_set_sql(),
+        timed_out = timed_out_where_sql(),
     )
 }
 
@@ -2352,11 +2209,6 @@ fn timed_out_sweep_sql(workflow_table: &str, suspend_key: bool) -> String {
 /// `ERROR`, `CANCELLED` and `MAX_RECOVERY_ATTEMPTS_EXCEEDED` all end a wait, and only the four
 /// statuses here keep one open.
 const UNSETTLED: &str = "'PENDING', 'ENQUEUED', 'DELAYED', 'SUSPENDED'";
-
-/// [`UNSETTLED`] without `SUSPENDED`: the predicate of migration 122's deadline index, which the
-/// timeout sweep has to name exactly on a schema without `suspend_key`. See
-/// [`timed_out_where_sql`].
-const UNSETTLED_WITHOUT_SUSPENDED: &str = "'PENDING', 'ENQUEUED', 'DELAYED'";
 
 /// Every column of `queues` [`queue_from_row`] reads.
 const QUEUE_COLUMNS: &str = "name, concurrency, worker_concurrency, rate_limit_max, \
@@ -3021,13 +2873,11 @@ impl PostgresSystemDatabase {
     /// The terminal-status guard is what makes cancellation safe to repeat: a workflow that has
     /// already succeeded keeps its result rather than being overwritten with `CANCELLED`.
     ///
-    /// `suspend_key` says whether the schema has that column, which a cancel clears; see
-    /// [`clear_suspend_key_sql`].
+    /// A cancel clears `suspend_key`; see [`CLEAR_SUSPEND_KEY_SQL`].
     async fn cancel_batch<S>(
         &self,
         conn: &mut sqlx::PgConnection,
         workflow_ids: &[S],
-        suspend_key: bool,
     ) -> Result<Vec<String>, Error>
     where
         S: AsRef<str> + Sync,
@@ -3046,11 +2896,10 @@ impl PostgresSystemDatabase {
         let cancelled: Vec<String> = sqlx::query_scalar(AssertSqlSafe(format!(
             "UPDATE {workflow_table} SET status = 'CANCELLED', \
              deduplication_id = NULL, started_at_epoch_ms = NULL, owner_xid = NULL, \
-             updated_at = {NOW_MS_SQL}, completed_at = {NOW_MS_SQL}{clear} \
+             updated_at = {NOW_MS_SQL}, completed_at = {NOW_MS_SQL}, {CLEAR_SUSPEND_KEY_SQL} \
              WHERE workflow_uuid = ANY($1) \
                AND status NOT IN ('SUCCESS', 'ERROR', 'CANCELLED') \
-             RETURNING workflow_uuid",
-            clear = clear_suspend_key_sql(suspend_key),
+             RETURNING workflow_uuid"
         )))
         .bind(ids)
         .fetch_all(&mut *conn)
@@ -4797,13 +4646,12 @@ impl SystemDatabase for PostgresSystemDatabase {
     async fn cancel_if_timed_out(&self, workflow_id: &str, owner_xid: &str) -> Result<bool, Error> {
         let workflow_table = &self.tables.workflow_status;
         let (workflow_table, pool) = (workflow_table.as_str(), &self.pool);
-        let suspend_key = self.has_suspend_key().await?;
         with_retry(&self.retry, "cancel_if_timed_out", move || async move {
             let moved = sqlx::query(AssertSqlSafe(format!(
                 "UPDATE {workflow_table} SET {set} \
                  WHERE workflow_uuid = $1 AND owner_xid = $2 AND {timed_out}",
-                set = timed_out_set_sql(suspend_key),
-                timed_out = timed_out_where_sql(suspend_key),
+                set = timed_out_set_sql(),
+                timed_out = timed_out_where_sql(),
             )))
             .bind(workflow_id)
             .bind(owner_xid)
@@ -4819,19 +4667,18 @@ impl SystemDatabase for PostgresSystemDatabase {
         let workflow_table = &self.tables.workflow_status;
         let (workflow_table, pool) = (workflow_table.as_str(), &self.pool);
         let application_name = self.application_name.as_deref();
-        let sweep = timed_out_sweep_sql(workflow_table, self.has_suspend_key().await?);
-        let sweep = &sweep;
 
         with_retry(
             &self.retry,
             "cancel_timed_out_workflows",
             move || async move {
                 // The cutoff is read per attempt, so a retry cancels whatever has since expired.
-                let cancelled: Vec<String> = sqlx::query_scalar(AssertSqlSafe(sweep.clone()))
-                    .bind(application_name)
-                    .bind(limit)
-                    .fetch_all(pool)
-                    .await?;
+                let cancelled: Vec<String> =
+                    sqlx::query_scalar(AssertSqlSafe(timed_out_sweep_sql(workflow_table)))
+                        .bind(application_name)
+                        .bind(limit)
+                        .fetch_all(pool)
+                        .await?;
                 Ok(cancelled)
             },
         )
@@ -4900,7 +4747,6 @@ impl SystemDatabase for PostgresSystemDatabase {
             return Ok(Vec::new());
         }
         let started_at = Timestamp::now();
-        let suspend_key = self.has_suspend_key().await?;
 
         // The retry wraps the whole cascade, and the cascade is one transaction: a failure
         // partway through rolls back to before the roots were touched, so the next attempt starts
@@ -4926,9 +4772,7 @@ impl SystemDatabase for PostgresSystemDatabase {
                     // still running can commit a child after `direct_children` has passed its
                     // level. Each level's read simply takes a later snapshot than the last. See
                     // the trait method.
-                    let mut cancelled = self
-                        .cancel_batch(&mut tx, workflow_ids, suspend_key)
-                        .await?;
+                    let mut cancelled = self.cancel_batch(&mut tx, workflow_ids).await?;
                     if !cancel_children {
                         return Ok((tx, cancelled));
                     }
@@ -4960,7 +4804,7 @@ impl SystemDatabase for PostgresSystemDatabase {
                                 ),
                             });
                         }
-                        cancelled.extend(self.cancel_batch(&mut tx, &frontier, suspend_key).await?);
+                        cancelled.extend(self.cancel_batch(&mut tx, &frontier).await?);
                         let children = self.direct_children(&mut tx, &frontier).await?;
                         frontier = children
                             .into_iter()
@@ -5011,7 +4855,6 @@ impl SystemDatabase for PostgresSystemDatabase {
         }
         let workflow_table = self.tables.workflow_status.as_str();
         let started_at = Timestamp::now();
-        let clear = clear_suspend_key_sql(self.has_suspend_key().await?);
 
         with_retry(&self.retry, "resume_workflows", move || async move {
             self.run_transactional_step(
@@ -5054,7 +4897,7 @@ impl SystemDatabase for PostgresSystemDatabase {
                          queue_partition_key = COALESCE($3, NULLIF(queue_partition_key, '')), \
                          recovery_attempts = 0, workflow_deadline_epoch_ms = NULL, owner_xid = NULL, \
                          deduplication_id = NULL, started_at_epoch_ms = NULL, completed_at = NULL, \
-                         updated_at = {NOW_MS_SQL}{clear} \
+                         updated_at = {NOW_MS_SQL}, {CLEAR_SUSPEND_KEY_SQL} \
                          WHERE workflow_uuid = ANY($1) AND status NOT IN ('SUCCESS', 'ERROR') \
                          RETURNING workflow_uuid"
                     )))
@@ -5307,7 +5150,6 @@ impl SystemDatabase for PostgresSystemDatabase {
         options.validate()?;
         let tables = &self.tables;
         let started_at = Timestamp::now();
-        let clear = clear_suspend_key_sql(self.has_suspend_key().await?);
 
         with_retry(&self.retry, "rewind_workflow", move || async move {
             self.run_transactional_step(
@@ -5436,7 +5278,8 @@ impl SystemDatabase for PostgresSystemDatabase {
                          recovery_attempts = 0, owner_xid = NULL, \
                          workflow_deadline_epoch_ms = NULL, deduplication_id = NULL, \
                          started_at_epoch_ms = NULL, completed_at = NULL, \
-                         output = NULL, error = NULL, updated_at = {NOW_MS_SQL}{clear} \
+                         output = NULL, error = NULL, updated_at = {NOW_MS_SQL}, \
+                         {CLEAR_SUSPEND_KEY_SQL} \
                          WHERE workflow_uuid = $1 AND status = $2"
                     )))
                     .bind(workflow_id)
@@ -8933,8 +8776,6 @@ impl PostgresSystemDatabase {
         let workflow_table = self.tables.workflow_status.as_str();
         let pool = &self.pool;
         let fallback_ids = &fallback_ids;
-        // Only a schema with `suspend_key` can hold a receiver to wake; see the wake below.
-        let wakes_receivers = !messages.is_empty() && self.has_suspend_key().await?;
 
         with_retry(&self.retry, "send_messages", move || async move {
             let mut tx = pool.begin().await?;
@@ -9060,7 +8901,7 @@ impl PostgresSystemDatabase {
             // not `WHERE`, so the statement probes the primary key per destination rather than
             // giving the planner the partial index over suspended rows to scan instead. In the
             // common case it matches nothing.
-            if wakes_receivers && !destination_ids.is_empty() {
+            if !destination_ids.is_empty() {
                 let mut destinations = destination_ids.clone();
                 destinations.sort_unstable();
                 destinations.dedup();
@@ -9106,7 +8947,7 @@ impl PostgresSystemDatabase {
 mod tests {
     use super::{
         AssertSqlSafe, NOW_MS_SQL, PgSeverity, PollingConcurrency, PostgresSystemDatabase,
-        RetryPolicy, Settings, SuspendKeyProbe, UNSETTLED, classify_sqlstate, is_transport_failure,
+        RetryPolicy, Settings, UNSETTLED, classify_sqlstate, is_transport_failure,
         latest_version_sql, lock_name, partition_claim_lock_id, partition_claim_queue_id,
         queue_claim_lock_key, split_database, step_listing_query, timed_out_sweep_sql, with_retry,
     };
@@ -9686,16 +9527,9 @@ mod tests {
     /// let the planner prove the index's predicate. It isn't held to no scan: with the batch
     /// limit unknown, the planner may join the chosen ids back to this small table by scanning it,
     /// a plan that costs more than the custom one on any table large enough to matter.
-    ///
-    /// On the schema as this build migrates it, through migration 122's index. Then on one carried
-    /// on through the shared migrations that add `suspend_key` (126), the index that also covers
-    /// `SUSPENDED` (128), and the drop of 122's (129), through that index: both as a fresh handle
-    /// writes the sweep, naming four statuses, and as a handle whose "no `suspend_key`" is not yet
-    /// due a recheck writes it, naming three, whose predicate implies the new index's.
     #[tokio::test]
     async fn the_timeout_sweep_plans_through_the_deadline_index() {
-        // Of its own, since it alters the schema, which a pooled database would keep.
-        let db = dbos_test_support::migrated_database().await;
+        let db = dbos_test_support::test_database().await;
         if db.backend() == dbos_test_support::Backend::Cockroach {
             return; // CockroachDB's plans have another shape and no generic-plan setting.
         }
@@ -9715,220 +9549,46 @@ mod tests {
         .execute(&pool)
         .await
         .expect("insert failed");
-
-        assert!(!sys.has_suspend_key().await.unwrap());
-        assert_sweep_uses(&pool, table, false, "idx_workflow_status_deadline").await;
-
-        let schema = crate::sysdb::migrations::quote_identifier(&sys.schema);
-        for ddl in [
-            format!("ALTER TABLE {table} ADD COLUMN suspend_key TEXT DEFAULT NULL"),
-            format!(
-                "CREATE INDEX idx_workflow_status_deadline_v2 ON {table} \
-                 (workflow_deadline_epoch_ms) \
-                 WHERE status IN ('ENQUEUED', 'PENDING', 'DELAYED', 'SUSPENDED') \
-                   AND workflow_deadline_epoch_ms IS NOT NULL"
-            ),
-            format!("DROP INDEX {schema}.idx_workflow_status_deadline"),
-        ] {
-            sqlx::raw_sql(AssertSqlSafe(ddl))
-                .execute(&pool)
-                .await
-                .unwrap();
-        }
-        assert!(
-            !sys.has_suspend_key().await.unwrap(),
-            "the handle asked again before its interval"
-        );
-        assert_sweep_uses(&pool, table, false, "idx_workflow_status_deadline_v2").await;
-
-        let sys = PostgresSystemDatabase::from_pool(pool.clone(), &Settings::default());
-        assert!(sys.has_suspend_key().await.unwrap());
-        assert_sweep_uses(&pool, table, true, "idx_workflow_status_deadline_v2").await;
-    }
-
-    /// **A handle that found no `suspend_key` asks again once its answer is old enough**, so one
-    /// that was running when another executor migrated the schema starts waking receivers without
-    /// being restarted. A handle whose answer is still fresh goes on without the column until it is
-    /// not.
-    #[tokio::test]
-    async fn a_handle_rechecks_for_suspend_key_after_its_interval() {
-        use crate::sysdb::PORTABLE_JSON;
-        use crate::sysdb::types::Message;
-        const LATER: i64 = 4_000_000_000_000;
-        let db = dbos_test_support::migrated_database().await;
-        let pool = db.pool().await;
-        let handle = |recheck| {
-            let mut sys = PostgresSystemDatabase::from_pool(pool.clone(), &Settings::default());
-            sys.suspend_key_recheck_interval = recheck;
-            sys
-        };
-        let quick = handle(std::time::Duration::from_millis(200));
-        let slow = handle(std::time::Duration::from_secs(3600));
-        let approval = Message {
-            destination_id: "wf-waiting",
-            topic: Some("approvals"),
-            message: "\"yes\"",
-            idempotency_key: None,
-        };
-        let delay_until = || async {
-            sqlx::query_scalar::<_, Option<i64>>(
-                r#"SELECT delay_until_epoch_ms FROM "dbos"."workflow_status"
-                   WHERE workflow_uuid = 'wf-waiting'"#,
-            )
-            .fetch_one(&pool)
-            .await
-            .unwrap()
-        };
-
-        quick
-            .init_workflow(
-                &NewWorkflow::new("wf-waiting"),
-                None,
-                WorkflowIdReusePolicy::ReturnExisting,
-            )
-            .await
-            .unwrap();
-        sqlx::query(
-            r#"UPDATE "dbos"."workflow_status"
-               SET status = 'SUSPENDED', delay_until_epoch_ms = $1, owner_xid = NULL
-               WHERE workflow_uuid = 'wf-waiting'"#,
-        )
-        .bind(LATER)
-        .execute(&pool)
-        .await
-        .unwrap();
-        // Each handle asks on its first send, before the column exists.
-        for sys in [&quick, &slow] {
-            sys.send_message(&approval, Some(PORTABLE_JSON), None, false, None)
-                .await
-                .unwrap();
-        }
-        assert_eq!(delay_until().await, Some(LATER));
-
-        sqlx::raw_sql(
-            r#"ALTER TABLE "dbos"."workflow_status" ADD COLUMN suspend_key TEXT DEFAULT NULL;
-               UPDATE "dbos"."workflow_status" SET suspend_key = 'approvals'
-               WHERE workflow_uuid = 'wf-waiting'"#,
-        )
-        .execute(&pool)
-        .await
-        .unwrap();
-        crate::rt::sleep(std::time::Duration::from_millis(300)).await;
-
-        slow.send_message(&approval, Some(PORTABLE_JSON), None, false, None)
-            .await
-            .unwrap();
-        assert_eq!(
-            delay_until().await,
-            Some(LATER),
-            "a handle asked again before its interval"
-        );
-        quick
-            .send_message(&approval, Some(PORTABLE_JSON), None, false, None)
-            .await
-            .unwrap();
-        assert_eq!(
-            delay_until().await,
-            Some(0),
-            "a handle past its interval did not ask again"
-        );
-    }
-
-    /// **A first ask for `suspend_key` that fails is the caller's error, and is not remembered**: a
-    /// handle with no answer to fall back on fails the call that needed one, and the next call asks
-    /// again rather than taking the column for absent.
-    ///
-    /// The pool refuses every connection until told otherwise, and the handle does not retry
-    /// connection failures, so the first ask fails as a database that cannot be reached does.
-    #[tokio::test]
-    async fn a_failed_first_ask_for_suspend_key_fails_the_caller() {
-        use std::sync::atomic::AtomicBool;
-        let db = dbos_test_support::test_database().await;
-        let refuse = std::sync::Arc::new(AtomicBool::new(true));
-        let pool = sqlx::postgres::PgPoolOptions::new()
-            .max_connections(1)
-            .acquire_timeout(std::time::Duration::from_millis(500))
-            .after_connect({
-                let refuse = std::sync::Arc::clone(&refuse);
-                move |_, _| {
-                    let refused = refuse.load(Ordering::SeqCst);
-                    Box::pin(async move {
-                        if refused {
-                            Err(sqlx::Error::Protocol("refused by the test".into()))
-                        } else {
-                            Ok(())
-                        }
-                    })
-                }
-            })
-            .connect_lazy_with(db.options());
-        let sys = PostgresSystemDatabase::from_pool(
-            pool,
-            &Settings {
-                retry: RetryPolicy {
-                    retry_connection_errors: false,
-                    ..RetryPolicy::default()
-                },
-                ..Settings::default()
-            },
-        );
-        let probe = || *sys.suspend_key.lock().unwrap();
-
-        let err = sys
-            .cancel_timed_out_workflows(10)
-            .await
-            .expect_err("the sweep ran without knowing whether suspend_key exists");
-        assert!(
-            matches!(&err, Error::Backend(backend) if backend.kind == BackendErrorKind::Connection),
-            "{err:?}"
-        );
-        assert!(matches!(probe(), SuspendKeyProbe::Unasked), "{:?}", probe());
-
-        refuse.store(false, Ordering::SeqCst);
-        assert!(sys.cancel_timed_out_workflows(10).await.unwrap().is_empty());
-        assert!(
-            matches!(probe(), SuspendKeyProbe::Absent(_)),
-            "{:?}",
-            probe()
-        );
-    }
-
-    /// Plans the timeout sweep over `table` as [`timed_out_sweep_sql`] writes it for `suspend_key`,
-    /// and asserts every plan reaches the expired rows through `index`.
-    async fn assert_sweep_uses(pool: &sqlx::PgPool, table: &str, suspend_key: bool, index: &str) {
         sqlx::query(AssertSqlSafe(format!("ANALYZE {table}")))
-            .execute(pool)
+            .execute(&pool)
             .await
             .unwrap();
-        let sweep = timed_out_sweep_sql(table, suspend_key);
 
         // Bound values are folded into the plan, so these are custom plans: one for every
         // application, and one with the name a launched executor always binds, which leaves the
         // application filter on the scan.
         let mut custom = Vec::new();
         for application_name in [None, Some("plan-app")] {
-            let plan: Vec<String> = sqlx::query_scalar(AssertSqlSafe(format!("EXPLAIN {sweep}")))
-                .bind(application_name)
-                .bind(10_i64)
-                .fetch_all(pool)
-                .await
-                .expect("EXPLAIN failed");
+            let plan: Vec<String> = sqlx::query_scalar(AssertSqlSafe(format!(
+                "EXPLAIN {}",
+                timed_out_sweep_sql(table)
+            )))
+            .bind(application_name)
+            .bind(10_i64)
+            .fetch_all(&pool)
+            .await
+            .expect("EXPLAIN failed");
             custom.push((format!("custom, application {application_name:?}"), plan));
         }
         // A generic plan keeps `$1` and `$2` as placeholders, so it is sent unprepared.
-        let generic: Vec<String> =
-            sqlx::raw_sql(AssertSqlSafe(format!("EXPLAIN (GENERIC_PLAN) {sweep}")))
-                .fetch_all(pool)
-                .await
-                .expect("EXPLAIN (GENERIC_PLAN) failed")
-                .iter()
-                .map(|row| sqlx::Row::get::<String, _>(row, 0))
-                .collect();
+        let generic: Vec<String> = sqlx::raw_sql(AssertSqlSafe(format!(
+            "EXPLAIN (GENERIC_PLAN) {}",
+            timed_out_sweep_sql(table)
+        )))
+        .fetch_all(&pool)
+        .await
+        .expect("EXPLAIN (GENERIC_PLAN) failed")
+        .iter()
+        .map(|row| sqlx::Row::get::<String, _>(row, 0))
+        .collect();
         let generic = ("generic".to_owned(), generic);
         for (kind, plan) in custom.iter().chain([&generic]) {
             let plan = plan.join("\n");
-            // Followed by a space in every plan shape, which tells 122's index from 128's.
-            assert!(plan.contains(&format!("{index} ")), "{kind}: {plan}");
+            // Followed by a space in every plan shape, so a prefix of the name does not pass.
+            assert!(
+                plan.contains("idx_workflow_status_deadline_v2 "),
+                "{kind}: {plan}"
+            );
             assert!(
                 plan.lines().any(|line| line.contains("Index Cond")
                     && line.contains("workflow_deadline_epoch_ms")),

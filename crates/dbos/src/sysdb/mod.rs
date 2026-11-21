@@ -492,8 +492,6 @@ pub trait SystemDatabase: Send + Sync {
     /// workflow nobody is running still times out: an `ENQUEUED` or `DELAYED` one no worker has
     /// claimed, a `SUSPENDED` one another executor suspended, or a `PENDING` one whose executor
     /// died. Scoped to this application's rows and unclaimed ones, like the other sweeps.
-    /// `SUSPENDED` rows are swept only on a schema that has `suspend_key`, the only kind that can
-    /// hold one.
     ///
     /// - **Clears what a cancel clears**, plus `owner_xid`, so no execution still holds the row.
     /// - **Children are not cascaded.** A child that inherited its parent's deadline holds the same
