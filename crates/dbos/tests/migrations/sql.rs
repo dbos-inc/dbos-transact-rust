@@ -536,13 +536,37 @@ async fn migration_121_adds_a_32_bit_consumer_step_column() {
     assert_eq!(data_type, "integer");
 }
 
-/// Migration 122 builds the workflow-timeout sweep's index: valid, keyed on the deadline alone,
-/// and partial over the unsettled statuses with a deadline, on both backends.
-///
-/// The sweep's plan depends on the predicate: its status literals and its `IS NOT NULL` have to be
-/// ones the planner can prove from the sweep's own `WHERE`.
+/// `index`'s definition on `workflow_status`, asserting the index is valid.
+async fn valid_workflow_status_index(pool: &PgPool, schema: &str, index: &str) -> String {
+    let definition: String = sqlx::query_scalar(
+        "SELECT indexdef FROM pg_indexes WHERE schemaname = $1 \
+         AND tablename = 'workflow_status' AND indexname = $2",
+    )
+    .bind(schema)
+    .bind(index)
+    .fetch_one(pool)
+    .await
+    .unwrap_or_else(|e| panic!("{index} is missing: {e}"));
+    let valid: bool = sqlx::query_scalar(
+        "SELECT ix.indisvalid FROM pg_index ix \
+         JOIN pg_class i ON i.oid = ix.indexrelid \
+         JOIN pg_namespace n ON n.oid = i.relnamespace \
+         WHERE n.nspname = $1 AND i.relname = $2",
+    )
+    .bind(schema)
+    .bind(index)
+    .fetch_one(pool)
+    .await
+    .expect("failed to read the index's validity");
+    assert!(valid, "{index} is invalid: {definition}");
+    definition
+}
+
+/// Migration 126 adds `suspend_key`, a nullable text column with no default value, and 127 indexes
+/// `SUSPENDED` workflows on their wake time: valid, keyed on `delay_until_epoch_ms` alone, and
+/// partial over `SUSPENDED`, on both backends.
 #[tokio::test]
-async fn migration_122_builds_the_deadline_index() {
+async fn migrations_126_and_127_add_the_suspend_key_and_its_index() {
     let db = raw_database().await;
     let pool = db.pool().await;
     let schema = dbos::sysdb::DEFAULT_SCHEMA;
@@ -550,26 +574,55 @@ async fn migration_122_builds_the_deadline_index() {
         .await
         .expect("migration failed");
 
-    let definition: String = sqlx::query_scalar(
-        "SELECT indexdef FROM pg_indexes WHERE schemaname = $1 \
-         AND tablename = 'workflow_status' AND indexname = 'idx_workflow_status_deadline'",
+    let (data_type, nullable, default): (String, String, Option<String>) = sqlx::query_as(
+        "SELECT data_type, is_nullable, column_default FROM information_schema.columns \
+         WHERE table_schema = $1 AND table_name = 'workflow_status' \
+           AND column_name = 'suspend_key'",
     )
     .bind(schema)
     .fetch_one(&pool)
     .await
-    .expect("idx_workflow_status_deadline is missing");
-    let valid: bool = sqlx::query_scalar(
-        "SELECT ix.indisvalid FROM pg_index ix \
-         JOIN pg_class i ON i.oid = ix.indexrelid \
-         JOIN pg_namespace n ON n.oid = i.relnamespace \
-         WHERE n.nspname = $1 AND i.relname = 'idx_workflow_status_deadline'",
-    )
-    .bind(schema)
-    .fetch_one(&pool)
-    .await
-    .expect("failed to read the index's validity");
-    assert!(valid, "the index is invalid: {definition}");
+    .expect("suspend_key is missing");
+    assert_eq!(data_type, "text");
+    assert_eq!(nullable, "YES");
+    assert!(
+        default
+            .as_deref()
+            .is_none_or(|default| default.eq_ignore_ascii_case("NULL")),
+        "suspend_key defaults to {default:?}"
+    );
 
+    let definition =
+        valid_workflow_status_index(&pool, schema, "idx_workflow_status_suspended").await;
+    let (keys, included) = index_columns(&definition);
+    assert_eq!(keys, ["delay_until_epoch_ms"], "{definition}");
+    assert!(included.is_empty(), "{definition}");
+    let (_, condition) = definition
+        .split_once(" WHERE ")
+        .unwrap_or_else(|| panic!("the index should be partial: {definition}"));
+    assert!(condition.contains("SUSPENDED"), "{definition}");
+    for other in ["ENQUEUED", "PENDING", "DELAYED"] {
+        assert!(!condition.contains(other), "{definition}");
+    }
+}
+
+/// Migration 128 builds the workflow-timeout sweep's index and 129 drops the one it supersedes,
+/// migration 122's: the new one is valid, keyed on the deadline alone, and partial over the four
+/// unsettled statuses with a deadline, on both backends.
+///
+/// The sweep's plan depends on the predicate: its status literals and its `IS NOT NULL` have to be
+/// ones the planner can prove from the sweep's own `WHERE`.
+#[tokio::test]
+async fn migrations_128_and_129_replace_the_deadline_index() {
+    let db = raw_database().await;
+    let pool = db.pool().await;
+    let schema = dbos::sysdb::DEFAULT_SCHEMA;
+    dbos::sysdb::migrations::runner::run(&pool, schema, true)
+        .await
+        .expect("migration failed");
+
+    let definition =
+        valid_workflow_status_index(&pool, schema, "idx_workflow_status_deadline_v2").await;
     let (keys, included) = index_columns(&definition);
     assert_eq!(keys, ["workflow_deadline_epoch_ms"], "{definition}");
     assert!(included.is_empty(), "{definition}");
@@ -580,6 +633,7 @@ async fn migration_122_builds_the_deadline_index() {
         "ENQUEUED",
         "PENDING",
         "DELAYED",
+        "SUSPENDED",
         "workflow_deadline_epoch_ms IS NOT NULL",
     ] {
         assert!(
@@ -587,6 +641,153 @@ async fn migration_122_builds_the_deadline_index() {
             "the predicate lacks {fragment}: {definition}"
         );
     }
+
+    let superseded: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM pg_indexes WHERE schemaname = $1 \
+         AND indexname = 'idx_workflow_status_deadline'",
+    )
+    .bind(schema)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        superseded, 0,
+        "idx_workflow_status_deadline should have been dropped"
+    );
+}
+
+/// Migration 130's `send_message` wakes the receive suspended on the message's topic, in the same
+/// call as the insert, and nothing else: a `SUSPENDED` destination waiting on the topic is made due
+/// at once, while one waiting on another topic and one that is not suspended keep their delay. A
+/// call with no topic wakes a receive waiting on the default topic. The fourth parameter is named
+/// `message_id`.
+#[tokio::test]
+async fn migration_130_send_message_wakes_a_suspended_receiver() {
+    const LATER: i64 = 4_000_000_000_000;
+    let db = raw_database().await;
+    let pool = db.pool().await;
+    let schema = dbos::sysdb::DEFAULT_SCHEMA;
+    dbos::sysdb::migrations::runner::run(&pool, schema, true)
+        .await
+        .expect("migration failed");
+
+    for (id, status, key) in [
+        ("wf-waiting", "SUSPENDED", "approvals"),
+        ("wf-elsewhere", "SUSPENDED", "invoices"),
+        ("wf-running", "PENDING", "approvals"),
+        ("wf-untopicked", "SUSPENDED", dbos::sysdb::NULL_TOPIC),
+    ] {
+        sqlx::query(
+            r#"SELECT "dbos".enqueue_workflow('a-workflow', 'a-queue', ARRAY[]::JSON[],
+                 '{}'::JSON, NULL, NULL, $1::TEXT)"#,
+        )
+        .bind(id)
+        .execute(&pool)
+        .await
+        .expect("the enqueue should succeed");
+        sqlx::query(
+            r#"UPDATE "dbos"."workflow_status"
+               SET status = $2, suspend_key = $3, delay_until_epoch_ms = $4
+               WHERE workflow_uuid = $1"#,
+        )
+        .bind(id)
+        .bind(status)
+        .bind(key)
+        .bind(LATER)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+
+    for (destination, topic) in [
+        ("wf-waiting", Some("approvals")),
+        ("wf-elsewhere", Some("approvals")),
+        ("wf-running", Some("approvals")),
+        ("wf-untopicked", None),
+    ] {
+        sqlx::query(r#"SELECT "dbos".send_message($1::TEXT, '"yes"'::JSON, $2::TEXT, $3::TEXT)"#)
+            .bind(destination)
+            .bind(topic)
+            .bind(format!("{destination}-message"))
+            .execute(&pool)
+            .await
+            .unwrap_or_else(|e| panic!("sending to {destination} failed: {e}"));
+    }
+
+    for (id, expected) in [
+        ("wf-waiting", 0),
+        ("wf-elsewhere", LATER),
+        ("wf-running", LATER),
+        ("wf-untopicked", 0),
+    ] {
+        let delay: Option<i64> = sqlx::query_scalar(
+            r#"SELECT delay_until_epoch_ms FROM "dbos"."workflow_status" WHERE workflow_uuid = $1"#,
+        )
+        .bind(id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(delay, Some(expected), "{id}");
+        let messages: i64 = sqlx::query_scalar(
+            r#"SELECT count(*) FROM "dbos"."notifications" WHERE destination_uuid = $1"#,
+        )
+        .bind(id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(messages, 1, "{id} was not sent its message");
+    }
+}
+
+/// Migration 130 applies over a `send_message` whose fourth parameter has another name, which
+/// `CREATE OR REPLACE` could not rename, and leaves it named `message_id`.
+#[tokio::test]
+async fn migration_130_replaces_a_send_message_with_another_parameter_name() {
+    let db = raw_database().await;
+    let pool = db.pool().await;
+    let schema = dbos::sysdb::DEFAULT_SCHEMA;
+    dbos::sysdb::migrations::runner::run(&pool, schema, true)
+        .await
+        .expect("migration failed");
+    sqlx::raw_sql(
+        r#"DROP FUNCTION "dbos".send_message(TEXT, JSON, TEXT, TEXT);
+           CREATE FUNCTION "dbos".send_message(
+               destination_id TEXT,
+               message JSON,
+               topic TEXT DEFAULT NULL,
+               idempotency_key TEXT DEFAULT NULL
+           ) RETURNS VOID AS $$
+           BEGIN
+               INSERT INTO "dbos".notifications (destination_uuid, topic, message, message_uuid)
+               VALUES (destination_id, COALESCE(topic, '__null__topic__'), message,
+                       COALESCE(idempotency_key, gen_random_uuid()::TEXT));
+           END;
+           $$ LANGUAGE plpgsql;"#,
+    )
+    .execute(&pool)
+    .await
+    .expect("failed to install the other send_message");
+
+    let again: Vec<Migration> = build_migrations(schema, dialect_for(db.backend()), true)
+        .into_iter()
+        .filter(|m| m.version == 130)
+        .collect();
+    assert_eq!(again.len(), 1);
+    apply_all(&pool, schema, &again).await;
+
+    let names: Vec<Vec<String>> = sqlx::query_scalar(
+        "SELECT p.proargnames FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace \
+         WHERE n.nspname = $1 AND p.proname = 'send_message'",
+    )
+    .bind(schema)
+    .fetch_all(&pool)
+    .await
+    .expect("failed to read send_message's parameters");
+    assert_eq!(
+        names,
+        [["destination_id", "message", "topic", "message_id"]],
+        "exactly one send_message, with the fourth parameter renamed"
+    );
 }
 
 /// Migrations 43 and 44 leave only the notifications trigger behind.

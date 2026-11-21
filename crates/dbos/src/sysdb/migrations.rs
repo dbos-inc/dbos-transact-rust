@@ -15,7 +15,7 @@
 //!   render with [`render`]. Single braces are literal, so `'{}'::JSON` and plpgsql's own
 //!   `%s` format strings need no escaping.
 //! - Give whole files to the driver. Splitting statements on `;` breaks the `$$`-quoted blocks
-//!   in migrations 1, 14, 38, 39, 105, and 113.
+//!   in migrations 1, 14, 38, 39, 105, 113, and 130.
 //!
 //! Applying the corpus to both backends is what verifies it; reading the SQL is not enough.
 
@@ -430,6 +430,20 @@ sources![
         "125_create_application_versions_owner_timestamp_index.sql",
         Applies::Always
     ),
+    (
+        126,
+        "126_add_workflow_status_suspend_key.sql",
+        Applies::Always
+    ),
+    (127, "127_create_suspended_index.sql", Applies::Always),
+    (128, "128_create_deadline_index_v2.sql", Applies::Always),
+    (129, "129_drop_deadline_index.sql", Applies::Always),
+    (130, "130_update_send_message.sql", Applies::Always),
+    (
+        130,
+        "130_set_send_message_search_path.sql",
+        Applies::Postgres
+    ),
 ];
 
 /// Asks whether the `notifications` primary key already exists, so migration 10 can skip its
@@ -545,7 +559,7 @@ pub struct Migration {
 
 /// Assembles the ordered migration list for a dialect and configuration.
 ///
-/// Ten migrations vary. The variance is declared with each file, as its [`Applies`], or added
+/// Eleven migrations vary. The variance is declared with each file, as its [`Applies`], or added
 /// here:
 ///
 /// - **1** gains its LISTEN/NOTIFY half only when notifications are on and supported.
@@ -561,6 +575,8 @@ pub struct Migration {
 ///   this process has them off.
 /// - **105** and **113** each replace the function 38 defined, and append the same `search_path`
 ///   tail.
+/// - **130** recreates the `send_message` that 14 defined, and appends a `search_path` tail of its
+///   own.
 ///
 /// A migration that does not apply renders empty rather than being dropped: versions are
 /// positional, so removing one would renumber everything after it.
@@ -664,6 +680,10 @@ mod tests {
                 "{version} still defines the function on CockroachDB",
             );
         }
+        // 130 recreates send_message the same way, dropping it first.
+        assert!(pg_plain[&130].contains("ALTER FUNCTION"));
+        assert!(!crdb[&130].contains("ALTER FUNCTION"));
+        assert!(crdb[&130].contains("CREATE FUNCTION"));
 
         // 39 installs a trigger that exists only under LISTEN/NOTIFY.
         assert!(!pg_notify[&39].is_empty(), "39 applies with notify");
@@ -739,9 +759,9 @@ mod tests {
 
     #[test]
     fn corpus_has_its_history_and_the_shared_series() {
-        // 80 files: 79 the runner applies, plus the migration-10 probe, which is bound
+        // 86 files: 85 the runner applies, plus the migration-10 probe, which is bound
         // separately so it cannot be applied by mistake.
-        assert_eq!(SOURCES.len(), 79);
+        assert_eq!(SOURCES.len(), 85);
 
         let mut versions: Vec<u32> = SOURCES.iter().map(|s| s.version).collect();
         versions.sort_unstable();
@@ -756,12 +776,12 @@ mod tests {
             "the corpus should cover its own history and the shared series, and nothing between",
         );
 
-        // Six files share a version with another: the LISTEN/NOTIFY halves of migrations 1
-        // and 20, the CockroachDB form of 28, and the search-path halves of 38, 105 and 113.
+        // Seven files share a version with another: the LISTEN/NOTIFY halves of migrations 1
+        // and 20, the CockroachDB form of 28, and the search-path halves of 38, 105, 113 and 130.
         assert_eq!(
             SOURCES.len() - versions.len(),
-            6,
-            "expected 6 variant files"
+            7,
+            "expected 7 variant files"
         );
     }
 
@@ -817,7 +837,7 @@ mod tests {
         }
         // Every file less migration 1's two, which open with a description rather than a
         // numbered header.
-        assert_eq!(checked, 78, "expected 78 files to carry a numbered header");
+        assert_eq!(checked, 84, "expected 84 files to carry a numbered header");
     }
 
     #[test]
@@ -830,7 +850,7 @@ mod tests {
             online,
             [
                 22, 23, 24, 25, 26, 27, 29, 30, 31, 32, 34, 35, 37, 45, 46, 47, 107, 111, 114, 115,
-                116, 117, 118, 119, 120, 122, 124, 125
+                116, 117, 118, 119, 120, 122, 124, 125, 127, 128, 129
             ],
         );
         // 106 is the counterexample in the shared series: an index whose predicate matches
@@ -1063,6 +1083,7 @@ mod tests {
             "39_create_streams_trigger.sql",
             "105_enqueue_workflow_application_name.sql",
             "113_enqueue_workflow_input_table.sql",
+            "130_update_send_message.sql",
         ];
         let found: Vec<&str> = SOURCES
             .iter()
