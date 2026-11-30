@@ -3238,6 +3238,39 @@ impl PostgresSystemDatabase {
 }
 
 impl PostgresSystemDatabase {
+    /// Wakes `SUSPENDED` receivers waiting on one of `topics`, in the message's transaction: a
+    /// `delay_until_epoch_ms` of 0 makes them due again. Destinations x topics, so a batch may wake
+    /// a receiver spuriously; its replayed receive finds nothing and suspends again. Status is
+    /// tested in `SET`, not `WHERE`, so the planner cannot scan `idx_workflow_status_suspended`.
+    async fn wake_suspended_receivers(
+        &self,
+        conn: &mut sqlx::PgConnection,
+        destinations: &[&str],
+        topics: &[&str],
+    ) -> Result<(), Error> {
+        if destinations.is_empty() {
+            return Ok(());
+        }
+        let mut destinations = destinations.to_vec();
+        destinations.sort_unstable();
+        destinations.dedup();
+        let mut topics = topics.to_vec();
+        topics.sort_unstable();
+        topics.dedup();
+        let table = self.tables.workflow_status.as_str();
+        sqlx::query(AssertSqlSafe(format!(
+            "UPDATE {table} \
+             SET delay_until_epoch_ms = \
+                 CASE WHEN status = 'SUSPENDED' THEN 0 ELSE delay_until_epoch_ms END \
+             WHERE workflow_uuid = ANY($1::text[]) AND suspend_key = ANY($2::text[])"
+        )))
+        .bind(&destinations)
+        .bind(&topics)
+        .execute(conn)
+        .await?;
+        Ok(())
+    }
+
     /// Every workflow recursively forked from each root, as `root -> descendants`.
     ///
     /// Takes a connection rather than the pool because the answer has to be consistent with the
@@ -8884,42 +8917,8 @@ impl PostgresSystemDatabase {
                 Err(e) => return Err(e.into()),
             }
 
-            // **Wakes the receivers another executor suspended waiting on these messages**, in the
-            // message's transaction, so a receiver is never left suspended behind a message that
-            // has committed. A suspended receive is recorded in the row itself: a receive
-            // waiting on a topic suspends its workflow as `SUSPENDED` with the topic in
-            // `suspend_key` and its timeout in `delay_until_epoch_ms`, and a sender sets that to 0,
-            // which makes the workflow due for the suspending executor to run again.
-            //
-            // Every destination against every topic, so a batch sending to A on one topic and to
-            // B on another also wakes A if it waits on the other. A spurious wake is harmless: the
-            // replayed receive finds nothing and suspends again. The status is tested in `SET`,
-            // not `WHERE`, so the statement probes the primary key per destination rather than
-            // giving the planner the partial index over suspended rows to scan instead. In the
-            // common case it matches nothing.
-            //
-            // Matching on the key alone is why cancel, resume, rewind and timeout clear
-            // `suspend_key`: a key left on a row that is no longer suspended would make every later
-            // send on that topic match it and rewrite it unchanged, a row lock and a dead tuple for
-            // nothing.
-            if !destination_ids.is_empty() {
-                let mut destinations = destination_ids.clone();
-                destinations.sort_unstable();
-                destinations.dedup();
-                let mut suspend_keys = topics.clone();
-                suspend_keys.sort_unstable();
-                suspend_keys.dedup();
-                sqlx::query(AssertSqlSafe(format!(
-                    "UPDATE {workflow_table} \
-                     SET delay_until_epoch_ms = \
-                         CASE WHEN status = 'SUSPENDED' THEN 0 ELSE delay_until_epoch_ms END \
-                     WHERE workflow_uuid = ANY($1::text[]) AND suspend_key = ANY($2::text[])"
-                )))
-                .bind(&destinations)
-                .bind(&suspend_keys)
-                .execute(&mut *tx)
+            self.wake_suspended_receivers(&mut tx, &destination_ids, &topics)
                 .await?;
-            }
 
             // Recorded last and in the same transaction: a step committed without its messages
             // would make a replay skip a send that never happened.
