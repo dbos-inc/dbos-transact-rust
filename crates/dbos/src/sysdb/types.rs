@@ -276,6 +276,9 @@ macro_rules! serde_as_stored_spelling {
     };
 }
 
+serde_as_stored_spelling!(WorkflowStatus, "workflow status");
+serde_as_stored_spelling!(ScheduleStatus, "schedule status");
+
 /// Where a workflow is in its lifecycle.
 ///
 /// Stored as text and shared with the other SDKs on the same database, so the spellings are a
@@ -376,8 +379,6 @@ impl WorkflowStatus {
         WorkflowStatus::Suspended,
     ];
 }
-
-serde_as_stored_spelling!(WorkflowStatus, "workflow status");
 
 impl fmt::Display for WorkflowStatus {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -3469,8 +3470,6 @@ impl ScheduleStatus {
         })
     }
 }
-
-serde_as_stored_spelling!(ScheduleStatus, "schedule status");
 
 /// A registered schedule, as stored.
 ///
