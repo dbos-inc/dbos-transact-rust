@@ -280,8 +280,7 @@ pub enum WorkflowStatus {
     Enqueued,
     /// On a queue but not yet eligible, because a delay or a debounce holds it back.
     Delayed,
-    /// Waiting on a message or a durable sleep, out of memory. Still in flight: a message or the
-    /// end of the wait makes it due again. This build doesn't suspend workflows itself.
+    /// Waiting, out of memory, for a message or the end of a durable sleep.
     Suspended,
     /// Finished, with an output.
     Success,
