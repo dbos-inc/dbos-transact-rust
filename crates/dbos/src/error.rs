@@ -160,6 +160,8 @@ pub enum Error<E = EngineOnly> {
     /// [`trigger_schedule`](crate::DBOS::trigger_schedule) each write a batch with no checkpoint,
     /// so a replay of the workflow would write it again. Refusing the call is what keeps a
     /// workflow's replay from repeating those writes.
+    /// [`recover_workflows`](crate::DBOS::recover_workflows) is refused because it can re-enqueue
+    /// the workflow that calls it.
     #[error("cannot {operation} from within a workflow")]
     InsideWorkflow {
         /// The operation that was called inside a workflow.

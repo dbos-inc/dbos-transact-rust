@@ -1,4 +1,4 @@
-//! Recovery on launch: returning what a previous process abandoned to its queue.
+//! Recovery, on launch and on request: returning what a previous process abandoned to its queue.
 //!
 //! **Recovery is a re-enqueue, and that is the whole of it.** A `PENDING` row whose executor is
 //! gone goes back to `ENQUEUED`, and whichever executor next polls its queue runs it. This module
@@ -23,7 +23,12 @@
 //! later would tear it off its runner and offer it to the fleet. It also runs before the queue
 //! runner starts, so recovered work is not racing a dequeue pass that is already in flight.
 
+use std::sync::Arc;
+
 use crate::error::{Error, Result};
+use crate::handle::WorkflowHandle;
+use crate::instance::DBOS;
+use crate::schedule::refuse_inside_workflow;
 use crate::sysdb::{INTERNAL_QUEUE, SystemDatabase};
 
 /// Recovery at launch: returns this executor's abandoned workflows on its own version to their
@@ -78,4 +83,31 @@ pub(crate) async fn reenqueue(
         .into_iter()
         .map(|(workflow_id, _)| workflow_id)
         .collect())
+}
+
+impl DBOS {
+    /// Re-enqueues the `PENDING` workflows of the named executors, on every application version,
+    /// and hands back a handle to each workflow it moved.
+    ///
+    /// Name only executors that have stopped: a running executor's workflows are re-enqueued too.
+    /// A workflow that is no longer `PENDING`, or that another executor now holds, gets no handle,
+    /// so naming no executor, or one with nothing to recover, returns an empty list.
+    ///
+    /// Fails with [`Error::NotLaunched`] before launch, with [`Error::InsideWorkflow`] when called
+    /// from a workflow or one of its steps, and with the statement's error, as
+    /// [`Error::SystemDatabase`], when the re-enqueue fails.
+    pub async fn recover_workflows<R, E>(
+        &self,
+        executor_ids: &[&str],
+    ) -> Result<Vec<WorkflowHandle<R, E>>> {
+        const OPERATION: &str = "recover workflows";
+        let executor = self.executor(OPERATION)?;
+        refuse_inside_workflow(OPERATION)?;
+        let db_conn = executor.db_connection();
+        let recovered = reenqueue(db_conn.sysdb(), executor_ids).await?;
+        Ok(recovered
+            .into_iter()
+            .map(|id| WorkflowHandle::polling(Arc::clone(db_conn), id, true))
+            .collect())
+    }
 }
