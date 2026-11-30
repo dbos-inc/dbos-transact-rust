@@ -449,21 +449,23 @@ pub trait SystemDatabase: Send + Sync {
     /// these rows, the claim stamps its own executor id, so a second sweep naming the dead
     /// executor matches nothing rather than tearing a running workflow off its runner.
     ///
-    /// **Scoped by application version and by application.** A workflow started under different
-    /// code must not be resumed by an executor running this version, because its recorded steps may
-    /// no longer line up. And `executor_id` defaults to `"local"`, so two applications running on
-    /// one machine present the same executor to this query; unscoped, each would re-enqueue the
+    /// **Scoped by application always, and by application version when one is given.** By
+    /// application because `executor_id` defaults to `"local"`, so two applications running on one
+    /// machine present the same executor to this query; unscoped, each would re-enqueue the
     /// other's workflows and go on to run functions it has never heard of. Migration 7's
     /// `owner_xid` does not help, because a recovery sweep is looking for workflows whose owner is
-    /// *gone*.
+    /// *gone*. By version when `application_version` is `Some`, so that recovery at launch leaves
+    /// another version's workflows to the executors running it; `None` matches every version. A
+    /// re-enqueued row keeps its own version, which is what the dequeue matches.
     ///
-    /// Returns the ids that actually moved. An empty `executor_ids` moves nothing.
+    /// Returns `(workflow id, executor id)` for each workflow that actually moved, the executor id
+    /// being the one its row had. An empty `executor_ids` moves nothing.
     async fn reenqueue_for_recovery(
         &self,
         executor_ids: &[&str],
-        application_version: &str,
+        application_version: Option<&str>,
         recovery_queue: &str,
-    ) -> Result<Vec<String>, Error>;
+    ) -> Result<Vec<(String, String)>, Error>;
 
     /// Parks workflows that have been dispatched too often, as `MAX_RECOVERY_ATTEMPTS_EXCEEDED`,
     /// returning the ids that moved.
