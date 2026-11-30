@@ -2148,19 +2148,9 @@ fn timed_out_set_sql() -> String {
     format!(
         "status = 'CANCELLED', owner_xid = NULL, deduplication_id = NULL, \
          started_at_epoch_ms = NULL, updated_at = {NOW_MS_SQL}, completed_at = {NOW_MS_SQL}, \
-         {CLEAR_SUSPEND_KEY_SQL}"
+         suspend_key = NULL"
     )
 }
-
-/// The `SET` item that clears a row's `suspend_key`.
-///
-/// **Every write that takes a workflow out of `SUSPENDED` other than by running it clears the
-/// key**: cancel, resume, rewind and timeout. The key names the topic a suspended receive waits
-/// on, and the wake on send matches rows by key, testing the status only in its `SET`. A key left
-/// on a row that is no longer suspended makes every later send on that topic match the row and
-/// rewrite it unchanged: a row lock and a dead tuple for nothing, taken against whichever
-/// execution is running it by then.
-const CLEAR_SUSPEND_KEY_SQL: &str = "suspend_key = NULL";
 
 /// Which rows have timed out: unsettled, with a deadline the database's clock has passed.
 ///
@@ -2872,8 +2862,6 @@ impl PostgresSystemDatabase {
     ///
     /// The terminal-status guard is what makes cancellation safe to repeat: a workflow that has
     /// already succeeded keeps its result rather than being overwritten with `CANCELLED`.
-    ///
-    /// A cancel clears `suspend_key`; see [`CLEAR_SUSPEND_KEY_SQL`].
     async fn cancel_batch<S>(
         &self,
         conn: &mut sqlx::PgConnection,
@@ -2896,7 +2884,7 @@ impl PostgresSystemDatabase {
         let cancelled: Vec<String> = sqlx::query_scalar(AssertSqlSafe(format!(
             "UPDATE {workflow_table} SET status = 'CANCELLED', \
              deduplication_id = NULL, started_at_epoch_ms = NULL, owner_xid = NULL, \
-             updated_at = {NOW_MS_SQL}, completed_at = {NOW_MS_SQL}, {CLEAR_SUSPEND_KEY_SQL} \
+             updated_at = {NOW_MS_SQL}, completed_at = {NOW_MS_SQL}, suspend_key = NULL \
              WHERE workflow_uuid = ANY($1) \
                AND status NOT IN ('SUCCESS', 'ERROR', 'CANCELLED') \
              RETURNING workflow_uuid"
@@ -4896,7 +4884,7 @@ impl SystemDatabase for PostgresSystemDatabase {
                          queue_partition_key = COALESCE($3, NULLIF(queue_partition_key, '')), \
                          recovery_attempts = 0, workflow_deadline_epoch_ms = NULL, owner_xid = NULL, \
                          deduplication_id = NULL, started_at_epoch_ms = NULL, completed_at = NULL, \
-                         updated_at = {NOW_MS_SQL}, {CLEAR_SUSPEND_KEY_SQL} \
+                         updated_at = {NOW_MS_SQL}, suspend_key = NULL \
                          WHERE workflow_uuid = ANY($1) AND status NOT IN ('SUCCESS', 'ERROR') \
                          RETURNING workflow_uuid"
                     )))
@@ -5278,7 +5266,7 @@ impl SystemDatabase for PostgresSystemDatabase {
                          workflow_deadline_epoch_ms = NULL, deduplication_id = NULL, \
                          started_at_epoch_ms = NULL, completed_at = NULL, \
                          output = NULL, error = NULL, updated_at = {NOW_MS_SQL}, \
-                         {CLEAR_SUSPEND_KEY_SQL} \
+                         suspend_key = NULL \
                          WHERE workflow_uuid = $1 AND status = $2"
                     )))
                     .bind(workflow_id)
@@ -8900,6 +8888,11 @@ impl PostgresSystemDatabase {
             // not `WHERE`, so the statement probes the primary key per destination rather than
             // giving the planner the partial index over suspended rows to scan instead. In the
             // common case it matches nothing.
+            //
+            // Matching on the key alone is why cancel, resume, rewind and timeout clear
+            // `suspend_key`: a key left on a row that is no longer suspended would make every later
+            // send on that topic match it and rewrite it unchanged, a row lock and a dead tuple for
+            // nothing.
             if !destination_ids.is_empty() {
                 let mut destinations = destination_ids.clone();
                 destinations.sort_unstable();

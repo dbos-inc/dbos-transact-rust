@@ -265,7 +265,7 @@ pub fn duration_to_ms(field: &'static str, duration: Duration) -> Result<i64, Er
 /// variant of its own. A status this build does not know is not a value of this type: reading a
 /// row that holds one fails with [`Error::Malformed`] rather than guessing at what it means.
 ///
-/// The serde representation is the stored spellings, which is what the rename on the derive is
+/// The serde representation is those same spellings, which is what the rename on the derive is
 /// for: a status that round-trips through a checkpoint — see [`DBOS::list_workflows`] — must
 /// come back as what [`as_str`](Self::as_str) would have written.
 ///
