@@ -3909,12 +3909,11 @@ impl SystemDatabase for PostgresSystemDatabase {
             // A queue listing with no status is the queue's live work, not every row that ever
             // went through one: a finished or cancelled workflow keeps its queue name, and
             // listing it here would bury the work still waiting.
-            vec![
-                WorkflowStatus::Enqueued.as_str(),
-                WorkflowStatus::Pending.as_str(),
-                WorkflowStatus::Delayed.as_str(),
-                WorkflowStatus::Suspended.as_str(),
-            ]
+            WorkflowStatus::ACTIVE
+                .iter()
+                .copied()
+                .map(WorkflowStatus::as_str)
+                .collect()
         } else {
             filter
                 .status
@@ -8890,7 +8889,7 @@ impl PostgresSystemDatabase {
 
             // **Wakes the receivers another executor suspended waiting on these messages**, in the
             // message's transaction, so a receiver is never left suspended behind a message that
-            // has committed. The protocol every SDK that suspends a workflow follows: a receive
+            // has committed. A suspended receive is recorded in the row itself: a receive
             // waiting on a topic suspends its workflow as `SUSPENDED` with the topic in
             // `suspend_key` and its timeout in `delay_until_epoch_ms`, and a sender sets that to 0,
             // which makes the workflow due for the suspending executor to run again.
