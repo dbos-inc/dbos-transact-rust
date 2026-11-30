@@ -27,7 +27,8 @@
 //! # What "finished" means here
 //!
 //! **Settled, not succeeded.** A workflow counts as finished once its status leaves `PENDING`,
-//! `ENQUEUED` and `DELAYED` — so a cancelled or dead-lettered member ends the wait like any other.
+//! `ENQUEUED`, `DELAYED` and `SUSPENDED` — so a cancelled or dead-lettered member ends the wait
+//! like any other, and a suspended one does not.
 //! The caller asked which race finished first, and a set that has to be re-waited because one
 //! member was cancelled is a wait that can hang on a workflow nobody is running any more.
 //!
@@ -516,8 +517,8 @@ impl DBOS {
     /// `self` and its step id from the ambient context.
     ///
     /// **"Finishes" means settled, not succeeded**: a workflow counts once its status leaves
-    /// `PENDING`, `ENQUEUED` and `DELAYED`, so a cancelled or dead-lettered member ends the wait
-    /// like any other. What a workflow *returned* comes back through its own
+    /// `PENDING`, `ENQUEUED`, `DELAYED` and `SUSPENDED`, so a cancelled or dead-lettered member
+    /// ends the wait like any other, and a suspended one does not. What a workflow *returned* comes back through its own
     /// [`WorkflowHandle::result`](crate::WorkflowHandle::result), typed — this answers *when*, and
     /// the handle answers *what*.
     ///

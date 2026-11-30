@@ -1510,11 +1510,11 @@ pub struct WorkflowFilter<'a> {
     pub queue_names: Vec<&'a str>,
     /// Only queued workflows: with no [`status`](Self::status), only the queue's live work.
     ///
-    /// **With no status given, that is `ENQUEUED`, `PENDING` and `DELAYED`.** A workflow keeps its
-    /// queue after it finishes, is cancelled or dead-letters, so without this a queue listing
-    /// would be every workflow that ever went through one. Name the statuses to see the rest: with
-    /// a status given, this filters on the queue only. `SUSPENDED` belongs in this set once this
-    /// SDK reads it.
+    /// **With no status given, that is the in-flight statuses, [`WorkflowStatus::ACTIVE`]:
+    /// `PENDING`, `ENQUEUED`, `DELAYED` and `SUSPENDED`.** A workflow keeps its queue after it
+    /// finishes, is cancelled or dead-letters, so without this a queue listing would be every
+    /// workflow that ever went through one. Name the statuses to see the rest: with a status
+    /// given, this filters on the queue only.
     pub queues_only: bool,
     /// Schedules that triggered the workflow.
     pub schedule_names: Vec<&'a str>,
