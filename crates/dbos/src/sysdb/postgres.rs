@@ -79,7 +79,7 @@ use super::notify::{
 };
 use super::retry::{RetryPolicy, with_retry};
 use super::{PARTITIONED_DEQUEUE_BATCH_SIZE, PARTITIONED_DEQUEUE_SWEEP_CAP};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, LazyLock, OnceLock};
 use std::time::Duration;
 
 use super::types::step_names;
@@ -2161,8 +2161,9 @@ fn timed_out_set_sql() -> String {
 /// 128), and the sweep would scan the table.
 fn timed_out_where_sql() -> String {
     format!(
-        "status IN ({UNSETTLED}) AND workflow_deadline_epoch_ms IS NOT NULL \
-         AND workflow_deadline_epoch_ms <= {NOW_MS_SQL}"
+        "status IN ({unsettled}) AND workflow_deadline_epoch_ms IS NOT NULL \
+         AND workflow_deadline_epoch_ms <= {NOW_MS_SQL}",
+        unsettled = unsettled_sql(),
     )
 }
 
@@ -2184,11 +2185,8 @@ fn timed_out_sweep_sql(workflow_table: &str) -> String {
     )
 }
 
-/// The four statuses that mean a workflow has not finished doing anything yet.
-///
-/// The SQL spelling of [`WorkflowStatus::ACTIVE`](super::types::WorkflowStatus::ACTIVE), and so
-/// of [`is_active`](super::types::WorkflowStatus::is_active); a test holds them to the same
-/// statuses.
+/// The statuses that mean a workflow has not finished doing anything yet, as a SQL list:
+/// [`WorkflowStatus::ACTIVE`](super::types::WorkflowStatus::ACTIVE), quoted and joined once.
 ///
 /// Spelled into the SQL rather than bound, because these are this crate's own enum rendered by
 /// [`WorkflowStatus::as_str`](super::types::WorkflowStatus::as_str) and never a caller's string —
@@ -2196,9 +2194,18 @@ fn timed_out_sweep_sql(workflow_table: &str) -> String {
 /// that runs once per poll interval for the length of every wait.
 ///
 /// **The complement is the definition of "settled", and it is deliberately wide**: `SUCCESS`,
-/// `ERROR`, `CANCELLED` and `MAX_RECOVERY_ATTEMPTS_EXCEEDED` all end a wait, and only the four
+/// `ERROR`, `CANCELLED` and `MAX_RECOVERY_ATTEMPTS_EXCEEDED` all end a wait, and only the
 /// statuses here keep one open.
-const UNSETTLED: &str = "'PENDING', 'ENQUEUED', 'DELAYED', 'SUSPENDED'";
+fn unsettled_sql() -> &'static str {
+    static UNSETTLED: LazyLock<String> = LazyLock::new(|| {
+        WorkflowStatus::ACTIVE
+            .iter()
+            .map(|status| format!("'{}'", status.as_str()))
+            .collect::<Vec<_>>()
+            .join(", ")
+    });
+    &UNSETTLED
+}
 
 /// Every column of `queues` [`queue_from_row`] reads.
 const QUEUE_COLUMNS: &str = "name, concurrency, worker_concurrency, rate_limit_max, \
@@ -4337,8 +4344,9 @@ impl SystemDatabase for PostgresSystemDatabase {
         // a second settled member is the caller's next question, not this one's.
         let select = format!(
             "SELECT workflow_uuid FROM {workflow_table} \
-             WHERE workflow_uuid = ANY($1) AND status NOT IN ({UNSETTLED}) \
-             LIMIT 1"
+             WHERE workflow_uuid = ANY($1) AND status NOT IN ({unsettled}) \
+             LIMIT 1",
+            unsettled = unsettled_sql(),
         );
         let select = &select;
         let ids: Vec<String> = workflow_ids.iter().map(|id| (*id).to_owned()).collect();
@@ -4386,7 +4394,8 @@ impl SystemDatabase for PostgresSystemDatabase {
         // the rest: a count would say how many are done without saying which.
         let select = format!(
             "SELECT workflow_uuid FROM {workflow_table} \
-             WHERE workflow_uuid = ANY($1) AND status NOT IN ({UNSETTLED})"
+             WHERE workflow_uuid = ANY($1) AND status NOT IN ({unsettled})",
+            unsettled = unsettled_sql(),
         );
         let select = &select;
         // **Where the first-form's caller rejects duplicates, this one accepts them**, because
@@ -8611,7 +8620,7 @@ impl SystemDatabase for PostgresSystemDatabase {
             {
                 // Only the workflow table needs narrowing; the other three have no status.
                 let in_flight = if table == workflow_table {
-                    format!(" AND status IN ({UNSETTLED})")
+                    format!(" AND status IN ({})", unsettled_sql())
                 } else {
                     String::new()
                 };
@@ -8939,9 +8948,9 @@ impl PostgresSystemDatabase {
 mod tests {
     use super::{
         AssertSqlSafe, NOW_MS_SQL, PgSeverity, PollingConcurrency, PostgresSystemDatabase,
-        RetryPolicy, Settings, UNSETTLED, classify_sqlstate, is_transport_failure,
-        latest_version_sql, lock_name, partition_claim_lock_id, partition_claim_queue_id,
-        queue_claim_lock_key, split_database, step_listing_query, timed_out_sweep_sql, with_retry,
+        RetryPolicy, Settings, classify_sqlstate, is_transport_failure, latest_version_sql,
+        lock_name, partition_claim_lock_id, partition_claim_queue_id, queue_claim_lock_key,
+        split_database, step_listing_query, timed_out_sweep_sql, with_retry,
     };
     use crate::sysdb::types::{
         EncodedValue, NewWorkflow, Outcome, StepCaller, StepCodec, Timestamp,
@@ -8950,17 +8959,6 @@ mod tests {
     use crate::sysdb::{BackendError, BackendErrorKind, Error, SystemDatabase};
     use std::sync::atomic::{AtomicU32, Ordering};
     use tokio::sync::Semaphore;
-
-    /// The waits' SQL list of in-flight statuses is the enum's, so a status added to one is not
-    /// missing from the other.
-    #[test]
-    fn the_unsettled_sql_names_the_active_statuses() {
-        let spelled: Vec<String> = WorkflowStatus::ACTIVE
-            .iter()
-            .map(|status| format!("'{}'", status.as_str()))
-            .collect();
-        assert_eq!(UNSETTLED, spelled.join(", "));
-    }
 
     /// Only the two codes that mean "rolled back so a peer could commit" are conflicts. The rest
     /// of class 40 is refused like any other error: `40002` failed a constraint at commit, and
