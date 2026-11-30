@@ -26,20 +26,20 @@
 use crate::error::{Error, Result};
 use crate::sysdb::{INTERNAL_QUEUE, SystemDatabase};
 
-/// Returns the abandoned workflows of `executor_ids` on `app_version` to their queues.
-///
-/// Called by [`Executor::start`](crate::instance::Executor) for its own id, and by the Conductor
-/// client for the executors Conductor names. Returns ids, not handles: this process may run none
-/// of them.
-pub(crate) async fn reenqueue(
+/// Recovery at launch: returns this executor's abandoned workflows on its own version to their
+/// queues, and their ids.
+pub(crate) async fn reenqueue_at_launch(
     sysdb: &dyn SystemDatabase,
-    executor_ids: &[&str],
+    executor_id: &str,
     app_version: &str,
 ) -> Result<Vec<String>> {
-    let recovered = sysdb
-        .reenqueue_for_recovery(executor_ids, app_version, INTERNAL_QUEUE)
+    let recovered: Vec<String> = sysdb
+        .reenqueue_for_recovery(&[executor_id], Some(app_version), INTERNAL_QUEUE)
         .await
-        .map_err(Error::SystemDatabase)?;
+        .map_err(Error::SystemDatabase)?
+        .into_iter()
+        .map(|(workflow_id, _)| workflow_id)
+        .collect();
     if recovered.is_empty() {
         tracing::debug!("no workflows to recover");
     } else {
@@ -49,4 +49,33 @@ pub(crate) async fn reenqueue(
         );
     }
     Ok(recovered)
+}
+
+/// Returns the abandoned workflows of `executor_ids`, on every version, to their queues, and their
+/// ids, logging one event per distinct executor named.
+///
+/// Called by [`DBOS::recover_workflows`] and by the Conductor client.
+pub(crate) async fn reenqueue(
+    sysdb: &dyn SystemDatabase,
+    executor_ids: &[&str],
+) -> Result<Vec<String>> {
+    let moved = sysdb
+        .reenqueue_for_recovery(executor_ids, None, INTERNAL_QUEUE)
+        .await
+        .map_err(Error::SystemDatabase)?;
+    for (i, executor) in executor_ids.iter().enumerate() {
+        if executor_ids[..i].contains(executor) {
+            continue;
+        }
+        let workflows = moved.iter().filter(|(_, e)| e == executor).count();
+        tracing::info!(
+            executor,
+            workflows,
+            "recovered the executor's PENDING workflows"
+        );
+    }
+    Ok(moved
+        .into_iter()
+        .map(|(workflow_id, _)| workflow_id)
+        .collect())
 }
