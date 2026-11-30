@@ -67,8 +67,9 @@ pub struct Config {
     /// application was built believing.
     ///
     /// What to put here: `env!("CARGO_PKG_VERSION")` for an application that ships as a crate, or
-    /// the commit sha for a deployment that ships per commit. A workflow is only recovered by an
-    /// executor running the version that started it, which is what makes a rolling deploy safe —
+    /// the commit sha for a deployment that ships per commit. A workflow is only run by an
+    /// executor running the version that started it: an executor on another version can
+    /// re-enqueue it on recovery, but does not run it. That is what makes a rolling deploy safe —
     /// so the value should change exactly when the code changed in a way that matters.
     ///
     /// Setting this at all is what takes the choice away from `DBOS__APPVERSION`: the variable
