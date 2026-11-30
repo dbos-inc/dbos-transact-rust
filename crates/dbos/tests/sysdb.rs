@@ -17046,6 +17046,31 @@ async fn a_suspended_workflow_is_in_flight() {
     assert_eq!(status, "SUSPENDED");
 }
 
+/// **A suspended producer keeps its stream open.** A reader with nothing at its offset waits to
+/// its deadline, as it would on a running producer, rather than reading the stream as ended.
+#[tokio::test]
+async fn awaiting_a_suspended_producer_times_out_at_the_deadline() {
+    let (sys, db) = sysdb().await;
+    start_and_set_status(&sys, &db, "wf-suspended", "SUSPENDED", i64::MAX).await;
+
+    let started = std::time::Instant::now();
+    let wait = std::time::Duration::from_millis(300);
+    let deadline = Timestamp::now().checked_add(wait).unwrap();
+    let awaited = sys
+        .await_stream_values(
+            "wf-suspended",
+            "progress",
+            0,
+            10,
+            Some(deadline),
+            std::time::Duration::from_millis(50),
+        )
+        .await
+        .unwrap();
+    assert_eq!(awaited, AwaitedStream::TimedOut);
+    assert!(started.elapsed() >= wait, "timed out early");
+}
+
 /// **A suspended workflow times out at its deadline**, and the sweep clears its `suspend_key`.
 #[tokio::test]
 async fn a_suspended_workflow_is_swept_at_its_deadline() {
