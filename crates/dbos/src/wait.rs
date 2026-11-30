@@ -518,9 +518,9 @@ impl DBOS {
     ///
     /// **"Finishes" means settled, not succeeded**: a workflow counts once its status leaves
     /// `PENDING`, `ENQUEUED`, `DELAYED` and `SUSPENDED`, so a cancelled or dead-lettered member
-    /// ends the wait like any other, and a suspended one does not. What a workflow *returned* comes back through its own
-    /// [`WorkflowHandle::result`](crate::WorkflowHandle::result), typed — this answers *when*, and
-    /// the handle answers *what*.
+    /// ends the wait like any other, and a suspended one does not. What a workflow *returned*
+    /// comes back through its own [`WorkflowHandle::result`](crate::WorkflowHandle::result),
+    /// typed — this answers *when*, and the handle answers *what*.
     ///
     /// **The winner's id, not its handle.** Returning an owned
     /// [`WorkflowHandle`](crate::WorkflowHandle) would mean taking the whole set by value and
