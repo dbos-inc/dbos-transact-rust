@@ -662,13 +662,22 @@ async fn a_backfill_enqueues_each_tick_once_on_the_schedules_wall_clock() {
     let db = test_database().await;
     let dbos = DBOS::new(config("sched-backfill-app", &db));
     let (workflow, seen) = recorder(&dbos, "backfill-workflow");
-    dbos.launch().await.expect("launch failed");
 
-    // Paused, so the live scheduler does not fire a real hour's tick while this runs and add a run
-    // the counts below would read as a duplicate. A backfill does not look at the status.
-    let hourly = ScheduleSpec::new("hourly", &workflow, "0 0 * * * *", &"h".to_owned()).unwrap();
-    dbos.create_schedule(&hourly).await.unwrap();
-    dbos.pause_schedule("hourly").await.unwrap();
+    // Created and paused from a client before launch, so no scheduler ever sees it active and
+    // fires a real hour's tick the counts below would read as a duplicate. A backfill does not
+    // look at the status.
+    let client = client(Some("sched-backfill-app"), &db).await;
+    let hourly = ScheduleSpec::for_workflow(
+        "hourly",
+        "backfill-workflow",
+        "0 0 * * * *",
+        &"h".to_owned(),
+    )
+    .unwrap();
+    client.create_schedule(&hourly).await.unwrap();
+    client.pause_schedule("hourly").await.unwrap();
+    client.close().await;
+    dbos.launch().await.expect("launch failed");
 
     let start = at("2025-01-01T00:30:00Z");
     let end = at("2025-01-01T03:30:00Z");
@@ -1043,8 +1052,9 @@ async fn a_client_manages_backfills_and_triggers_schedules() {
     let db = test_database().await;
     let dbos = DBOS::new(config("sched-client-app", &db));
     let (_, seen) = recorder(&dbos, "client-workflow");
-    dbos.launch().await.expect("launch failed");
 
+    // Everything up to the pause runs before launch, so no scheduler ever sees the schedule
+    // active and fires a real hour's tick the count below would not expect.
     let client = client(Some("sched-client-app"), &db).await;
     let spec = ScheduleSpec::for_workflow(
         "client-schedule",
@@ -1077,9 +1087,7 @@ async fn a_client_manages_backfills_and_triggers_schedules() {
         1
     );
 
-    // Paused through the backfill and the trigger, so the live scheduler does not fire a real
-    // hour's tick in between and add a run the count below would not expect. Neither call looks
-    // at the status.
+    // Paused through the backfill and the trigger, neither of which looks at the status.
     client.pause_schedule("client-schedule").await.unwrap();
     assert_eq!(
         client
@@ -1090,6 +1098,7 @@ async fn a_client_manages_backfills_and_triggers_schedules() {
             .status(),
         ScheduleStatus::Paused
     );
+    dbos.launch().await.expect("launch failed");
 
     let handles = client
         .backfill_schedule::<(), EngineOnly>(
