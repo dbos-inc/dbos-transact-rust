@@ -4051,6 +4051,7 @@ impl PostgresSystemDatabase {
                     r.assumed_role, r.authenticated_roles, r.executor_id, \
                     r.application_version, r.application_id, r.timeout_ms, r.deadline_ms, \
                     r.serialization, r.attributes::jsonb, r.schedule_name, \
+                    r.application_name, 0, r.stamp, r.stamp \
              FROM (SELECT u.*, COALESCE(u.reserved, {CLOCK_MS_SQL}) AS stamp \
                    FROM unnest($1::text[], $2::text[], $3::text[], $4::text[], $5::text[], \
                                $6::int4[], $7::text[], $8::text[], $9::text[], $10::text[], \
@@ -4071,6 +4072,7 @@ impl PostgresSystemDatabase {
             "INSERT INTO {input_table} (workflow_uuid, inputs, retention_timestamp) \
              SELECT * FROM unnest($1::text[], $2::text[], $3::int8[]) \
              ON CONFLICT (workflow_uuid) DO UPDATE SET inputs = EXCLUDED.inputs, \
+               retention_timestamp = EXCLUDED.retention_timestamp"
         );
 
         let mut inserted = HashSet::new();
@@ -4114,11 +4116,13 @@ impl PostgresSystemDatabase {
                 };
                 ids.push(*id);
                 inputs.push(chunk.inputs[i]);
+                stamps.push(created_at);
             }
             if !ids.is_empty() {
                 sqlx::query(AssertSqlSafe(upsert_inputs.as_str()))
                     .bind(&ids)
                     .bind(&inputs)
+                    .bind(&stamps)
                     .execute(&mut *tx)
                     .await?;
             }
@@ -11312,6 +11316,91 @@ mod tests {
             a.last() < b.first() || b.last() < a.first(),
             "the ranges overlap: {a:?} and {b:?}"
         );
+    }
+
+    /// **A batch row carries every column it is given**, `ENQUEUED` with no attempt counted and no
+    /// owner; its `updated_at` and its input's `retention_timestamp` are its `created_at`.
+    #[tokio::test]
+    async fn a_batch_row_carries_its_columns() {
+        let db = dbos_test_support::test_database().await;
+        let pool = db.pool().await;
+        let sys = PostgresSystemDatabase::from_pool(
+            pool.clone(),
+            &Settings {
+                application_name: Some("batch-app"),
+                ..Settings::default()
+            },
+        );
+        let deadline = Timestamp::from_epoch_ms(an_hour_ahead());
+        let full = NewWorkflow {
+            class_name: Some("Class"),
+            config_name: Some("config"),
+            priority: 3,
+            timeout: Some(std::time::Duration::from_secs(90)),
+            deadline: Some(deadline),
+            executor_id: Some("executor"),
+            application_version: Some("v1"),
+            application_id: Some("app-id"),
+            authenticated_user: Some("alice"),
+            authenticated_roles: vec!["admin", "ops"],
+            assumed_role: Some("admin"),
+            schedule_name: Some("schedule"),
+            attributes: Some(r#"{"team": "kafka"}"#),
+            ..batch_row("columns-full", "orders", Some("key"))
+        };
+        let bare = NewWorkflow {
+            authenticated_user: Some(""),
+            application_name: Some("other-app"),
+            ..batch_row("columns-bare", "orders", None)
+        };
+        sys.enqueue_workflows(&[full, bare]).await.unwrap();
+
+        let row = sys.get_workflow("columns-full").await.unwrap().unwrap();
+        assert_eq!(row.status, WorkflowStatus::Enqueued);
+        assert_eq!(row.name.as_deref(), Some("batched"));
+        assert_eq!(row.class_name.as_deref(), Some("Class"));
+        assert_eq!(row.config_name.as_deref(), Some("config"));
+        assert_eq!(row.queue_name.as_deref(), Some("orders"));
+        assert_eq!(row.queue_partition_key.as_deref(), Some("key"));
+        assert_eq!(row.priority, 3);
+        assert_eq!(row.timeout, Some(std::time::Duration::from_secs(90)));
+        assert_eq!(row.deadline, Some(deadline));
+        assert_eq!(row.executor_id.as_deref(), Some("executor"));
+        assert_eq!(row.app_version.as_deref(), Some("v1"));
+        assert_eq!(row.app_id.as_deref(), Some("app-id"));
+        assert_eq!(row.app_name.as_deref(), Some("batch-app"), "the handle's");
+        assert_eq!(row.authenticated_user.as_deref(), Some("alice"));
+        assert_eq!(row.authenticated_roles, ["admin", "ops"]);
+        assert_eq!(row.assumed_role.as_deref(), Some("admin"));
+        assert_eq!(row.schedule_name.as_deref(), Some("schedule"));
+        assert_eq!(row.attributes.as_deref(), Some(r#"{"team": "kafka"}"#));
+        assert_eq!(row.serialization.as_deref(), Some("rust_serde"));
+        assert_eq!(row.input.as_deref(), Some("\"value\""));
+        assert_eq!(row.recovery_attempts, 0);
+        assert_eq!(row.owner_xid, None);
+        assert_eq!(row.parent_workflow_id, None);
+        assert_eq!(row.deduplication_id, None);
+        assert_eq!(row.delay_until, None);
+        assert!(!row.is_debounced);
+
+        let bare = sys.get_workflow("columns-bare").await.unwrap().unwrap();
+        assert_eq!(bare.authenticated_user, None, "an empty user is none");
+        assert_eq!(bare.app_name.as_deref(), Some("other-app"));
+        assert_eq!(bare.queue_partition_key, None);
+
+        let stamps: Vec<(String, i64, i64, i64)> = sqlx::query_as(
+            "SELECT s.workflow_uuid, s.created_at, s.updated_at, i.retention_timestamp \
+             FROM dbos.workflow_status s JOIN dbos.workflow_input i USING (workflow_uuid) \
+             ORDER BY s.workflow_uuid",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        assert_eq!(stamps.len(), 2);
+        for (id, created_at, updated_at, retention) in stamps {
+            assert_eq!(updated_at, created_at, "{id}");
+            assert_eq!(retention, created_at, "{id}");
+        }
     }
 
     /// **A batch replaces an input row a deleted workflow left behind**, its `retention_timestamp`
