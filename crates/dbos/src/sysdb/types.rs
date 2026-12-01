@@ -295,7 +295,7 @@ pub enum WorkflowStatus {
     /// Recovered more times than allowed, and parked rather than retried again.
     MaxRecoveryAttemptsExceeded,
     /// A status this build does not know, as stored.
-    Unknown(String),
+    Unknown(UnknownStatus),
 }
 
 impl WorkflowStatus {
@@ -310,7 +310,7 @@ impl WorkflowStatus {
             WorkflowStatus::Error => "ERROR",
             WorkflowStatus::Cancelled => "CANCELLED",
             WorkflowStatus::MaxRecoveryAttemptsExceeded => "MAX_RECOVERY_ATTEMPTS_EXCEEDED",
-            WorkflowStatus::Unknown(stored) => stored,
+            WorkflowStatus::Unknown(stored) => stored.as_str(),
         }
     }
 
@@ -383,13 +383,14 @@ impl WorkflowStatus {
 
 impl From<String> for WorkflowStatus {
     fn from(value: String) -> Self {
-        Self::known(&value).unwrap_or(WorkflowStatus::Unknown(value))
+        Self::known(&value).unwrap_or(WorkflowStatus::Unknown(UnknownStatus(value)))
     }
 }
 
 impl From<&str> for WorkflowStatus {
     fn from(value: &str) -> Self {
-        Self::known(value).unwrap_or_else(|| WorkflowStatus::Unknown(value.to_owned()))
+        Self::known(value)
+            .unwrap_or_else(|| WorkflowStatus::Unknown(UnknownStatus(value.to_owned())))
     }
 }
 
@@ -402,6 +403,46 @@ impl serde::Serialize for WorkflowStatus {
 impl<'de> serde::Deserialize<'de> for WorkflowStatus {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         <String as serde::Deserialize>::deserialize(deserializer).map(Self::from)
+    }
+}
+
+/// The stored spelling of a status this build does not know, carried by
+/// [`WorkflowStatus::Unknown`].
+///
+/// **Only reading a status builds one.** The field is private and there is no public constructor,
+/// so an `Unknown` holds a spelling [`WorkflowStatus::from`] could not match to a known status:
+/// there is no `Unknown("ERROR")` to be told apart from [`WorkflowStatus::Error`].
+///
+/// ```
+/// use dbos::sysdb::types::{UnknownStatus, WorkflowStatus};
+///
+/// let newer = WorkflowStatus::from("SOMETHING_NEWER");
+/// let WorkflowStatus::Unknown(stored) = &newer else { unreachable!() };
+/// let _: &UnknownStatus = stored;
+/// assert_eq!(stored.as_str(), "SOMETHING_NEWER");
+/// assert_eq!(WorkflowStatus::from("ERROR"), WorkflowStatus::Error);
+/// ```
+///
+/// Building one outside the crate does not compile, so the field must stay private:
+///
+/// ```compile_fail,E0603
+/// use dbos::sysdb::types::{UnknownStatus, WorkflowStatus};
+///
+/// let _ = WorkflowStatus::Unknown(UnknownStatus("ERROR".to_owned()));
+/// ```
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct UnknownStatus(String);
+
+impl UnknownStatus {
+    /// The stored spelling.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for UnknownStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
     }
 }
 
@@ -1392,7 +1433,10 @@ mod tests {
     #[test]
     fn an_unknown_status_keeps_its_spelling() {
         let newer = WorkflowStatus::from("SOMETHING_NEWER");
-        assert_eq!(newer, WorkflowStatus::Unknown("SOMETHING_NEWER".to_owned()));
+        let WorkflowStatus::Unknown(stored) = &newer else {
+            panic!("expected Unknown, got {newer:?}");
+        };
+        assert_eq!(stored.as_str(), "SOMETHING_NEWER");
         assert_eq!(newer.as_str(), "SOMETHING_NEWER");
         assert_eq!(newer.to_string(), "SOMETHING_NEWER");
         assert!(!newer.is_active());

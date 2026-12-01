@@ -17118,10 +17118,10 @@ async fn an_unknown_status_reads_as_its_stored_string() {
     start_and_set_status(&sys, &db, "wf-newer", "SOMETHING_NEWER", 0).await;
 
     let row = sys.get_workflow("wf-newer").await.unwrap().unwrap();
-    assert_eq!(
-        row.status,
-        WorkflowStatus::Unknown("SOMETHING_NEWER".to_owned())
-    );
+    let WorkflowStatus::Unknown(stored) = &row.status else {
+        panic!("expected Unknown, got {:?}", row.status);
+    };
+    assert_eq!(stored.as_str(), "SOMETHING_NEWER");
     assert!(!row.status.is_active());
     let listed = sys.list_workflows(&F::default(), None).await.unwrap();
     assert_eq!(listed.len(), 1);
