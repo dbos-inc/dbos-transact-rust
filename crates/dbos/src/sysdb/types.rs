@@ -633,14 +633,18 @@ impl std::fmt::Display for QualifiedWorkflowName {
 
 /// A row of `workflow_status`.
 ///
-/// **Shaped like the row, not like the domain.** Fields mirror columns one for one, including
-/// their nullability: `name` is `Option` because the column is. Identity concepts that group
+/// **Shaped like the row, not like the domain.** Fields mirror the columns a caller reads, one for
+/// one, including their nullability: `name` is `Option` because the column is. Identity concepts that group
 /// several columns — the `(name, class_name, config_name)` triple the registry keys on — are
 /// built from a record where they are needed, rather than being baked into it. Grouping them
 /// here would mean claiming `name` is non-null and quietly substituting an empty string when it
 /// is not, which is the kind of loss this layer should report rather than absorb.
 ///
 /// Every payload field holds encoded text — see the module documentation.
+///
+/// Bookkeeping columns stay off the record: `creator_xid` and `suspend_key`, which execution
+/// keeps, and `rate_limited`, which marks a workflow counted against its queue's rate-limit
+/// window.
 ///
 /// `Serialize`/`Deserialize` because a listing made from inside a workflow is checkpointed and
 /// replays from what it recorded, so the rows have to round-trip. The derives give the record its
