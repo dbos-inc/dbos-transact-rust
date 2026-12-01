@@ -12,7 +12,10 @@ use std::time::Duration;
 use dbos::__enterprise::{
     ConductorConnection, ConductorOptions, EnterpriseEngine, EnterpriseProvider, async_trait,
 };
-use dbos::{Config, DBOS, Enterprise, Error, StartOptions};
+use dbos::{
+    Config, CustomSerializer, DBOS, Enterprise, Error, Payload, PayloadSlot, Serializer,
+    StartOptions,
+};
 
 use dbos_test_support::{TestDatabase, test_database};
 
@@ -90,6 +93,34 @@ impl ConductorConnection for FakeConductor {
     }
 }
 
+/// Plain JSON under a name of its own, so that the engine's serializer can be told apart from the
+/// default.
+#[derive(Debug)]
+struct Plain;
+
+impl CustomSerializer for Plain {
+    fn name(&self) -> &str {
+        "plain_json"
+    }
+
+    fn serialize(
+        &self,
+        value: Payload<'_>,
+    ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+        Ok(serde_json::to_string(&value)?)
+    }
+
+    fn deserialize(
+        &self,
+        text: &str,
+        into: PayloadSlot<'_>,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let mut deserializer = serde_json::Deserializer::from_str(text);
+        into.fill(&mut deserializer)?;
+        Ok(deserializer.end()?)
+    }
+}
+
 fn config(app_name: &str, db: &TestDatabase) -> Config {
     Config {
         migrate: false,
@@ -121,10 +152,12 @@ async fn the_conductor_client_lives_inside_the_executor_s_lifetime() {
     let seen = Arc::new(Seen::default());
     let mut metadata = serde_json::Map::new();
     metadata.insert("region".to_owned(), "eu".into());
+    let serializer = Serializer::custom(Plain);
     let dbos = DBOS::new(with_conductor(
         Config {
             executor_id: Some("configured".to_owned()),
             conductor_executor_metadata: Some(metadata.clone()),
+            serializer: serializer.clone(),
             ..config("enterprise-lifecycle-app", &db)
         },
         &seen,
@@ -147,6 +180,11 @@ async fn the_conductor_client_lives_inside_the_executor_s_lifetime() {
     assert_eq!(engine.app_name(), "enterprise-lifecycle-app");
     assert_eq!(engine.app_version(), APP_VERSION);
     assert_eq!(engine.dbos_version(), env!("CARGO_PKG_VERSION"));
+    assert_eq!(
+        engine.serializer(),
+        &serializer,
+        "not the configured serializer"
+    );
 
     dbos.shutdown().await;
     assert_eq!(
