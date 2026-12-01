@@ -739,7 +739,8 @@ pub struct WorkflowRecord {
     /// Roles that user holds.
     ///
     /// Decoded from the column's JSON array, which this layer owns — see
-    /// [`NewWorkflow::authenticated_roles`]. A NULL column reads as empty.
+    /// [`NewWorkflow::authenticated_roles`]. `NULL`, the JSON `null` and blank text read as
+    /// empty.
     #[serde(default)]
     pub authenticated_roles: Vec<String>,
     /// Role actually assumed for this execution.
@@ -3596,7 +3597,8 @@ pub struct ScheduleRecord {
     pub last_fired_at: Option<Timestamp>,
     /// Whether missed firings are made up when a paused or stopped schedule resumes.
     pub automatic_backfill: bool,
-    /// The timezone the cron expression is read in, or `None` for UTC.
+    /// The timezone the cron expression is read in, or `None` for UTC, which a blank column also
+    /// reads as.
     pub cron_timezone: Option<String>,
     /// The queue firings are enqueued onto, or `None` for [`INTERNAL_QUEUE`](crate::sysdb::INTERNAL_QUEUE).
     pub queue_name: Option<String>,

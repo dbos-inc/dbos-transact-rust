@@ -843,6 +843,43 @@ async fn a_schedule_stored_with_an_empty_class_runs_the_free_function() {
     dbos.shutdown().await;
 }
 
+/// A schedule stored with a `''` time zone is read, and fires, as UTC, rather than being refused as
+/// an invalid zone on every read and every tick.
+#[dbos_test_support::test]
+async fn a_schedule_stored_with_an_empty_time_zone_fires_on_utc() {
+    let db = test_database().await;
+    let dbos = DBOS::new(config("sched-blank-zone-app", &db));
+    let (workflow, seen) = recorder(&dbos, "blank-zone-workflow");
+
+    // Stored before launch, so the scheduler first meets the row with its blank zone.
+    let spec =
+        ScheduleSpec::new("blank-zone", &workflow, EVERY_SECOND, &"blank".to_owned()).unwrap();
+    let client = client(Some("sched-blank-zone-app"), &db).await;
+    client.create_schedule(&spec).await.unwrap();
+    client.close().await;
+    let mut conn = db.admin_connection().await;
+    sqlx::query(sqlx::AssertSqlSafe(
+        "UPDATE dbos.workflow_schedules SET cron_timezone = '' \
+         WHERE schedule_name = 'blank-zone'",
+    ))
+    .execute(&mut conn)
+    .await
+    .unwrap();
+
+    dbos.launch().await.expect("launch failed");
+    let schedule = dbos.get_schedule("blank-zone").await.unwrap().unwrap();
+    assert_eq!(schedule.cron_timezone(), None);
+    let listed = dbos
+        .list_schedules(&ScheduleFilter::default())
+        .await
+        .unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].cron_timezone(), None);
+
+    eventually("the schedule fires", || !contexts(&seen).is_empty()).await;
+    dbos.shutdown().await;
+}
+
 /// A client's schedule for a workflow with no name is refused, rather than stored to be refused on
 /// every tick.
 #[dbos_test_support::test]

@@ -2023,20 +2023,23 @@ fn encode_roles(roles: &[&str]) -> Option<String> {
     (!roles.is_empty()).then(|| serde_json::to_string(roles).expect("a list of strings is JSON"))
 }
 
-/// Decodes the roles column, treating `NULL` as no roles.
+/// Decodes the roles column.
 ///
-/// A value that is not a JSON array of strings is [`Error::Malformed`]: it means another
-/// implementation wrote something this one does not understand, which is exactly what that
-/// variant is for.
-fn decode_roles(stored: Option<String>) -> Result<Vec<String>, Error> {
-    let Some(json) = stored else {
+/// `NULL`, the JSON `null` and blank text are all no roles: a shared database holds each for a
+/// workflow with none. Any other value that is not a JSON array of strings is
+/// [`Error::Malformed`]: it means another implementation wrote something this one does not
+/// understand, which is exactly what that variant is for.
+fn decode_roles(stored: Option<&str>) -> Result<Vec<String>, Error> {
+    let Some(json) = stored.filter(|s| !s.trim().is_empty()) else {
         return Ok(Vec::new());
     };
-    serde_json::from_str(&json).map_err(|e| {
-        Error::Malformed(format!(
-            "authenticated_roles is not a JSON array of strings: {e}"
-        ))
-    })
+    serde_json::from_str::<Option<Vec<String>>>(json)
+        .map(Option::unwrap_or_default)
+        .map_err(|e| {
+            Error::Malformed(format!(
+                "authenticated_roles is not a JSON array of strings: {e}"
+            ))
+        })
 }
 
 /// Which of the two things a checkpointed sleep is.
@@ -2324,7 +2327,10 @@ fn schedule_from_row(row: &sqlx::postgres::PgRow) -> Result<ScheduleRecord, Erro
         context: row.try_get("context")?,
         last_fired_at,
         automatic_backfill: row.try_get("automatic_backfill")?,
-        cron_timezone: row.try_get("cron_timezone")?,
+        // Blank is no time zone, as `NULL` is: a shared database holds either for UTC.
+        cron_timezone: row
+            .try_get::<Option<String>, _>("cron_timezone")?
+            .filter(|zone| !zone.trim().is_empty()),
         queue_name: row.try_get("queue_name")?,
         application_name: row.try_get("application_name")?,
     })
@@ -2597,9 +2603,7 @@ fn workflow_from_row(row: &sqlx::postgres::PgRow) -> Result<WorkflowRecord, Erro
         app_name: row.try_get("application_name")?,
         app_id: row.try_get("application_id")?,
         authenticated_user: row.try_get("authenticated_user")?,
-        authenticated_roles: decode_roles(
-            row.try_get::<Option<String>, _>("authenticated_roles")?,
-        )?,
+        authenticated_roles: decode_roles(row.try_get("authenticated_roles")?)?,
         assumed_role: row.try_get("assumed_role")?,
         request: row.try_get("request")?,
 

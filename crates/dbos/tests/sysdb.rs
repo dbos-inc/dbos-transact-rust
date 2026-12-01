@@ -4380,6 +4380,51 @@ async fn authenticated_roles_are_encoded_by_this_layer() {
     );
 }
 
+/// A roles column holding the JSON `null` or blank text reads as no roles, rather than failing the
+/// read and every listing that meets the row. A value that is not a list at all still fails.
+#[tokio::test]
+async fn a_roles_column_holding_null_or_blank_text_reads_as_no_roles() {
+    use dbos::sysdb::types::WorkflowFilter as F;
+    let (sys, db) = sysdb().await;
+    let mut conn = db.admin_connection().await;
+    let mut set_roles = async |id: &str, roles: &str| {
+        sys.init_workflow(&workflow(id), None, WorkflowIdReusePolicy::ReturnExisting)
+            .await
+            .unwrap();
+        sqlx::query(
+            "UPDATE dbos.workflow_status SET authenticated_roles = $2 WHERE workflow_uuid = $1",
+        )
+        .bind(id)
+        .bind(roles)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    };
+
+    let empty = ["null", "", "  "];
+    for (i, roles) in empty.iter().enumerate() {
+        let id = format!("wf-no-roles-{i}");
+        set_roles(&id, roles).await;
+        let read = sys.get_workflow(&id).await.unwrap().unwrap();
+        assert!(
+            read.authenticated_roles.is_empty(),
+            "{roles:?} read as roles"
+        );
+    }
+    let listed = sys.list_workflows(&F::default(), None).await.unwrap();
+    assert_eq!(listed.len(), empty.len());
+    assert!(listed.iter().all(|w| w.authenticated_roles.is_empty()));
+
+    for (i, roles) in ["{}", "not json"].iter().enumerate() {
+        let id = format!("wf-bad-roles-{i}");
+        set_roles(&id, roles).await;
+        assert!(
+            matches!(sys.get_workflow(&id).await, Err(Error::Malformed(_))),
+            "{roles:?} read as a list of roles"
+        );
+    }
+}
+
 /// A duplicate submission does not take the executor stamp from the executor that owns the work.
 ///
 /// A re-stamp would hand `executor_id` to whoever submitted last. That misdirects recovery: the
