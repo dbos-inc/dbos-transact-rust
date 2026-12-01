@@ -4380,6 +4380,77 @@ async fn authenticated_roles_are_encoded_by_this_layer() {
     );
 }
 
+/// A roles column holding the JSON `null` or the empty string reads as no roles, rather than failing the
+/// read and every listing that meets the row. A value that is not a list at all still fails.
+#[tokio::test]
+async fn a_roles_column_holding_null_or_an_empty_string_reads_as_no_roles() {
+    use dbos::sysdb::types::WorkflowFilter as F;
+    let (sys, db) = sysdb().await;
+    let mut conn = db.admin_connection().await;
+    let mut set_roles = async |id: &str, roles: &str| {
+        sys.init_workflow(&workflow(id), None, WorkflowIdReusePolicy::ReturnExisting)
+            .await
+            .unwrap();
+        sqlx::query(
+            "UPDATE dbos.workflow_status SET authenticated_roles = $2 WHERE workflow_uuid = $1",
+        )
+        .bind(id)
+        .bind(roles)
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    };
+
+    let empty = ["null", ""];
+    for (i, roles) in empty.iter().enumerate() {
+        let id = format!("wf-no-roles-{i}");
+        set_roles(&id, roles).await;
+        let read = sys.get_workflow(&id).await.unwrap().unwrap();
+        assert!(
+            read.authenticated_roles.is_empty(),
+            "{roles:?} read as roles"
+        );
+    }
+    let listed = sys.list_workflows(&F::default(), None).await.unwrap();
+    assert_eq!(listed.len(), empty.len());
+    assert!(listed.iter().all(|w| w.authenticated_roles.is_empty()));
+
+    for (i, roles) in ["{}", "not json"].iter().enumerate() {
+        let id = format!("wf-bad-roles-{i}");
+        set_roles(&id, roles).await;
+        assert!(
+            matches!(sys.get_workflow(&id).await, Err(Error::Malformed(_))),
+            "{roles:?} read as a list of roles"
+        );
+    }
+}
+
+/// An empty `authenticated_user` or `assumed_role` reads as `None`, as this layer writes an empty
+/// one, so "no user" reads the same whoever wrote the row.
+#[tokio::test]
+async fn an_empty_user_and_role_read_as_none() {
+    let (sys, db) = sysdb().await;
+    sys.init_workflow(
+        &workflow("wf-empty-user"),
+        None,
+        WorkflowIdReusePolicy::ReturnExisting,
+    )
+    .await
+    .unwrap();
+    let mut conn = db.admin_connection().await;
+    sqlx::query(sqlx::AssertSqlSafe(
+        "UPDATE dbos.workflow_status SET authenticated_user = '', assumed_role = '' \
+         WHERE workflow_uuid = 'wf-empty-user'",
+    ))
+    .execute(&mut conn)
+    .await
+    .unwrap();
+
+    let read = sys.get_workflow("wf-empty-user").await.unwrap().unwrap();
+    assert_eq!(read.authenticated_user, None);
+    assert_eq!(read.assumed_role, None);
+}
+
 /// A duplicate submission does not take the executor stamp from the executor that owns the work.
 ///
 /// A re-stamp would hand `executor_id` to whoever submitted last. That misdirects recovery: the
@@ -14475,6 +14546,58 @@ async fn updating_a_schedule_touches_only_its_definition() {
     assert_eq!(after.schedule_id, before.schedule_id);
     assert_eq!(after.status, ScheduleStatus::Paused);
     assert_eq!(after.last_fired_at, before.last_fired_at);
+}
+
+/// A schedule created, applied or updated with an empty queue name or time zone stores `NULL`, so
+/// each column has one spelling for none and reads back as written.
+#[tokio::test]
+async fn an_empty_schedule_queue_or_zone_is_stored_as_null() {
+    let (sys, db) = sysdb().await;
+    let mut conn = db.admin_connection().await;
+    let mut stored = async |name: &str| -> (Option<String>, Option<String>) {
+        sqlx::query_as(
+            "SELECT queue_name, cron_timezone FROM dbos.workflow_schedules \
+             WHERE schedule_name = $1",
+        )
+        .bind(name)
+        .fetch_one(&mut conn)
+        .await
+        .unwrap()
+    };
+    let empty = |name| NewSchedule {
+        queue_name: Some(""),
+        cron_timezone: Some(""),
+        ..NewSchedule::new(name, "generate_report", "0 0 * * *")
+    };
+
+    sys.create_schedule(&empty("created"), None).await.unwrap();
+    assert_eq!(stored("created").await, (None, None));
+
+    sys.apply_schedules(&[empty("applied")]).await.unwrap();
+    assert_eq!(stored("applied").await, (None, None));
+
+    sys.create_schedule(
+        &NewSchedule {
+            queue_name: Some("reports"),
+            cron_timezone: Some("Europe/London"),
+            ..NewSchedule::new("updated", "generate_report", "0 0 * * *")
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    sys.update_schedule(
+        "updated",
+        &ScheduleUpdate {
+            queue_name: Change::Set(Some("")),
+            cron_timezone: Change::Set(Some("")),
+            ..Default::default()
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(stored("updated").await, (None, None));
 }
 
 /// A write addressed to a name nothing holds is an error rather than a silent no-op.
