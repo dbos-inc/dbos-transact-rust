@@ -75,7 +75,7 @@ impl HandOff {
             HandOff::Recovery => {
                 let moved = reader(db)
                     .await
-                    .reenqueue_for_recovery(&["local"], APP_VERSION, INTERNAL_QUEUE)
+                    .reenqueue_for_recovery(&["local"], Some(APP_VERSION), INTERNAL_QUEUE)
                     .await
                     .expect("re-enqueue failed");
                 assert_eq!(moved, [workflow_id]);

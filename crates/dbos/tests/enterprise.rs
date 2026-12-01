@@ -12,6 +12,9 @@ use std::time::Duration;
 use dbos::__enterprise::{
     ConductorConnection, ConductorOptions, EnterpriseEngine, EnterpriseProvider, async_trait,
 };
+use dbos::sysdb::SystemDatabase;
+use dbos::sysdb::postgres::{PostgresSystemDatabase, Settings};
+use dbos::sysdb::types::WorkflowStatus;
 use dbos::{
     Config, CustomSerializer, DBOS, Enterprise, Error, Payload, PayloadSlot, Serializer,
     StartOptions,
@@ -260,6 +263,78 @@ async fn the_engine_recovers_the_executors_conductor_names() {
         .await
         .expect("the recovered workflow never ran");
     assert_eq!(entered.load(Ordering::SeqCst), 2);
+
+    survivor.shutdown().await;
+}
+
+/// Conductor's recovery request reaches a workflow of another application version, which recovery
+/// at launch leaves alone, and re-enqueues it on its own version.
+#[dbos_test_support::test]
+async fn the_engine_recovers_workflows_of_every_application_version() {
+    let db = test_database().await;
+    let reader = PostgresSystemDatabase::from_pool(db.pool().await, &Settings::default());
+    let build = |version: &str, config: Config| {
+        let dbos = DBOS::new(Config {
+            app_version: Some(version.to_owned()),
+            ..config
+        });
+        let workflow = dbos
+            .register_workflow("target", async |()| Ok::<u32, Error>(1))
+            .unwrap();
+        (dbos, workflow)
+    };
+    let executor = || Config {
+        executor_id: Some("versioned-executor".to_owned()),
+        ..config("enterprise-version-app", &db)
+    };
+
+    let id = "left-pending-on-v1";
+    let (old, workflow) = build("v1", executor());
+    old.launch().await.expect("launch failed");
+    let handle = workflow
+        .start_with(
+            (),
+            StartOptions {
+                workflow_id: Some(id),
+                ..StartOptions::default()
+            },
+        )
+        .await
+        .expect("start failed");
+    assert_eq!(handle.result().await.expect("the workflow failed"), 1);
+    old.shutdown().await;
+    let updated =
+        sqlx::query("UPDATE dbos.workflow_status SET status = 'PENDING' WHERE workflow_uuid = $1")
+            .bind(id)
+            .execute(&mut db.admin_connection().await)
+            .await
+            .expect("update failed");
+    assert_eq!(updated.rows_affected(), 1);
+
+    // Recovery at launch covers only the executor's own version.
+    let (relaunched, _workflow) = build("v2", executor());
+    relaunched.launch().await.expect("relaunch failed");
+    let row = reader.get_workflow(id).await.unwrap().unwrap();
+    assert_eq!(row.status, WorkflowStatus::Pending);
+    assert_eq!(row.executor_id.as_deref(), Some("versioned-executor"));
+    relaunched.shutdown().await;
+
+    // Conductor's recovery re-enqueues it on its own version, which this executor does not run.
+    let seen = Arc::new(Seen::default());
+    let (survivor, _workflow) = build(
+        "v2",
+        with_conductor(config("enterprise-version-app", &db), &seen),
+    );
+    survivor.launch().await.expect("launch failed");
+    let recovered = seen
+        .engine()
+        .recover(&["versioned-executor"])
+        .await
+        .expect("recovery failed");
+    assert_eq!(recovered, [id]);
+    let row = reader.get_workflow(id).await.unwrap().unwrap();
+    assert_eq!(row.status, WorkflowStatus::Enqueued);
+    assert_eq!(row.app_version.as_deref(), Some("v1"));
 
     survivor.shutdown().await;
 }

@@ -1,8 +1,10 @@
-//! Recovery on launch, against real databases.
+//! Recovery, on launch and on request, against real databases.
 //!
-//! Every abandonment here is a real one: a workflow is started, cut down mid-flight by
-//! `shutdown`, and left `PENDING` — then a relaunch recovers it. That is the crash-and-resume
-//! demonstration recovery exists for, minus only the process boundary.
+//! The tests of recovery on launch abandon a workflow for real: it is started, cut down
+//! mid-flight by `shutdown`, and left `PENDING` — then a relaunch recovers it. That is the
+//! crash-and-resume demonstration recovery exists for, minus only the process boundary. The tests
+//! of `DBOS::recover_workflows` mark a finished workflow `PENDING` on a dead executor with an
+//! `UPDATE` instead.
 
 // Runs off tokio too, through `#[dbos_test_support::test]`, so spawning and timers go through
 // `dbos::__rt`: a direct tokio call would panic there. `clippy.toml` lists what that rules out.
@@ -15,9 +17,11 @@ use std::time::Duration;
 use dbos::sysdb::postgres::{PostgresSystemDatabase, Settings};
 use dbos::sysdb::types::{WorkflowRecord, WorkflowStatus};
 use dbos::sysdb::{INTERNAL_QUEUE, SystemDatabase};
-use dbos::{Config, DBOS, Error, QueueConflict, QueueOptions, QueueRequest, StartOptions};
+use dbos::{
+    Config, DBOS, EngineOnly, Error, QueueConflict, QueueOptions, QueueRequest, StartOptions,
+};
 
-use dbos_test_support::{TestDatabase, test_database};
+use dbos_test_support::{TestDatabase, raw_database, test_database};
 
 /// Everything here waits on real databases and background tasks; nothing legitimate takes this
 /// long, so a hang fails fast instead of holding CI.
@@ -883,6 +887,299 @@ async fn a_step_whose_result_cannot_be_encoded_is_not_run_again_on_recovery() {
     let row = await_status(&reader, &workflow_id, WorkflowStatus::Success).await;
     assert_eq!(row.output.as_deref(), Some("\"step result\""));
     assert_eq!(runs.load(Ordering::SeqCst), 1, "the step ran again");
+
+    dbos.shutdown().await;
+}
+
+/// Marks a workflow `PENDING` on `executor_id`, as an executor that died running it leaves it.
+async fn mark_pending(db: &TestDatabase, workflow_id: &str, executor_id: &str) {
+    let updated = sqlx::query(
+        "UPDATE dbos.workflow_status SET status = 'PENDING', executor_id = $2 \
+         WHERE workflow_uuid = $1",
+    )
+    .bind(workflow_id)
+    .bind(executor_id)
+    .execute(&mut db.admin_connection().await)
+    .await
+    .expect("update failed");
+    assert_eq!(updated.rows_affected(), 1, "no workflow {workflow_id}");
+}
+
+/// `recover_workflows` re-enqueues the named executors' `PENDING` workflows and returns their ids,
+/// and is refused inside a workflow or a step.
+#[dbos_test_support::test]
+async fn recover_workflows_re_enqueues_the_named_executors_workflows() {
+    let db = test_database().await;
+    let reader = reader(&db).await;
+    let runs = Arc::new(AtomicU32::new(0));
+    let dbos = DBOS::new(config("recover-workflows-app", &db));
+    let target = {
+        let runs = Arc::clone(&runs);
+        dbos.register_workflow("target", move |x: u32| {
+            let runs = Arc::clone(&runs);
+            async move {
+                runs.fetch_add(1, Ordering::SeqCst);
+                Ok::<u32, Error>(x)
+            }
+        })
+        .unwrap()
+    };
+    let recovering = {
+        let dbos = dbos.clone();
+        dbos.clone()
+            .register_workflow("recovering", move |ids: Vec<String>| {
+                let dbos = dbos.clone();
+                async move {
+                    let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+                    Ok::<usize, Error>(dbos.recover_workflows(&ids).await?.len())
+                }
+            })
+            .unwrap()
+    };
+    let with_recovering_step = {
+        let dbos = dbos.clone();
+        dbos.clone()
+            .register_workflow("with-recovering-step", move |ids: Vec<String>| {
+                let dbos = dbos.clone();
+                async move {
+                    dbos::step("recovering", || {
+                        let (dbos, ids) = (dbos.clone(), ids.clone());
+                        async move {
+                            let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+                            Ok::<usize, Error>(dbos.recover_workflows(&ids).await?.len())
+                        }
+                    })
+                    .await
+                }
+            })
+            .unwrap()
+    };
+    dbos.launch().await.expect("launch failed");
+    let live = dbos.executor_id().unwrap();
+
+    let id = "recover-workflows-target";
+    let handle = target
+        .start_with(
+            5,
+            StartOptions {
+                workflow_id: Some(id),
+                ..StartOptions::default()
+            },
+        )
+        .await
+        .expect("start failed");
+    assert_eq!(handle.result().await.expect("the workflow failed"), 5);
+    mark_pending(&db, id, "dead-executor").await;
+
+    // Only the named executors' workflows are recovered.
+    let none = dbos
+        .recover_workflows(&["other-executor"])
+        .await
+        .expect("recovery failed");
+    assert!(none.is_empty(), "recovered another executor's workflow");
+    let recovered = dbos
+        .recover_workflows(&["dead-executor"])
+        .await
+        .expect("recovery failed");
+    assert_eq!(recovered, [id]);
+    let handle = dbos
+        .retrieve_workflow::<u32, EngineOnly>(id)
+        .expect("retrieve failed");
+    let output = dbos::__rt::timeout(DEADLINE, handle.result())
+        .await
+        .expect("the recovered workflow never finished")
+        .expect("the recovered workflow failed");
+    assert_eq!(output, 5);
+    assert_eq!(runs.load(Ordering::SeqCst), 2);
+    let row = reader.get_workflow(id).await.unwrap().unwrap();
+    assert_eq!(row.executor_id.as_deref(), Some(live.as_str()));
+    assert_eq!(row.recovery_attempts, 2);
+
+    // A workflow a live executor holds is not recovered for the dead one.
+    mark_pending(&db, id, &live).await;
+    let none = dbos
+        .recover_workflows(&["dead-executor"])
+        .await
+        .expect("recovery failed");
+    assert!(none.is_empty(), "recovered a live executor's workflow");
+
+    // Refused from a workflow and from a step, and nothing is re-enqueued.
+    mark_pending(&db, id, "dead-executor").await;
+    let err = recovering
+        .run(vec!["dead-executor".to_owned()])
+        .await
+        .unwrap_err();
+    assert!(matches!(err, Error::InsideWorkflow { .. }), "{err}");
+    let err = with_recovering_step
+        .run(vec!["dead-executor".to_owned()])
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("cannot recover workflows from within a workflow"),
+        "{err}"
+    );
+    let row = reader.get_workflow(id).await.unwrap().unwrap();
+    assert_eq!(row.status, WorkflowStatus::Pending);
+    assert_eq!(row.executor_id.as_deref(), Some("dead-executor"));
+    assert_eq!(runs.load(Ordering::SeqCst), 2);
+
+    dbos.shutdown().await;
+}
+
+/// `recover_workflows` reaches a workflow of another application version and frees its queue's
+/// slot; the workflow stays on its own version, which only an executor running it dequeues.
+#[dbos_test_support::test]
+async fn recover_workflows_reaches_every_application_version() {
+    const QUEUE: &str = "recover-any-version";
+
+    let db = test_database().await;
+    let reader = reader(&db).await;
+    let launch = async |version: &str| {
+        let dbos = DBOS::new(Config {
+            app_version: Some(version.to_owned()),
+            ..config("recover-any-version-app", &db)
+        });
+        let target = dbos
+            .register_workflow("target", async |x: String| Ok::<String, Error>(x))
+            .unwrap();
+        dbos.launch().await.expect("launch failed");
+        dbos.register_queue(
+            QUEUE,
+            QueueOptions {
+                concurrency: Some(1),
+                polling_interval: Duration::from_millis(100),
+                ..QueueOptions::default()
+            },
+            QueueConflict::AlwaysUpdate,
+        )
+        .await
+        .expect("queue registration failed");
+        (dbos, target)
+    };
+    let enqueue = |id| StartOptions {
+        workflow_id: id,
+        queue: Some(QueueRequest::new(QUEUE)),
+        ..StartOptions::default()
+    };
+    let pending_on_queue = async || -> i64 {
+        sqlx::query_scalar(
+            "SELECT count(*) FROM dbos.workflow_status \
+             WHERE queue_name = $1 AND status = 'PENDING'",
+        )
+        .bind(QUEUE)
+        .fetch_one(&mut db.admin_connection().await)
+        .await
+        .expect("count failed")
+    };
+
+    let id = "recover-any-version-v1";
+    let (v1, target) = launch("v1").await;
+    let handle = target
+        .start_with("v1".to_owned(), enqueue(Some(id)))
+        .await
+        .expect("enqueue failed");
+    let output = dbos::__rt::timeout(DEADLINE, handle.result())
+        .await
+        .expect("the v1 workflow never finished")
+        .expect("the v1 workflow failed");
+    assert_eq!(output, "v1");
+    v1.shutdown().await;
+    mark_pending(&db, id, "dead-executor").await;
+
+    // A v2 process recovers the dead executor's v1 workflow, freeing the queue's only slot.
+    let (v2, target) = launch("v2").await;
+    assert_eq!(pending_on_queue().await, 1);
+    let recovered = v2
+        .recover_workflows(&["dead-executor"])
+        .await
+        .expect("recovery failed");
+    assert_eq!(recovered, [id]);
+    assert_eq!(pending_on_queue().await, 0);
+
+    // v2 runs its own workflow on that queue, and leaves the v1 workflow where it is.
+    let handle = target
+        .start_with("v2".to_owned(), enqueue(None))
+        .await
+        .expect("enqueue failed");
+    let output = dbos::__rt::timeout(DEADLINE, handle.result())
+        .await
+        .expect("the v2 workflow never ran: the v1 workflow kept the queue's slot")
+        .expect("the v2 workflow failed");
+    assert_eq!(output, "v2");
+    let row = reader.get_workflow(id).await.unwrap().unwrap();
+    assert_eq!(row.status, WorkflowStatus::Enqueued);
+    assert_eq!(row.app_version.as_deref(), Some("v1"));
+    v2.shutdown().await;
+
+    // A v1 process runs it.
+    let (v1, _target) = launch("v1").await;
+    let output = dbos::__rt::timeout(
+        DEADLINE,
+        v1.retrieve_workflow::<String, EngineOnly>(id)
+            .unwrap()
+            .result(),
+    )
+    .await
+    .expect("the recovered v1 workflow never ran")
+    .expect("the recovered v1 workflow failed");
+    assert_eq!(output, "v1");
+    v1.shutdown().await;
+}
+
+/// When the re-enqueue fails, `recover_workflows` returns the statement's error rather than an
+/// empty list, and the workflow is still `PENDING` on the dead executor.
+#[dbos_test_support::test]
+async fn recover_workflows_fails_with_the_statements_error() {
+    // A database of its own, never pooled: the test renames a column and leaves it renamed.
+    let db = raw_database().await;
+    let dbos = DBOS::new(Config {
+        migrate: true,
+        ..config("recover-workflows-error-app", &db)
+    });
+    let target = dbos
+        .register_workflow("target", async |x: u32| Ok::<u32, Error>(x))
+        .unwrap();
+    dbos.launch().await.expect("launch failed");
+
+    let id = "recover-workflows-error";
+    let handle = target
+        .start_with(
+            5,
+            StartOptions {
+                workflow_id: Some(id),
+                ..StartOptions::default()
+            },
+        )
+        .await
+        .expect("start failed");
+    assert_eq!(handle.result().await.expect("the workflow failed"), 5);
+    mark_pending(&db, id, "dead-executor").await;
+
+    // The statement sets this column, so with it renamed the statement fails.
+    let mut admin = db.admin_connection().await;
+    sqlx::query(
+        "ALTER TABLE dbos.workflow_status \
+         RENAME COLUMN started_at_epoch_ms TO started_at_epoch_ms_hidden",
+    )
+    .execute(&mut admin)
+    .await
+    .expect("rename failed");
+    let result = dbos::__rt::timeout(DEADLINE, dbos.recover_workflows(&["dead-executor"]))
+        .await
+        .expect("recovery never returned");
+
+    let err = result.expect_err("a failed re-enqueue was reported as a recovery");
+    assert!(matches!(err, Error::SystemDatabase(_)), "{err}");
+    let (status, executor_id): (String, String) = sqlx::query_as(
+        "SELECT status, executor_id FROM dbos.workflow_status WHERE workflow_uuid = $1",
+    )
+    .bind(id)
+    .fetch_one(&mut admin)
+    .await
+    .expect("read failed");
+    assert_eq!(status, "PENDING");
+    assert_eq!(executor_id, "dead-executor");
 
     dbos.shutdown().await;
 }
