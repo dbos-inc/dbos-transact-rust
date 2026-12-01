@@ -4451,54 +4451,6 @@ async fn an_empty_user_and_role_read_as_none() {
     assert_eq!(read.assumed_role, None);
 }
 
-/// A fork of a row another SDK wrote with `''` for no user or role, and `''`, `'null'` or `'[]'`
-/// for no roles, stores each as `NULL`, the one spelling this layer writes.
-#[tokio::test]
-async fn a_fork_stores_a_sources_empty_auth_as_null() {
-    let (sys, db) = sysdb().await;
-    let mut conn = db.admin_connection().await;
-    for (i, roles) in ["", "null", "[]"].iter().enumerate() {
-        let source = format!("wf-peer-auth-{i}");
-        let fork = format!("{source}-fork");
-        sys.init_workflow(
-            &workflow(&source),
-            None,
-            WorkflowIdReusePolicy::ReturnExisting,
-        )
-        .await
-        .unwrap();
-        sqlx::query(
-            "UPDATE dbos.workflow_status \
-             SET authenticated_user = '', assumed_role = '', authenticated_roles = $2 \
-             WHERE workflow_uuid = $1",
-        )
-        .bind(&source)
-        .bind(roles)
-        .execute(&mut conn)
-        .await
-        .unwrap();
-
-        let forks = [Fork {
-            original_id: &source,
-            forked_id: Some(&fork),
-            start_step: 0,
-        }];
-        sys.fork_workflows(&forks, &ForkOptions::default(), None)
-            .await
-            .unwrap();
-
-        let stored: (Option<String>, Option<String>, Option<String>) = sqlx::query_as(
-            "SELECT authenticated_user, assumed_role, authenticated_roles \
-             FROM dbos.workflow_status WHERE workflow_uuid = $1",
-        )
-        .bind(&fork)
-        .fetch_one(&mut conn)
-        .await
-        .unwrap();
-        assert_eq!(stored, (None, None, None), "roles {roles:?}");
-    }
-}
-
 /// A duplicate submission does not take the executor stamp from the executor that owns the work.
 ///
 /// A re-stamp would hand `executor_id` to whoever submitted last. That misdirects recovery: the

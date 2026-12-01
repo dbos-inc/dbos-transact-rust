@@ -1528,11 +1528,8 @@ impl PostgresSystemDatabase {
                 queue_partition_key, priority, forked_from, attributes, workflow_timeout_ms, \
                 application_name) \
              SELECT m.fork_id, 'ENQUEUED', w.name, w.class_name, w.config_name, \
-                COALESCE($4, w.application_version), w.application_id, \
-                NULLIF(w.authenticated_user, ''), \
-                CASE WHEN w.authenticated_roles IN ('', 'null', '[]') THEN NULL \
-                     ELSE w.authenticated_roles END, \
-                NULLIF(w.assumed_role, ''), w.serialization, w.request, \
+                COALESCE($4, w.application_version), w.application_id, w.authenticated_user, \
+                w.authenticated_roles, w.assumed_role, w.serialization, w.request, \
                 COALESCE($5, NULLIF(w.queue_name, ''), $9), \
                 COALESCE($6, NULLIF(w.queue_partition_key, '')), COALESCE(w.priority, 0), \
                 w.workflow_uuid, w.attributes, $7, \
