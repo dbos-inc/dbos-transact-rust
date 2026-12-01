@@ -2146,6 +2146,124 @@ fn now_ms_plus_sql(operand: &str) -> String {
     )
 }
 
+/// The most workflows one statement of [`enqueue_workflows`](SystemDatabase::enqueue_workflows)
+/// inserts.
+const WORKFLOWS_PER_BATCH_STATEMENT: usize = 500;
+
+/// Refuses a workflow the batch enqueue does not write: one that would not start `ENQUEUED`, or
+/// that carries a deduplication id or a debounce.
+fn refuse_unbatchable(workflow: &NewWorkflow<'_>) -> Result<(), Error> {
+    let refuse = |field: &'static str, detail: String| {
+        Err(Error::InvalidInput {
+            field: field.into(),
+            detail,
+        })
+    };
+    match workflow.initial_status() {
+        WorkflowStatus::Enqueued => {}
+        status => {
+            return refuse(
+                if workflow.queue_name.is_none() {
+                    "queue_name"
+                } else {
+                    "delay"
+                },
+                format!(
+                    "a batch enqueue only inserts ENQUEUED workflows, but {} would be {}",
+                    workflow.workflow_id,
+                    status.as_str()
+                ),
+            );
+        }
+    }
+    for (field, set) in [
+        ("deduplication_id", workflow.deduplication_id.is_some()),
+        ("is_debounced", workflow.is_debounced),
+        ("debounce_timeout", workflow.debounce_timeout.is_some()),
+    ] {
+        if set {
+            return refuse(
+                field,
+                format!(
+                    "a batch enqueue does not take one, but {} has one",
+                    workflow.workflow_id
+                ),
+            );
+        }
+    }
+    Ok(())
+}
+
+/// A chunk of a batch enqueue's rows, in id order, as the column arrays its insert binds.
+struct BatchColumns<'a> {
+    workflow_ids: Vec<&'a str>,
+    names: Vec<Option<&'a str>>,
+    class_names: Vec<Option<&'a str>>,
+    config_names: Vec<Option<&'a str>>,
+    queue_names: Vec<Option<&'a str>>,
+    priorities: Vec<i32>,
+    partition_keys: Vec<Option<&'a str>>,
+    authenticated_users: Vec<Option<&'a str>>,
+    assumed_roles: Vec<Option<&'a str>>,
+    authenticated_roles: Vec<Option<String>>,
+    executor_ids: Vec<Option<&'a str>>,
+    application_versions: Vec<Option<&'a str>>,
+    application_ids: Vec<Option<&'a str>>,
+    timeouts_ms: Vec<Option<i64>>,
+    deadlines_ms: Vec<Option<i64>>,
+    serializations: Vec<Option<&'a str>>,
+    attributes: Vec<Option<&'a str>>,
+    schedule_names: Vec<Option<&'a str>>,
+    application_names: Vec<Option<&'a str>>,
+    inputs: Vec<Option<&'a str>>,
+}
+
+impl<'a> BatchColumns<'a> {
+    /// `rows` are each workflow with its key and its place within the key.
+    fn of(
+        rows: &[(&'a NewWorkflow<'a>, Option<usize>, i64)],
+        application_name: Option<&'a str>,
+    ) -> Result<Self, Error> {
+        let field = |get: fn(&NewWorkflow<'a>) -> Option<&'a str>| {
+            rows.iter().map(|(w, _, _)| get(w)).collect::<Vec<_>>()
+        };
+        Ok(Self {
+            workflow_ids: rows.iter().map(|(w, _, _)| w.workflow_id).collect(),
+            names: field(|w| w.name),
+            class_names: field(|w| w.class_name),
+            config_names: field(|w| w.config_name),
+            queue_names: field(|w| w.queue_name),
+            priorities: rows.iter().map(|(w, _, _)| w.priority).collect(),
+            partition_keys: field(|w| w.queue_partition_key),
+            authenticated_users: field(|w| empty_to_none(w.authenticated_user)),
+            assumed_roles: field(|w| empty_to_none(w.assumed_role)),
+            authenticated_roles: rows
+                .iter()
+                .map(|(w, _, _)| encode_roles(&w.authenticated_roles))
+                .collect(),
+            executor_ids: field(|w| w.executor_id),
+            application_versions: field(|w| w.application_version),
+            application_ids: field(|w| w.application_id),
+            timeouts_ms: rows
+                .iter()
+                .map(|(w, _, _)| w.timeout.map(|d| duration_to_ms("timeout", d)).transpose())
+                .collect::<Result<_, _>>()?,
+            deadlines_ms: rows
+                .iter()
+                .map(|(w, _, _)| w.deadline.map(Timestamp::as_epoch_ms))
+                .collect(),
+            serializations: field(|w| w.serialization),
+            attributes: field(|w| w.attributes),
+            schedule_names: field(|w| w.schedule_name),
+            application_names: rows
+                .iter()
+                .map(|(w, _, _)| w.application_name.or(application_name))
+                .collect(),
+            inputs: field(|w| w.input),
+        })
+    }
+}
+
 /// What a timeout writes: a cancel's columns plus `owner_xid`, so no execution holds the row.
 fn timed_out_set_sql() -> String {
     format!(
@@ -3889,6 +4007,96 @@ impl PostgresSystemDatabase {
         })
         .await
     }
+
+    /// One attempt of [`enqueue_workflows`](SystemDatabase::enqueue_workflows): reserves each
+    /// key's `created_at` range, then inserts the batch. Returns the ids inserted.
+    async fn enqueue_batch(
+        &self,
+        chunks: &[BatchColumns<'_>],
+    ) -> Result<HashSet<String>, Error> {
+        let (workflow_table, input_table) = (
+            self.tables.workflow_status.as_str(),
+            self.tables.workflow_input.as_str(),
+        );
+        let insert = format!(
+            "INSERT INTO {workflow_table} (workflow_uuid, status, name, class_name, config_name, \
+             queue_name, priority, queue_partition_key, authenticated_user, assumed_role, \
+             authenticated_roles, executor_id, application_version, application_id, \
+             workflow_timeout_ms, workflow_deadline_epoch_ms, serialization, attributes, \
+             schedule_name, application_name, recovery_attempts, created_at, updated_at) \
+             SELECT r.workflow_uuid, 'ENQUEUED', r.name, r.class_name, r.config_name, \
+                    r.queue_name, r.priority, r.queue_partition_key, r.authenticated_user, \
+                    r.assumed_role, r.authenticated_roles, r.executor_id, \
+                    r.application_version, r.application_id, r.timeout_ms, r.deadline_ms, \
+                    r.serialization, r.attributes::jsonb, r.schedule_name, \
+                   FROM unnest($1::text[], $2::text[], $3::text[], $4::text[], $5::text[], \
+                               $6::int4[], $7::text[], $8::text[], $9::text[], $10::text[], \
+                               $11::text[], $12::text[], $13::text[], $14::int8[], \
+                               $15::int8[], $16::text[], $17::text[], $18::text[], \
+                               $19::text[], $20::int8[]) \
+                     AS u(workflow_uuid, name, class_name, config_name, queue_name, priority, \
+                          queue_partition_key, authenticated_user, assumed_role, \
+                          authenticated_roles, executor_id, application_version, \
+                          application_id, timeout_ms, deadline_ms, serialization, attributes, \
+                          schedule_name, application_name, reserved)) AS r \
+             ON CONFLICT (workflow_uuid) DO NOTHING \
+             RETURNING workflow_uuid, created_at"
+        );
+        // Only for the rows this batch inserted, so a workflow that already existed keeps the input
+        // it was recorded with. An upsert, as an input row can outlive its status row.
+        let upsert_inputs = format!(
+            "INSERT INTO {input_table} (workflow_uuid, inputs, retention_timestamp) \
+             SELECT * FROM unnest($1::text[], $2::text[], $3::int8[]) \
+             ON CONFLICT (workflow_uuid) DO UPDATE SET inputs = EXCLUDED.inputs, \
+        );
+
+        let mut inserted = HashSet::new();
+        let mut tx = self.pool.begin().await?;
+        for chunk in chunks {
+            let returned: HashMap<String, i64> = sqlx::query_as(AssertSqlSafe(insert.as_str()))
+                .bind(&chunk.workflow_ids)
+                .bind(&chunk.names)
+                .bind(&chunk.class_names)
+                .bind(&chunk.config_names)
+                .bind(&chunk.queue_names)
+                .bind(&chunk.priorities)
+                .bind(&chunk.partition_keys)
+                .bind(&chunk.authenticated_users)
+                .bind(&chunk.assumed_roles)
+                .bind(&chunk.authenticated_roles)
+                .bind(&chunk.executor_ids)
+                .bind(&chunk.application_versions)
+                .bind(&chunk.application_ids)
+                .bind(&chunk.timeouts_ms)
+                .bind(&chunk.deadlines_ms)
+                .bind(&chunk.serializations)
+                .bind(&chunk.attributes)
+                .bind(&chunk.schedule_names)
+                .bind(&chunk.application_names)
+                .fetch_all(&mut *tx)
+                .await?
+                .into_iter()
+                .collect();
+            let (mut ids, mut inputs, mut stamps) = (Vec::new(), Vec::new(), Vec::new());
+            for (i, id) in chunk.workflow_ids.iter().enumerate() {
+                let Some(&created_at) = returned.get(*id) else {
+                    continue;
+                };
+                ids.push(*id);
+                inputs.push(chunk.inputs[i]);
+            }
+            if !ids.is_empty() {
+                sqlx::query(AssertSqlSafe(upsert_inputs.as_str()))
+                    .bind(&ids)
+                    .bind(&inputs)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+            inserted.extend(returned.into_keys());
+        }
+        tx.commit().await?;
+        Ok(inserted)
+    }
 }
 
 #[async_trait]
@@ -3907,6 +4115,41 @@ impl SystemDatabase for PostgresSystemDatabase {
         let creator_xid = uuid::Uuid::new_v4().to_string();
         self.init_workflow_as(workflow, caller, reuse_policy, &creator_xid)
             .await
+    }
+
+    async fn enqueue_workflows(&self, workflows: &[NewWorkflow<'_>]) -> Result<Vec<String>, Error> {
+        for workflow in workflows {
+            workflow.validate()?;
+            refuse_unbatchable(workflow)?;
+        }
+        // An id given twice is one workflow, the first given.
+        let mut seen = HashSet::new();
+        let mut rows: Vec<(&NewWorkflow<'_>, Option<usize>, i64)> = Vec::new();
+        for workflow in workflows {
+            if !seen.insert(workflow.workflow_id) {
+                continue;
+            }
+            match (workflow.queue_name, workflow.queue_partition_key) {
+                _ => rows.push((workflow, None, 0)),
+            }
+        }
+        if rows.is_empty() {
+            return Ok(Vec::new());
+        }
+        // In id order, so batches that overlap wait on each other instead of deadlocking.
+        rows.sort_by(|a, b| a.0.workflow_id.cmp(b.0.workflow_id));
+        let application_name = self.application_name.as_deref();
+        let chunks = rows
+            .chunks(WORKFLOWS_PER_BATCH_STATEMENT)
+            .map(|chunk| BatchColumns::of(chunk, application_name))
+            .collect::<Result<Vec<_>, _>>()?;
+        // Not retried here: a failed call returns its error, and the caller retries.
+        let mut inserted = self.enqueue_batch(&chunks, &keys, &per_key).await?;
+        // Taken out, so an id given twice is reported once.
+        Ok(workflows
+            .iter()
+            .filter_map(|workflow| inserted.take(workflow.workflow_id))
+            .collect())
     }
 
     async fn database_time(&self) -> Result<DatabaseTime, Error> {
@@ -10290,5 +10533,179 @@ mod tests {
         ] {
             assert_eq!(partition_claim_lock_id(partition), id, "{partition:?}");
         }
+    }
+
+    /// A plain `ENQUEUED` row of `queue`, under the partition key `key` when given.
+    fn batch_row<'a>(
+        workflow_id: &'a str,
+        queue: &'a str,
+        key: Option<&'a str>,
+    ) -> NewWorkflow<'a> {
+        NewWorkflow {
+            name: Some("batched"),
+            queue_name: Some(queue),
+            queue_partition_key: key,
+            input: Some("\"value\""),
+            serialization: Some("rust_serde"),
+            ..NewWorkflow::new(workflow_id)
+        }
+    }
+
+    /// The ids `<prefix>-<i>` for each `i` of `range`.
+    fn batch_ids(prefix: &str, range: std::ops::Range<usize>) -> Vec<String> {
+        range.map(|i| format!("{prefix}-{i}")).collect()
+    }
+
+    /// **A redelivered batch inserts nothing, and a partly redelivered one only what is new.** An
+    /// id given twice in one batch is one workflow, reported once.
+    #[tokio::test]
+    async fn a_redelivered_batch_inserts_only_what_is_new() {
+        let db = dbos_test_support::test_database().await;
+        let sys = PostgresSystemDatabase::from_pool(db.pool().await, &Settings::default());
+        let ids = batch_ids("batch", 0..5);
+        let enqueue = |ids: Vec<String>| {
+            let sys = &sys;
+            async move {
+                let batch: Vec<NewWorkflow<'_>> = ids
+                    .iter()
+                    .map(|id| batch_row(id, "unpolled", None))
+                    .collect();
+                sys.enqueue_workflows(&batch).await.unwrap()
+            }
+        };
+
+        assert_eq!(enqueue(ids.clone()).await, ids);
+        assert!(
+            enqueue(ids.clone()).await.is_empty(),
+            "a redelivery inserted"
+        );
+        let mut partial = ids.clone();
+        partial[0] = "batch-new".to_owned();
+        assert_eq!(enqueue(partial).await, ["batch-new"]);
+        assert_eq!(
+            enqueue(vec!["twice".to_owned(), "twice".to_owned()]).await,
+            ["twice"]
+        );
+        for id in ids
+            .iter()
+            .chain(["batch-new".to_owned(), "twice".to_owned()].iter())
+        {
+            let row = sys.get_workflow(id).await.unwrap().unwrap();
+            assert_eq!(row.status, WorkflowStatus::Enqueued, "{id}");
+        }
+    }
+
+    /// **An empty batch inserts nothing, and a row that would not start `ENQUEUED`, or carries a
+    /// deduplication id or a debounce, is refused** with nothing of its batch written.
+    #[tokio::test]
+    async fn a_batch_refuses_rows_it_cannot_enqueue() {
+        let db = dbos_test_support::test_database().await;
+        let sys = PostgresSystemDatabase::from_pool(db.pool().await, &Settings::default());
+        assert!(sys.enqueue_workflows(&[]).await.unwrap().is_empty());
+
+        let good = batch_row("good", "unpolled", None);
+        let bad = batch_row("bad", "unpolled", None);
+        for (refused, field) in [
+            (
+                NewWorkflow {
+                    queue_name: None,
+                    ..bad.clone()
+                },
+                "queue_name",
+            ),
+            (
+                NewWorkflow {
+                    delay: Some(std::time::Duration::from_secs(60)),
+                    ..bad.clone()
+                },
+                "delay",
+            ),
+            (
+                NewWorkflow {
+                    deduplication_id: Some("dedup"),
+                    ..bad.clone()
+                },
+                "deduplication_id",
+            ),
+            (
+                NewWorkflow {
+                    is_debounced: true,
+                    ..bad.clone()
+                },
+                "is_debounced",
+            ),
+            (
+                NewWorkflow {
+                    debounce_timeout: Some(std::time::Duration::from_secs(60)),
+                    ..bad.clone()
+                },
+                "debounce_timeout",
+            ),
+            (
+                NewWorkflow {
+                    queue_name: Some(""),
+                    ..bad.clone()
+                },
+                "queue_name",
+            ),
+        ] {
+            let result = sys.enqueue_workflows(&[good.clone(), refused]).await;
+            assert!(
+                matches!(&result, Err(Error::InvalidInput { field: f, .. }) if f == field),
+                "{field}: {result:?}"
+            );
+        }
+        assert!(sys.get_workflow("good").await.unwrap().is_none());
+    }
+
+    /// **A batch replaces an input row a deleted workflow left behind**, its `retention_timestamp`
+    /// included, and leaves the input of a workflow that exists as it was recorded, the legacy
+    /// column's included.
+    #[tokio::test]
+    async fn a_batch_replaces_a_leftover_input_and_keeps_an_existing_ones() {
+        let db = dbos_test_support::test_database().await;
+        let pool = db.pool().await;
+        let sys = PostgresSystemDatabase::from_pool(pool.clone(), &Settings::default());
+        sqlx::raw_sql(
+            "INSERT INTO dbos.workflow_status \
+               (workflow_uuid, status, name, inputs, created_at, updated_at) \
+             VALUES ('legacy', 'SUCCESS', 'batched', 'recorded', 1, 1); \
+             INSERT INTO dbos.workflow_input (workflow_uuid, inputs, retention_timestamp) \
+             VALUES ('leftover', 'stale', 1)",
+        )
+        .execute(&pool)
+        .await
+        .unwrap();
+        let inserted = sys
+            .enqueue_workflows(&[
+                batch_row("legacy", "unpolled", None),
+                batch_row("leftover", "unpolled", None),
+            ])
+            .await
+            .unwrap();
+        assert_eq!(inserted, ["leftover"]);
+        let inputs: Vec<(String, Option<String>, i64)> = sqlx::query_as(
+            "SELECT workflow_uuid, inputs, retention_timestamp FROM dbos.workflow_input",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        let created_at = sys
+            .get_workflow("leftover")
+            .await
+            .unwrap()
+            .unwrap()
+            .created_at
+            .as_epoch_ms();
+        assert_eq!(
+            inputs,
+            [(
+                "leftover".to_owned(),
+                Some("\"value\"".to_owned()),
+                created_at
+            )]
+        );
+        let legacy = sys.get_workflow("legacy").await.unwrap().unwrap();
+        assert_eq!(legacy.input.as_deref(), Some("recorded"));
     }
 }

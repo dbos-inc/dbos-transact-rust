@@ -176,6 +176,17 @@ pub trait SystemDatabase: Send + Sync {
         reuse_policy: WorkflowIdReusePolicy,
     ) -> Result<WorkflowInitResult, Error>;
 
+    /// Inserts a batch of `ENQUEUED` workflows in one transaction, skipping every id that already
+    /// exists, and returns the ids it inserted, in the order given.
+    ///
+    /// Each workflow must have a queue, and no delay, deduplication id or debounce: anything else
+    /// is [`Error::InvalidInput`], and nothing of the batch is written. A workflow with a
+    ///
+    /// Not retried: a failed call, a lost connection included, returns its error, and the caller
+    /// retries. A retry after a commit whose acknowledgement was lost finds its rows there and
+    /// returns no ids for them.
+    async fn enqueue_workflows(&self, workflows: &[NewWorkflow<'_>]) -> Result<Vec<String>, Error>;
+
     /// The database's clock as of this call, paired with the moment the answer arrived: what a
     /// wait for a deadline the database set is measured from.
     async fn database_time(&self) -> Result<DatabaseTime, Error>;
