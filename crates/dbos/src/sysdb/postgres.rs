@@ -89,12 +89,12 @@ use super::types::{
     EventRecord, Fork, ForkOptions, ForkPoint, GetEventCaller, IdleTransactionTimeout,
     InitWorkflowCaller, Message, NewQueue, NewSchedule, NewWorkflow, NotificationRecord,
     OnExistingQueue, Outcome, PollingConcurrency, QueueRecord, QueueUpdate, RateLimit,
-    RecoveredWorkflow, RenameBatching, RenameFrom, RewindOptions, ScheduleFilter, ScheduleRecord,
-    ScheduleStatus, ScheduleUpdate, StepCaller, StepCodec, StepRecord, StepTiming, StreamRead,
-    StreamRecord, Timestamp, UpdatedQueue, UpsertedQueue, VersionInfo, WakeTime, WorkflowDelay,
-    WorkflowFilter, WorkflowIdReusePolicy, WorkflowOwner, WorkflowRecord, WorkflowStatus,
-    WrittenBy, decode_step_value, duration_from_ms, duration_from_secs, duration_to_ms,
-    encode_step_value, is_valid_application_name,
+    RenameBatching, RenameFrom, RewindOptions, ScheduleFilter, ScheduleRecord, ScheduleStatus,
+    ScheduleUpdate, StepCaller, StepCodec, StepRecord, StepTiming, StreamRead, StreamRecord,
+    Timestamp, UpdatedQueue, UpsertedQueue, VersionInfo, WakeTime, WorkflowDelay, WorkflowFilter,
+    WorkflowIdReusePolicy, WorkflowOwner, WorkflowRecord, WorkflowStatus, WrittenBy,
+    decode_step_value, duration_from_ms, duration_from_secs, duration_to_ms, encode_step_value,
+    is_valid_application_name,
 };
 use super::{
     BackendError, BackendErrorKind, DEFAULT_SCHEMA, Error, INTERNAL_QUEUE, NULL_TOPIC,
@@ -4607,7 +4607,7 @@ impl SystemDatabase for PostgresSystemDatabase {
         executor_ids: &[&str],
         application_version: Option<&str>,
         recovery_queue: &str,
-    ) -> Result<Vec<RecoveredWorkflow>, Error> {
+    ) -> Result<Vec<String>, Error> {
         if executor_ids.is_empty() {
             return Ok(Vec::new());
         }
@@ -4624,7 +4624,7 @@ impl SystemDatabase for PostgresSystemDatabase {
             // `NULLIF` is for rows this crate did not write: older SDK versions stored "not
             // queued" as the empty string rather than NULL, and without it
             // such a row would keep `''` as its queue name and never be polled by anything.
-            let moved: Vec<(String, String)> = sqlx::query_as(AssertSqlSafe(format!(
+            let moved: Vec<String> = sqlx::query_scalar(AssertSqlSafe(format!(
                 "UPDATE {workflow_table} \
                  SET status = 'ENQUEUED', \
                      started_at_epoch_ms = NULL, \
@@ -4637,7 +4637,7 @@ impl SystemDatabase for PostgresSystemDatabase {
                    AND ($4::text IS NULL \
                         OR application_name = $4 \
                         OR application_name IS NULL) \
-                 RETURNING workflow_uuid, executor_id"
+                 RETURNING workflow_uuid"
             )))
             .bind(recovery_queue)
             .bind(executor_ids)
@@ -4645,13 +4645,7 @@ impl SystemDatabase for PostgresSystemDatabase {
             .bind(application_name)
             .fetch_all(pool)
             .await?;
-            Ok(moved
-                .into_iter()
-                .map(|(workflow_id, executor_id)| RecoveredWorkflow {
-                    workflow_id,
-                    executor_id,
-                })
-                .collect())
+            Ok(moved)
         })
         .await
     }

@@ -94,9 +94,9 @@ use types::{
     Debounce, DebounceRequest, Dequeued, EncodedValue, EventRecord, Fork, ForkOptions, ForkPoint,
     GetEventCaller, InitWorkflowCaller, Message, NewQueue, NewSchedule, NewWorkflow,
     NotificationRecord, OnExistingQueue, Outcome, OutcomeWrite, QueueRecord, QueueUpdate,
-    RecoveredWorkflow, RenameBatching, RenameFrom, RewindOptions, ScheduleFilter, ScheduleRecord,
-    ScheduleStatus, ScheduleUpdate, StepCaller, StepRecord, StepTiming, StreamRead, StreamRecord,
-    Timestamp, UpdatedQueue, UpsertedQueue, VersionInfo, WakeTime, WorkflowDelay, WorkflowFilter,
+    RenameBatching, RenameFrom, RewindOptions, ScheduleFilter, ScheduleRecord, ScheduleStatus,
+    ScheduleUpdate, StepCaller, StepRecord, StepTiming, StreamRead, StreamRecord, Timestamp,
+    UpdatedQueue, UpsertedQueue, VersionInfo, WakeTime, WorkflowDelay, WorkflowFilter,
     WorkflowIdReusePolicy, WorkflowInitResult, WorkflowOwner, WorkflowRecord, WrittenBy,
 };
 
@@ -458,14 +458,13 @@ pub trait SystemDatabase: Send + Sync {
     /// another version's workflows to the executors running it; `None` matches every version. A
     /// re-enqueued row keeps its own version, which is what the dequeue matches.
     ///
-    /// Returns each workflow that actually moved, with the executor id its row had. An empty
-    /// `executor_ids` moves nothing.
+    /// Returns the ids that actually moved. An empty `executor_ids` moves nothing.
     async fn reenqueue_for_recovery(
         &self,
         executor_ids: &[&str],
         application_version: Option<&str>,
         recovery_queue: &str,
-    ) -> Result<Vec<RecoveredWorkflow>, Error>;
+    ) -> Result<Vec<String>, Error>;
 
     /// Parks workflows that have been dispatched too often, as `MAX_RECOVERY_ATTEMPTS_EXCEEDED`,
     /// returning the ids that moved.

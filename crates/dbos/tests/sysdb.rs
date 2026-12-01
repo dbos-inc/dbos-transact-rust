@@ -7,9 +7,9 @@ use dbos::sysdb::types::{
     DequeueStop, Dequeued, EncodedValue, Fork, ForkOptions, ForkPoint, GetEventCaller,
     InitWorkflowCaller, Message, NewQueue, NewSchedule, NewWorkflow, OnExistingQueue, Outcome,
     OutcomeWrite, PollingConcurrency, QualifiedWorkflowName, QueueRecord, QueueUpdate, RateLimit,
-    RecoveredWorkflow, RenameBatching, RenameFrom, RewindOptions, ScheduleFilter, ScheduleStatus,
-    ScheduleUpdate, StepTiming, Timestamp, WorkflowDelay, WorkflowFilter, WorkflowIdReusePolicy,
-    WorkflowRecord, WorkflowStatus, WrittenBy,
+    RenameBatching, RenameFrom, RewindOptions, ScheduleFilter, ScheduleStatus, ScheduleUpdate,
+    StepTiming, Timestamp, WorkflowDelay, WorkflowFilter, WorkflowIdReusePolicy, WorkflowRecord,
+    WorkflowStatus, WrittenBy,
 };
 use dbos::sysdb::{
     BackendError, BackendErrorKind, DEFAULT_SCHEMA, Error, INTERNAL_QUEUE,
@@ -3794,13 +3794,6 @@ async fn pending_workflows_are_scoped_by_executor_and_version() {
     );
 }
 
-fn recovered(workflow_id: &str, executor_id: &str) -> RecoveredWorkflow {
-    RecoveredWorkflow {
-        workflow_id: workflow_id.to_owned(),
-        executor_id: executor_id.to_owned(),
-    }
-}
-
 /// **Recovery's write: a `PENDING` row goes back to `ENQUEUED`, keeping its own queue.**
 ///
 /// Only a workflow that was never queued lands on the recovery queue. One enqueued onto `orders`
@@ -3838,13 +3831,7 @@ async fn reenqueue_for_recovery_returns_workflows_to_their_own_queues() {
         .await
         .unwrap();
     moved.sort();
-    assert_eq!(
-        moved,
-        [
-            recovered("wf-never-queued", "alpha"),
-            recovered("wf-was-queued", "alpha"),
-        ]
-    );
+    assert_eq!(moved, ["wf-never-queued", "wf-was-queued"]);
 
     let was_queued = sys.get_workflow("wf-was-queued").await.unwrap().unwrap();
     assert_eq!(was_queued.status, WorkflowStatus::Enqueued);
@@ -3888,7 +3875,7 @@ async fn reenqueue_for_recovery_leaves_a_workflow_a_live_executor_took() {
         sys.reenqueue_for_recovery(&["dead"], Some("v1"), INTERNAL_QUEUE)
             .await
             .unwrap(),
-        [recovered("wf-taken-over", "dead")],
+        ["wf-taken-over"],
     );
 
     // A live executor claims it off the internal queue.
@@ -3963,7 +3950,7 @@ async fn reenqueue_for_recovery_is_scoped_by_executor_and_version() {
         sys.reenqueue_for_recovery(&["alpha"], Some("v1"), INTERNAL_QUEUE)
             .await
             .unwrap(),
-        [recovered("wf-mine", "alpha")],
+        ["wf-mine"],
     );
     assert!(
         sys.reenqueue_for_recovery(&[], Some("v1"), INTERNAL_QUEUE)
@@ -3974,9 +3961,8 @@ async fn reenqueue_for_recovery_is_scoped_by_executor_and_version() {
     );
 }
 
-/// With no version, every version's work of the named executors moves, keeping its version, and
-/// each moved workflow comes back with the executor its row had. An executor not named is left
-/// alone.
+/// With no version, every version's work of the named executors moves, keeping its version. An
+/// executor not named is left alone.
 #[tokio::test]
 async fn reenqueue_for_recovery_with_no_version_reaches_every_version() {
     let (sys, _db) = sysdb().await;
@@ -4001,16 +3987,7 @@ async fn reenqueue_for_recovery_with_no_version_reaches_every_version() {
         .await
         .unwrap();
     moved.sort();
-    let expected = [
-        ("wf-alpha-v0", "alpha"),
-        ("wf-alpha-v1", "alpha"),
-        ("wf-beta-v0", "beta"),
-    ]
-    .map(|(id, executor)| recovered(id, executor));
-    assert_eq!(
-        moved, expected,
-        "each workflow comes back with its own executor"
-    );
+    assert_eq!(moved, ["wf-alpha-v0", "wf-alpha-v1", "wf-beta-v0"]);
     for (id, version) in [
         ("wf-alpha-v0", "v0"),
         ("wf-alpha-v1", "v1"),

@@ -2898,16 +2898,6 @@ pub(crate) fn decode_step_value<T: serde::de::DeserializeOwned>(
         })
 }
 
-/// A workflow [`SystemDatabase::reenqueue_for_recovery`](crate::sysdb::SystemDatabase::reenqueue_for_recovery)
-/// moved back to its queue.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct RecoveredWorkflow {
-    /// The workflow re-enqueued.
-    pub workflow_id: String,
-    /// The executor its row named when it was re-enqueued.
-    pub executor_id: String,
-}
-
 /// The execution a write is made by: the workflow it runs, and the token it owns it by.
 ///
 /// A write that carries one lands only while the workflow's row still holds that token, checked

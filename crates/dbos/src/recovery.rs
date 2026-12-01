@@ -31,55 +31,29 @@ use crate::instance::DBOS;
 use crate::schedule::refuse_inside_workflow;
 use crate::sysdb::{INTERNAL_QUEUE, SystemDatabase};
 
-/// Recovery at launch: returns this executor's abandoned workflows on its own version to their
-/// queues, and their ids.
-pub(crate) async fn reenqueue_at_launch(
+/// Returns the abandoned workflows of `executor_ids` to their queues, and their ids: on
+/// `app_version` only when one is given, on every version otherwise.
+///
+/// Called at launch with this executor and its version, and with no version by
+/// [`DBOS::recover_workflows`] and the Conductor client.
+pub(crate) async fn reenqueue(
     sysdb: &dyn SystemDatabase,
-    executor_id: &str,
-    app_version: &str,
+    executor_ids: &[&str],
+    app_version: Option<&str>,
 ) -> Result<Vec<String>> {
-    let recovered: Vec<String> = sysdb
-        .reenqueue_for_recovery(&[executor_id], Some(app_version), INTERNAL_QUEUE)
+    let recovered = sysdb
+        .reenqueue_for_recovery(executor_ids, app_version, INTERNAL_QUEUE)
         .await
-        .map_err(Error::SystemDatabase)?
-        .into_iter()
-        .map(|moved| moved.workflow_id)
-        .collect();
+        .map_err(Error::SystemDatabase)?;
     if recovered.is_empty() {
         tracing::debug!("no workflows to recover");
     } else {
         tracing::info!(
             workflows = recovered.len(),
-            "re-enqueued workflows a previous run left PENDING"
+            "re-enqueued PENDING workflows for recovery"
         );
     }
     Ok(recovered)
-}
-
-/// Returns the abandoned workflows of `executor_ids`, on every version, to their queues, and their
-/// ids, logging one event per distinct executor named.
-///
-/// Called by [`DBOS::recover_workflows`] and by the Conductor client.
-pub(crate) async fn reenqueue(
-    sysdb: &dyn SystemDatabase,
-    executor_ids: &[&str],
-) -> Result<Vec<String>> {
-    let moved = sysdb
-        .reenqueue_for_recovery(executor_ids, None, INTERNAL_QUEUE)
-        .await
-        .map_err(Error::SystemDatabase)?;
-    for (i, executor) in executor_ids.iter().enumerate() {
-        if executor_ids[..i].contains(executor) {
-            continue;
-        }
-        let workflows = moved.iter().filter(|m| m.executor_id == *executor).count();
-        tracing::info!(
-            executor,
-            workflows,
-            "recovered the executor's PENDING workflows"
-        );
-    }
-    Ok(moved.into_iter().map(|moved| moved.workflow_id).collect())
 }
 
 impl DBOS {
@@ -101,7 +75,7 @@ impl DBOS {
         let executor = self.executor(OPERATION)?;
         refuse_inside_workflow(OPERATION)?;
         let db_conn = executor.db_connection();
-        let recovered = reenqueue(db_conn.sysdb(), executor_ids).await?;
+        let recovered = reenqueue(db_conn.sysdb(), executor_ids, None).await?;
         Ok(recovered
             .into_iter()
             .map(|id| WorkflowHandle::polling(Arc::clone(db_conn), id, true))

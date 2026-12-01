@@ -187,7 +187,7 @@ impl EnterpriseEngine {
     /// to a queue, so naming a running executor, this one included, hands work it is still running
     /// to another runner. A recovered workflow keeps its application version.
     pub async fn recover(&self, executor_ids: &[&str]) -> Result<Vec<String>> {
-        crate::recovery::reenqueue(self.db_conn.sysdb(), executor_ids).await
+        crate::recovery::reenqueue(self.db_conn.sysdb(), executor_ids, None).await
     }
 }
 

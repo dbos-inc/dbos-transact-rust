@@ -7,7 +7,7 @@ use std::time::Duration;
 use tokio::sync::Notify;
 
 use dbos::sysdb::postgres::{PostgresSystemDatabase, Settings};
-use dbos::sysdb::types::{RecoveredWorkflow, WorkflowStatus};
+use dbos::sysdb::types::WorkflowStatus;
 use dbos::sysdb::{INTERNAL_QUEUE, SystemDatabase};
 use dbos::{Config, DBOS, Error, StartOptions};
 
@@ -78,13 +78,7 @@ impl HandOff {
                     .reenqueue_for_recovery(&["local"], Some(APP_VERSION), INTERNAL_QUEUE)
                     .await
                     .expect("re-enqueue failed");
-                assert_eq!(
-                    moved,
-                    [RecoveredWorkflow {
-                        workflow_id: workflow_id.to_owned(),
-                        executor_id: "local".to_owned(),
-                    }]
-                );
+                assert_eq!(moved, [workflow_id]);
             }
             HandOff::CancelThenResume => {
                 dbos.cancel(workflow_id).await.expect("cancel failed");
