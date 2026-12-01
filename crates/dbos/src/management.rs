@@ -1628,7 +1628,8 @@ impl DBOS {
     /// There is no separate listing of queued workflows. [`WorkflowFilter::queues_only`] is that
     /// method, and it composes with every other filter instead of being a second entry point that
     /// repeats them. With no `status` it lists the queue's live work (`ENQUEUED`, `PENDING`,
-    /// `DELAYED`, `SUSPENDED`); name the statuses to see finished, cancelled or dead-lettered ones.
+    /// `DELAYED`, `SUSPENDED`); name the statuses to see finished, cancelled or dead-lettered ones,
+    /// or ones in a status this build does not know.
     ///
     /// ```no_run
     /// # async fn f(dbos: &dbos::DBOS) -> dbos::Result<()> {

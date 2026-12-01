@@ -2187,14 +2187,15 @@ fn timed_out_sweep_sql(workflow_table: &str) -> String {
 
 /// `statuses` as a SQL list of quoted literals.
 ///
-/// Spelled into the SQL rather than bound, because these are this crate's own statuses rendered
-/// by [`WorkflowStatus::as_str`](super::types::WorkflowStatus::as_str) and never a caller's string
-/// — the same standing the table names have. Binding them would cost an array parameter on a
-/// query that runs once per poll interval for the length of every wait.
+/// Spelled into the SQL rather than bound, because binding them would cost an array parameter on
+/// a query that runs once per poll interval for the length of every wait. The callers pass the
+/// fixed sets [`ACTIVE`](super::types::WorkflowStatus::ACTIVE) and
+/// [`TERMINAL`](super::types::WorkflowStatus::TERMINAL), but a status can hold any string, so each
+/// literal is escaped all the same.
 fn status_list_sql(statuses: &[WorkflowStatus]) -> String {
     statuses
         .iter()
-        .map(|status| format!("'{}'", status.as_str()))
+        .map(|status| format!("'{}'", status.as_str().replace('\'', "''")))
         .collect::<Vec<_>>()
         .join(", ")
 }
@@ -2212,6 +2213,22 @@ fn active_sql() -> &'static str {
 fn terminal_sql() -> &'static str {
     static TERMINAL: LazyLock<String> = LazyLock::new(|| status_list_sql(WorkflowStatus::TERMINAL));
     &TERMINAL
+}
+
+/// Logs, once per wait, that a wait is held open by a status this build does not know.
+///
+/// Such a wait never ends on its own until the status changes to one this build knows, and the
+/// read that would once have failed naming the status now succeeds, so this is what tells an
+/// operator why a workflow looks stuck.
+fn warn_unknown_status_once(warned: &mut bool, workflow_id: &str, status: &WorkflowStatus) {
+    if !*warned && matches!(status, WorkflowStatus::Unknown(_)) {
+        *warned = true;
+        tracing::warn!(
+            workflow_id,
+            status = status.as_str(),
+            "waiting on a workflow in a status this build does not know"
+        );
+    }
 }
 
 /// Every column of `queues` [`queue_from_row`] reads.
@@ -4275,6 +4292,7 @@ impl SystemDatabase for PostgresSystemDatabase {
         );
         let select = &select;
         let polling = &self.polling;
+        let mut warned_unknown = false;
 
         loop {
             // Inside the loop, so a transient failure is retried by the policy and a lasting one
@@ -4331,6 +4349,7 @@ impl SystemDatabase for PostgresSystemDatabase {
                         tracing::debug!(workflow_id, status = status.as_str(), "workflow settled");
                         return Ok(settled);
                     }
+                    warn_unknown_status_once(&mut warned_unknown, workflow_id, &status);
                 }
                 // Not there *yet*: the row a caller from outside this process is waiting for may
                 // not have been enqueued. `fail_if_missing` is the caller saying it has seen this
@@ -6506,6 +6525,7 @@ impl SystemDatabase for PostgresSystemDatabase {
         // Set once the producer is seen to have stopped, so the next empty look ends the stream
         // rather than waiting. See the trait method for why one more look is owed.
         let mut final_look = false;
+        let mut warned_unknown = false;
 
         loop {
             // Any wakeup queued by now is for a write this look will see, so it is spent here:
@@ -6527,6 +6547,7 @@ impl SystemDatabase for PostgresSystemDatabase {
                 final_look = true;
                 continue;
             }
+            warn_unknown_status_once(&mut warned_unknown, workflow_id, &read.status);
 
             // Bounded by the interval whatever the listener is doing: a value arriving is pushed,
             // but the producer *ending* is not, in any implementation.
@@ -8941,7 +8962,7 @@ mod tests {
         AssertSqlSafe, NOW_MS_SQL, PgSeverity, PollingConcurrency, PostgresSystemDatabase,
         RetryPolicy, Settings, classify_sqlstate, is_transport_failure, latest_version_sql,
         lock_name, partition_claim_lock_id, partition_claim_queue_id, queue_claim_lock_key,
-        split_database, step_listing_query, timed_out_sweep_sql, with_retry,
+        split_database, status_list_sql, step_listing_query, timed_out_sweep_sql, with_retry,
     };
     use crate::sysdb::types::{
         EncodedValue, NewWorkflow, Outcome, StepCaller, StepCodec, Timestamp,
@@ -8950,6 +8971,20 @@ mod tests {
     use crate::sysdb::{BackendError, BackendErrorKind, Error, SystemDatabase};
     use std::sync::atomic::{AtomicU32, Ordering};
     use tokio::sync::Semaphore;
+
+    /// A status list is literals spelled into the SQL, so a quote in a status is escaped rather
+    /// than ending the literal.
+    #[test]
+    fn a_status_list_escapes_its_quotes() {
+        assert_eq!(
+            status_list_sql(&[WorkflowStatus::Pending, WorkflowStatus::Success]),
+            "'PENDING', 'SUCCESS'"
+        );
+        assert_eq!(
+            status_list_sql(&[WorkflowStatus::from("x') OR true --")]),
+            "'x'') OR true --'"
+        );
+    }
 
     /// Only the two codes that mean "rolled back so a peer could commit" are conflicts. The rest
     /// of class 40 is refused like any other error: `40002` failed a constraint at commit, and

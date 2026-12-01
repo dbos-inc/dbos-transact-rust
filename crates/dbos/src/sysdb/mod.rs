@@ -1823,7 +1823,8 @@ pub trait SystemDatabase: Send + Sync {
     /// a half-renamed application dequeues work whose version row it can no longer see. The other
     /// workflows and their steps then move in batches: they can be an entire history, and they
     /// scope only observability and garbage collection, so they may lag without anything
-    /// observing a half-renamed state.
+    /// observing a half-renamed state. A workflow in a status this build does not know is not
+    /// active, so it moves in the batches; this build does not dequeue or sweep it.
     ///
     /// Re-running after a failure resumes rather than restarting — every statement is an idempotent
     /// re-own, and the batches are key ranges rather than offsets.

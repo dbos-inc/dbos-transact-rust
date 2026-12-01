@@ -337,13 +337,19 @@ impl WorkflowStatus {
     /// False for [`Unknown`](Self::Unknown), which is neither active nor
     /// [terminal](Self::is_terminal).
     pub fn is_active(&self) -> bool {
-        matches!(
-            self,
+        // Exhaustive, with no wildcard, so a new status does not compile until it is classified
+        // here and in `is_terminal`.
+        match self {
             WorkflowStatus::Pending
-                | WorkflowStatus::Enqueued
-                | WorkflowStatus::Delayed
-                | WorkflowStatus::Suspended
-        )
+            | WorkflowStatus::Enqueued
+            | WorkflowStatus::Delayed
+            | WorkflowStatus::Suspended => true,
+            WorkflowStatus::Success
+            | WorkflowStatus::Error
+            | WorkflowStatus::Cancelled
+            | WorkflowStatus::MaxRecoveryAttemptsExceeded
+            | WorkflowStatus::Unknown(_) => false,
+        }
     }
 
     /// Whether the workflow will do nothing more unless someone acts on it: `SUCCESS`, `ERROR`,
@@ -353,13 +359,18 @@ impl WorkflowStatus {
     /// False for [`Unknown`](Self::Unknown), which is neither terminal nor
     /// [active](Self::is_active).
     pub fn is_terminal(&self) -> bool {
-        matches!(
-            self,
+        // Exhaustive, with no wildcard, for the reason `is_active` is.
+        match self {
             WorkflowStatus::Success
-                | WorkflowStatus::Error
-                | WorkflowStatus::Cancelled
-                | WorkflowStatus::MaxRecoveryAttemptsExceeded
-        )
+            | WorkflowStatus::Error
+            | WorkflowStatus::Cancelled
+            | WorkflowStatus::MaxRecoveryAttemptsExceeded => true,
+            WorkflowStatus::Pending
+            | WorkflowStatus::Enqueued
+            | WorkflowStatus::Delayed
+            | WorkflowStatus::Suspended
+            | WorkflowStatus::Unknown(_) => false,
+        }
     }
 
     /// Every known status [`is_active`](Self::is_active) holds for, in declaration order, for a
@@ -409,9 +420,10 @@ impl<'de> serde::Deserialize<'de> for WorkflowStatus {
 /// The stored spelling of a status this build does not know, carried by
 /// [`WorkflowStatus::Unknown`].
 ///
-/// **Only reading a status builds one.** The field is private and there is no public constructor,
-/// so an `Unknown` holds a spelling [`WorkflowStatus::from`] could not match to a known status:
-/// there is no `Unknown("ERROR")` to be told apart from [`WorkflowStatus::Error`].
+/// **Only a spelling no known status has builds one.** The field is private and there is no public
+/// constructor, so an `Unknown` comes only from [`WorkflowStatus::from`], after it could not match
+/// the spelling to a known status: there is no `Unknown("ERROR")` to be told apart from
+/// [`WorkflowStatus::Error`].
 ///
 /// ```
 /// use dbos::sysdb::types::{UnknownStatus, WorkflowStatus};
@@ -1598,7 +1610,8 @@ pub struct WorkflowFilter<'a> {
     /// `PENDING`, `ENQUEUED`, `DELAYED` and `SUSPENDED`.** A workflow keeps its queue after it
     /// finishes, is cancelled or dead-letters, so without this a queue listing would be every
     /// workflow that ever went through one. Name the statuses to see the rest: with a status
-    /// given, this filters on the queue only.
+    /// given, this filters on the queue only. A workflow in a status this build does not know is
+    /// not active, so it is listed only when its status is named.
     pub queues_only: bool,
     /// Schedules that triggered the workflow.
     pub schedule_names: Vec<&'a str>,
