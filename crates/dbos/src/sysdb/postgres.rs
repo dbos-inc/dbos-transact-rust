@@ -4018,6 +4018,8 @@ impl PostgresSystemDatabase {
             self.tables.workflow_status.as_str(),
             self.tables.workflow_input.as_str(),
         );
+        // A keyed row's `created_at` is the one reserved for it; an unkeyed row's is the
+        // statement's time.
         let insert = format!(
             "INSERT INTO {workflow_table} (workflow_uuid, status, name, class_name, config_name, \
              queue_name, priority, queue_partition_key, authenticated_user, assumed_role, \
@@ -4029,6 +4031,7 @@ impl PostgresSystemDatabase {
                     r.assumed_role, r.authenticated_roles, r.executor_id, \
                     r.application_version, r.application_id, r.timeout_ms, r.deadline_ms, \
                     r.serialization, r.attributes::jsonb, r.schedule_name, \
+             FROM (SELECT u.*, COALESCE(u.reserved, {CLOCK_MS_SQL}) AS stamp \
                    FROM unnest($1::text[], $2::text[], $3::text[], $4::text[], $5::text[], \
                                $6::int4[], $7::text[], $8::text[], $9::text[], $10::text[], \
                                $11::text[], $12::text[], $13::text[], $14::int8[], \
@@ -10556,6 +10559,14 @@ mod tests {
         range.map(|i| format!("{prefix}-{i}")).collect()
     }
 
+    /// The database's clock, in epoch milliseconds.
+    async fn database_clock(pool: &sqlx::PgPool) -> i64 {
+        sqlx::query_scalar("SELECT (EXTRACT(epoch FROM clock_timestamp()) * 1000)::bigint")
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
     /// **A redelivered batch inserts nothing, and a partly redelivered one only what is new.** An
     /// id given twice in one batch is one workflow, reported once.
     #[tokio::test]
@@ -10656,6 +10667,35 @@ mod tests {
             );
         }
         assert!(sys.get_workflow("good").await.unwrap().is_none());
+    }
+
+    /// **A row with no partition key takes the database's time and touches no cursor.**
+    #[tokio::test]
+    async fn unkeyed_rows_take_the_database_time_and_touch_no_cursor() {
+        let db = dbos_test_support::test_database().await;
+        let pool = db.pool().await;
+        let sys = PostgresSystemDatabase::from_pool(pool.clone(), &Settings::default());
+        let ids = batch_ids("none", 0..3);
+        let batch: Vec<NewWorkflow<'_>> = ids
+            .iter()
+            .map(|id| batch_row(id, "unpolled", None))
+            .collect();
+
+        let before = database_clock(&pool).await;
+        assert_eq!(sys.enqueue_workflows(&batch).await.unwrap(), ids);
+        let after = database_clock(&pool).await;
+
+        for id in &ids {
+            let row = sys.get_workflow(id).await.unwrap().unwrap();
+            assert_eq!(row.queue_partition_key, None);
+            let created_at = row.created_at.as_epoch_ms();
+            assert!(
+                (before..=after).contains(&created_at),
+                "{id}: {created_at} outside {before}..={after}"
+            );
+            assert_eq!(row.updated_at, row.created_at);
+        }
+        assert!(sys.batch_cursors.lock().unwrap().is_empty());
     }
 
     /// **A batch replaces an input row a deleted workflow left behind**, its `retention_timestamp`
