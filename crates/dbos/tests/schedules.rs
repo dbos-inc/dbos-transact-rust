@@ -664,8 +664,11 @@ async fn a_backfill_enqueues_each_tick_once_on_the_schedules_wall_clock() {
     let (workflow, seen) = recorder(&dbos, "backfill-workflow");
     dbos.launch().await.expect("launch failed");
 
+    // Paused, so the live scheduler does not fire a real hour's tick while this runs and add a run
+    // the counts below would read as a duplicate. A backfill does not look at the status.
     let hourly = ScheduleSpec::new("hourly", &workflow, "0 0 * * * *", &"h".to_owned()).unwrap();
     dbos.create_schedule(&hourly).await.unwrap();
+    dbos.pause_schedule("hourly").await.unwrap();
 
     let start = at("2025-01-01T00:30:00Z");
     let end = at("2025-01-01T03:30:00Z");
@@ -887,11 +890,16 @@ async fn a_restart_catches_up_on_missed_ticks_when_asked() {
     dbos.launch().await.expect("launch failed");
 
     eventually("the missed ticks to run", || contexts(&seen).len() >= 3).await;
-    let now = SystemTime::now();
-    for (id, _, scheduled_time) in seen.lock().unwrap().iter() {
-        assert!(*scheduled_time > three_and_a_half_hours_ago && *scheduled_time <= now);
-        let tick = jiff::Timestamp::try_from(*scheduled_time).unwrap();
-        assert_eq!(tick.as_second() % 3600, 0, "{id} is not on the hour");
+    // A real hour's tick may fire too and is checked like the rest. `now` is read under the lock,
+    // so every run already recorded was scheduled at or before it.
+    {
+        let seen = seen.lock().unwrap();
+        let now = SystemTime::now();
+        for (id, _, scheduled_time) in seen.iter() {
+            assert!(*scheduled_time > three_and_a_half_hours_ago && *scheduled_time <= now);
+            let tick = jiff::Timestamp::try_from(*scheduled_time).unwrap();
+            assert_eq!(tick.as_second() % 3600, 0, "{id} is not on the hour");
+        }
     }
     dbos.shutdown().await;
 }
@@ -1069,6 +1077,9 @@ async fn a_client_manages_backfills_and_triggers_schedules() {
         1
     );
 
+    // Paused through the backfill and the trigger, so the live scheduler does not fire a real
+    // hour's tick in between and add a run the count below would not expect. Neither call looks
+    // at the status.
     client.pause_schedule("client-schedule").await.unwrap();
     assert_eq!(
         client
@@ -1079,7 +1090,6 @@ async fn a_client_manages_backfills_and_triggers_schedules() {
             .status(),
         ScheduleStatus::Paused
     );
-    client.resume_schedule("client-schedule").await.unwrap();
 
     let handles = client
         .backfill_schedule::<(), EngineOnly>(
@@ -1104,6 +1114,17 @@ async fn a_client_manages_backfills_and_triggers_schedules() {
     );
     triggered.result().await.expect("the triggered run failed");
     assert_eq!(contexts(&seen), ["from-client"; 4]);
+
+    client.resume_schedule("client-schedule").await.unwrap();
+    assert_eq!(
+        client
+            .get_schedule("client-schedule")
+            .await
+            .unwrap()
+            .unwrap()
+            .status(),
+        ScheduleStatus::Active
+    );
 
     client.delete_schedule("client-schedule").await.unwrap();
     assert!(
