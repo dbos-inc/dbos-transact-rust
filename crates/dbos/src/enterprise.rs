@@ -202,6 +202,10 @@ impl EnterpriseEngine {
     ///
     /// A tick's id is the one the scheduler gives it, so a second backfill of the same window, or
     /// one overlapping the scheduler's own runs, enqueues only what is missing.
+    ///
+    /// A tick that can't be enqueued doesn't stop the rest: the call goes on through the window,
+    /// then fails with the first tick's error, leaving the others enqueued. Asking again fills in
+    /// only what is still missing.
     pub async fn backfill_schedule(
         &self,
         name: &str,

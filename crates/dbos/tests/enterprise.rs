@@ -308,7 +308,8 @@ async fn the_engine_backfills_and_triggers_a_schedule() {
         })
         .unwrap();
     dbos.launch().await.expect("launch failed");
-    // Daily, twelve hours from now, so the scheduler itself never fires it during the test.
+    // Daily, twelve hours from now, so the scheduler itself never fires it during the test, and at
+    // half past, so no tick falls on the window's edges below whatever hour that is.
     let hour = (SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
         .unwrap()
@@ -319,7 +320,7 @@ async fn the_engine_backfills_and_triggers_a_schedule() {
     let spec = ScheduleSpec::new(
         "daily",
         &workflow,
-        format!("0 0 {hour} * * *"),
+        format!("0 30 {hour} * * *"),
         &"context".to_owned(),
     )
     .unwrap();
@@ -332,8 +333,8 @@ async fn the_engine_backfills_and_triggers_a_schedule() {
     assert_eq!(
         backfilled,
         [
-            format!("sched-daily-2025-01-01T{hour:02}:00:00Z"),
-            format!("sched-daily-2025-01-02T{hour:02}:00:00Z"),
+            format!("sched-daily-2025-01-01T{hour:02}:30:00Z"),
+            format!("sched-daily-2025-01-02T{hour:02}:30:00Z"),
         ]
     );
     let triggered = engine.trigger_schedule("daily").await.unwrap();
@@ -364,6 +365,12 @@ async fn the_engine_backfills_and_triggers_a_schedule() {
         .await
         .unwrap();
     assert_eq!(rows.len(), 3, "a second backfill enqueued a tick again");
+    // A tick enqueued again would reuse its id, so it shows as a row no longer finished.
+    assert!(
+        rows.iter()
+            .all(|row| row.status == dbos::sysdb::types::WorkflowStatus::Success),
+        "a second backfill ran a tick again: {rows:?}"
+    );
     let missing = engine
         .trigger_schedule("no-such-schedule")
         .await
