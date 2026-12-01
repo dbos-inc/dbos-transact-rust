@@ -801,7 +801,14 @@ async fn every_settable_field_round_trips() {
     assert_eq!(read.completed_at, None);
     assert_eq!(read.forked_from, None);
     assert!(!read.was_forked_from);
-    assert!(!read.rate_limited);
+    // Not on the record: the rate limiter's own bookkeeping.
+    let rate_limited: bool = sqlx::query_scalar(
+        "SELECT rate_limited FROM dbos.workflow_status WHERE workflow_uuid = 'wf-all-fields'",
+    )
+    .fetch_one(&db.pool().await)
+    .await
+    .unwrap();
+    assert!(!rate_limited);
     assert!(
         read.owner_xid.is_none(),
         "a delayed workflow is owned by nobody until a claim"
