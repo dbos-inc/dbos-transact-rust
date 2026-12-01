@@ -733,17 +733,17 @@ pub struct WorkflowRecord {
     /// Deployment identifier, for installations running several applications.
     #[serde(default, rename = "application_id")]
     pub app_id: Option<String>,
-    /// User on whose behalf the workflow runs. A blank column reads as `None`.
+    /// User on whose behalf the workflow runs. An empty string reads as `None`.
     #[serde(default)]
     pub authenticated_user: Option<String>,
     /// Roles that user holds.
     ///
     /// Decoded from the column's JSON array, which this layer owns — see
-    /// [`NewWorkflow::authenticated_roles`]. `NULL`, the JSON `null` and blank text read as
-    /// empty.
+    /// [`NewWorkflow::authenticated_roles`]. `NULL`, the JSON `null` and the empty string read
+    /// as empty.
     #[serde(default)]
     pub authenticated_roles: Vec<String>,
-    /// Role actually assumed for this execution. A blank column reads as `None`.
+    /// Role actually assumed for this execution. An empty string reads as `None`.
     #[serde(default)]
     pub assumed_role: Option<String>,
     /// Request context captured at creation.
@@ -930,7 +930,7 @@ pub struct NewWorkflow<'a> {
     /// a JSON array of strings, a format shared with the other SDKs that read the column, so the
     /// encoding belongs here.
     ///
-    /// Empty is stored as NULL, on the same reasoning as the blank-string normalisation for
+    /// Empty is stored as NULL, on the same reasoning as the empty-string normalisation for
     /// `authenticated_user`: "no roles" should have one representation in the column.
     pub authenticated_roles: Vec<&'a str>,
     /// The role actually assumed.
@@ -3597,11 +3597,12 @@ pub struct ScheduleRecord {
     pub last_fired_at: Option<Timestamp>,
     /// Whether missed firings are made up when a paused or stopped schedule resumes.
     pub automatic_backfill: bool,
-    /// The timezone the cron expression is read in, or `None` for UTC, which a blank column also
+    /// The timezone the cron expression is read in, or `None` for UTC, which an empty string also
     /// reads as.
     pub cron_timezone: Option<String>,
     /// The queue firings are enqueued onto, or `None` for [`INTERNAL_QUEUE`](crate::sysdb::INTERNAL_QUEUE),
-    /// which a blank column also reads as.
+    /// which an empty string also reads as and is
+    /// written as.
     pub queue_name: Option<String>,
     /// The application that owns the schedule, or `None` if it is unclaimed.
     pub application_name: Option<String>,

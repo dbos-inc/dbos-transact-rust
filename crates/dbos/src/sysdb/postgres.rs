@@ -138,12 +138,12 @@ fn is_foreign_key_violation(error: &sqlx::Error) -> bool {
         .is_some_and(|code| code == "23503")
 }
 
-/// Treats blank text as an absent value, writing it as `NULL` and reading it as `None`.
+/// Treats an empty string as an absent value, writing it as `NULL` and reading it as `None`.
 ///
-/// Only for the columns where a shared database holds blank text for an absent value; everywhere
-/// else an empty string is a caller error and [`NewWorkflow::validate`] rejects it.
-fn blank_to_none<S: AsRef<str>>(value: Option<S>) -> Option<S> {
-    value.filter(|v| !v.as_ref().trim().is_empty())
+/// Only for the columns where a shared database holds `''` for an absent value; everywhere else
+/// an empty string is a caller error and [`NewWorkflow::validate`] rejects it.
+fn empty_to_none<S: AsRef<str>>(value: Option<S>) -> Option<S> {
+    value.filter(|v| !v.as_ref().is_empty())
 }
 
 /// Whether a driver failure is worth asking again about.
@@ -1528,8 +1528,10 @@ impl PostgresSystemDatabase {
                 queue_partition_key, priority, forked_from, attributes, workflow_timeout_ms, \
                 application_name) \
              SELECT m.fork_id, 'ENQUEUED', w.name, w.class_name, w.config_name, \
-                COALESCE($4, w.application_version), w.application_id, w.authenticated_user, \
-                w.authenticated_roles, w.assumed_role, w.serialization, w.request, \
+                COALESCE($4, w.application_version), w.application_id, \
+                NULLIF(w.authenticated_user, ''), \
+                NULLIF(NULLIF(w.authenticated_roles, ''), 'null'), \
+                NULLIF(w.assumed_role, ''), w.serialization, w.request, \
                 COALESCE($5, NULLIF(w.queue_name, ''), $9), \
                 COALESCE($6, NULLIF(w.queue_partition_key, '')), COALESCE(w.priority, 0), \
                 w.workflow_uuid, w.attributes, $7, \
@@ -1779,7 +1781,7 @@ impl PostgresSystemDatabase {
         .bind(schedule.last_fired_at.map(Timestamp::to_iso8601))
         .bind(schedule.automatic_backfill)
         .bind(schedule.cron_timezone)
-        .bind(schedule.queue_name)
+        .bind(empty_to_none(schedule.queue_name))
         .bind(owner.as_deref())
         .execute(&mut **tx)
         .await?;
@@ -2018,19 +2020,19 @@ fn payload_column(tables: &Tables, column: PayloadColumn) -> String {
 ///
 /// The column is always a JSON array of strings — unlike `input` and the outcome payloads, whose
 /// encoding is the caller's. Empty maps to `NULL` so "no roles" has one representation, matching
-/// the blank-string normalisation applied to `authenticated_user`.
+/// the empty-string normalisation applied to `authenticated_user`.
 fn encode_roles(roles: &[&str]) -> Option<String> {
     (!roles.is_empty()).then(|| serde_json::to_string(roles).expect("a list of strings is JSON"))
 }
 
 /// Decodes the roles column.
 ///
-/// `NULL`, the JSON `null` and blank text are all no roles: a shared database holds each for a
+/// `NULL`, the JSON `null` and the empty string are all no roles: a shared database holds each for a
 /// workflow with none. Any other value that is not a JSON array of strings is
 /// [`Error::Malformed`]: it means another implementation wrote something this one does not
 /// understand, which is exactly what that variant is for.
 fn decode_roles(stored: Option<String>) -> Result<Vec<String>, Error> {
-    let Some(json) = blank_to_none(stored) else {
+    let Some(json) = empty_to_none(stored) else {
         return Ok(Vec::new());
     };
     serde_json::from_str::<Option<Vec<String>>>(&json)
@@ -2327,8 +2329,8 @@ fn schedule_from_row(row: &sqlx::postgres::PgRow) -> Result<ScheduleRecord, Erro
         context: row.try_get("context")?,
         last_fired_at,
         automatic_backfill: row.try_get("automatic_backfill")?,
-        cron_timezone: blank_to_none(row.try_get("cron_timezone")?),
-        queue_name: blank_to_none(row.try_get("queue_name")?),
+        cron_timezone: empty_to_none(row.try_get("cron_timezone")?),
+        queue_name: empty_to_none(row.try_get("queue_name")?),
         application_name: row.try_get("application_name")?,
     })
 }
@@ -2599,9 +2601,9 @@ fn workflow_from_row(row: &sqlx::postgres::PgRow) -> Result<WorkflowRecord, Erro
         owner_xid: row.try_get("owner_xid")?,
         app_name: row.try_get("application_name")?,
         app_id: row.try_get("application_id")?,
-        authenticated_user: blank_to_none(row.try_get("authenticated_user")?),
+        authenticated_user: empty_to_none(row.try_get("authenticated_user")?),
         authenticated_roles: decode_roles(row.try_get("authenticated_roles")?)?,
-        assumed_role: blank_to_none(row.try_get("assumed_role")?),
+        assumed_role: empty_to_none(row.try_get("assumed_role")?),
         request: row.try_get("request")?,
 
         deduplication_id: row.try_get("deduplication_id")?,
@@ -3665,11 +3667,10 @@ impl PostgresSystemDatabase {
             .bind(workflow.priority)
             .bind(workflow.queue_partition_key)
             .bind(delay_ms)
-            // Blank text means no auth context and is stored as null, so there is one
-            // spelling: storing both would make an `authenticated_user IS NULL` filter miss rows
-            // written with the other.
-            .bind(blank_to_none(workflow.authenticated_user))
-            .bind(blank_to_none(workflow.assumed_role))
+            // An empty string means no auth context and is stored as null, so "no user" has one
+            // spelling in the column.
+            .bind(empty_to_none(workflow.authenticated_user))
+            .bind(empty_to_none(workflow.assumed_role))
             .bind(encode_roles(&workflow.authenticated_roles))
             .bind(workflow.executor_id)
             .bind(workflow.application_version)
@@ -8247,7 +8248,7 @@ impl SystemDatabase for PostgresSystemDatabase {
                     .bind(schedule.last_fired_at.map(Timestamp::to_iso8601))
                     .bind(schedule.automatic_backfill)
                     .bind(schedule.cron_timezone)
-                    .bind(schedule.queue_name)
+                    .bind(empty_to_none(schedule.queue_name))
                     .bind(owner.as_deref())
                     .execute(&mut *tx)
                     .await;
@@ -8494,7 +8495,7 @@ impl SystemDatabase for PostgresSystemDatabase {
                         if let Change::Set(queue_name) = update.queue_name {
                             separated
                                 .push("queue_name = ")
-                                .push_bind_unseparated(queue_name);
+                                .push_bind_unseparated(empty_to_none(queue_name));
                         }
                         q.push(" WHERE schedule_name = ").push_bind(name);
                         q.build().execute(&mut *tx).await?.rows_affected() > 0
