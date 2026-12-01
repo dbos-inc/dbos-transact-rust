@@ -1950,7 +1950,7 @@ const WORKFLOW_COLUMNS: &str = "workflow_uuid, status, name, class_name, config_
      queue_name, created_at, updated_at, started_at_epoch_ms, completed_at, forked_from, \
      parent_workflow_id, was_forked_from, owner_xid, application_id, authenticated_user, \
      authenticated_roles, assumed_role, request, deduplication_id, priority, \
-     queue_partition_key, rate_limited, schedule_name, workflow_timeout_ms, \
+     queue_partition_key, schedule_name, workflow_timeout_ms, \
      workflow_deadline_epoch_ms, delay_until_epoch_ms, debounce_deadline_epoch_ms, \
      is_debounced, application_name, attributes::text AS attributes";
 
@@ -2607,9 +2607,6 @@ fn workflow_from_row(row: &sqlx::postgres::PgRow) -> Result<WorkflowRecord, Erro
         deduplication_id: row.try_get("deduplication_id")?,
         priority: row.try_get::<Option<i32>, _>("priority")?.unwrap_or(0),
         queue_partition_key: row.try_get("queue_partition_key")?,
-        rate_limited: row
-            .try_get::<Option<bool>, _>("rate_limited")?
-            .unwrap_or(false),
         schedule_name: row.try_get("schedule_name")?,
 
         // A duration, where the three below are instants — see `types`.
