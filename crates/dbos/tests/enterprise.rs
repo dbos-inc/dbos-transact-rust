@@ -7,14 +7,14 @@
 
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use dbos::__enterprise::{
     ConductorConnection, ConductorOptions, EnterpriseEngine, EnterpriseProvider, async_trait,
 };
 use dbos::{
-    Config, CustomSerializer, DBOS, Enterprise, Error, Payload, PayloadSlot, Serializer,
-    StartOptions,
+    Config, CustomSerializer, DBOS, Enterprise, Error, Payload, PayloadSlot, ScheduleSpec,
+    ScheduledWorkflowInput, Serializer, StartOptions,
 };
 
 use dbos_test_support::{TestDatabase, test_database};
@@ -281,5 +281,99 @@ async fn a_conductor_client_stuck_stopping_does_not_hold_shutdown() {
         .await
         .expect("relaunch waited on the previous shutdown")
         .expect("relaunch failed");
+    dbos.shutdown().await;
+}
+
+/// Conductor's backfill and trigger: the engine enqueues a schedule's runs under the scheduler's
+/// ids, a second backfill of the same window enqueues nothing new, and the runs complete here.
+#[dbos_test_support::test]
+async fn the_engine_backfills_and_triggers_a_schedule() {
+    let db = test_database().await;
+    let seen = Arc::new(Seen::default());
+    let dbos = DBOS::new(with_conductor(
+        config("enterprise-schedule-app", &db),
+        &seen,
+    ));
+    let runs = Arc::new(AtomicU32::new(0));
+    let workflow = dbos
+        .register_workflow("ticked", {
+            let runs = Arc::clone(&runs);
+            move |_: ScheduledWorkflowInput<String>| {
+                let runs = Arc::clone(&runs);
+                async move {
+                    runs.fetch_add(1, Ordering::SeqCst);
+                    Ok::<(), Error>(())
+                }
+            }
+        })
+        .unwrap();
+    dbos.launch().await.expect("launch failed");
+    // Daily, twelve hours from now, so the scheduler itself never fires it during the test.
+    let hour = (SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        / 3600
+        + 12)
+        % 24;
+    let spec = ScheduleSpec::new(
+        "daily",
+        &workflow,
+        format!("0 0 {hour} * * *"),
+        &"context".to_owned(),
+    )
+    .unwrap();
+    dbos.create_schedule(&spec).await.unwrap();
+
+    let engine = seen.engine();
+    let at = |rfc3339: &str| SystemTime::from(rfc3339.parse::<jiff::Timestamp>().unwrap());
+    let (start, end) = (at("2025-01-01T00:00:00Z"), at("2025-01-03T00:00:00Z"));
+    let backfilled = engine.backfill_schedule("daily", start, end).await.unwrap();
+    assert_eq!(
+        backfilled,
+        [
+            format!("sched-daily-2025-01-01T{hour:02}:00:00Z"),
+            format!("sched-daily-2025-01-02T{hour:02}:00:00Z"),
+        ]
+    );
+    let triggered = engine.trigger_schedule("daily").await.unwrap();
+    assert!(triggered.starts_with("sched-daily-trigger-"), "{triggered}");
+    for id in backfilled.iter().chain([&triggered]) {
+        let handle = dbos.retrieve_workflow::<(), Error>(id).unwrap();
+        dbos::__rt::timeout(DEADLINE, handle.result())
+            .await
+            .expect("a run didn't finish")
+            .expect("a run failed");
+    }
+    assert_eq!(runs.load(Ordering::SeqCst), 3);
+
+    // Again over the same window: the same ids, and no new runs.
+    assert_eq!(
+        engine.backfill_schedule("daily", start, end).await.unwrap(),
+        backfilled
+    );
+    let rows = engine
+        .sysdb()
+        .list_workflows(
+            &dbos::sysdb::types::WorkflowFilter {
+                schedule_names: vec!["daily"],
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 3, "a second backfill enqueued a tick again");
+    let missing = engine
+        .trigger_schedule("no-such-schedule")
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            missing,
+            Error::SystemDatabase(dbos::sysdb::Error::NotRegistered { .. })
+        ),
+        "{missing:?}"
+    );
     dbos.shutdown().await;
 }
