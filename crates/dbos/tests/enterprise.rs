@@ -14,7 +14,7 @@ use dbos::__enterprise::{
 };
 use dbos::{
     Config, CustomSerializer, DBOS, Enterprise, Error, Payload, PayloadSlot, ScheduleSpec,
-    ScheduledWorkflowInput, Serializer, StartOptions,
+    ScheduledWorkflowInput, SerializationFormat, Serializer, StartOptions, WorkflowOptions,
 };
 
 use dbos_test_support::{TestDatabase, test_database};
@@ -285,7 +285,8 @@ async fn a_conductor_client_stuck_stopping_does_not_hold_shutdown() {
 }
 
 /// Conductor's backfill and trigger: the engine enqueues a schedule's runs under the scheduler's
-/// ids, a second backfill of the same window enqueues nothing new, and the runs complete here.
+/// ids, a second backfill of the same window enqueues nothing new, the runs complete here, and a
+/// run of a workflow registered portable is written portable, as the scheduler writes it.
 #[dbos_test_support::test]
 async fn the_engine_backfills_and_triggers_a_schedule() {
     let db = test_database().await;
@@ -307,6 +308,15 @@ async fn the_engine_backfills_and_triggers_a_schedule() {
             }
         })
         .unwrap();
+    let portable = dbos
+        .register_workflow_with(
+            "portable-ticked",
+            WorkflowOptions {
+                serialization: SerializationFormat::Portable,
+            },
+            |input: ScheduledWorkflowInput<String>| async move { Ok::<_, Error>(input.context) },
+        )
+        .unwrap();
     dbos.launch().await.expect("launch failed");
     // Daily, twelve hours from now, so the scheduler itself never fires it during the test, and at
     // half past, so no tick falls on the window's edges below whatever hour that is.
@@ -325,6 +335,14 @@ async fn the_engine_backfills_and_triggers_a_schedule() {
     )
     .unwrap();
     dbos.create_schedule(&spec).await.unwrap();
+    let portable_spec = ScheduleSpec::new(
+        "portable-daily",
+        &portable,
+        format!("0 30 {hour} * * *"),
+        &"emea".to_owned(),
+    )
+    .unwrap();
+    dbos.create_schedule(&portable_spec).await.unwrap();
 
     let engine = seen.engine();
     let at = |rfc3339: &str| SystemTime::from(rfc3339.parse::<jiff::Timestamp>().unwrap());
@@ -371,6 +389,48 @@ async fn the_engine_backfills_and_triggers_a_schedule() {
             .all(|row| row.status == dbos::sysdb::types::WorkflowStatus::Success),
         "a second backfill ran a tick again: {rows:?}"
     );
+    // The workflow's registration decides how a run's input is written, for a backfill and a
+    // trigger alike.
+    let mut portable_runs = engine
+        .backfill_schedule("portable-daily", start, end)
+        .await
+        .unwrap();
+    portable_runs.push(engine.trigger_schedule("portable-daily").await.unwrap());
+    for id in &portable_runs {
+        let handle = dbos.retrieve_workflow::<String, Error>(id).unwrap();
+        let context = dbos::__rt::timeout(DEADLINE, handle.result())
+            .await
+            .expect("a portable run didn't finish")
+            .expect("a portable run failed");
+        assert_eq!(context, "emea");
+    }
+    let rows = engine
+        .sysdb()
+        .list_workflows(
+            &dbos::sysdb::types::WorkflowFilter {
+                schedule_names: vec!["portable-daily"],
+                load_input: true,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 3);
+    for row in &rows {
+        assert_eq!(
+            row.serialization.as_deref(),
+            Some("portable_json"),
+            "{row:?}"
+        );
+        let input: serde_json::Value =
+            serde_json::from_str(row.input.as_deref().expect("a run has an input")).unwrap();
+        assert_eq!(
+            input["positionalArgs"][0]["context"], "emea",
+            "the input is the portable envelope: {input}"
+        );
+    }
+
     let missing = engine
         .trigger_schedule("no-such-schedule")
         .await
