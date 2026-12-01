@@ -1,18 +1,10 @@
 -- Migration 130: Rewrite send_message so it also wakes a SUSPENDED receive
 -- waiting on the message's topic, in the same transaction as the insert. The
 -- status is tested in SET, not WHERE, so the planner probes the primary key
--- rather than scanning migration 127's index over suspended rows.
---
--- The argument types are migration 14's, but a database may carry the fourth
--- parameter under another name (idempotency_key rather than message_id), and
--- CREATE OR REPLACE cannot rename an input parameter. So the function is
--- dropped and created again, which leaves it named message_id on every
--- database. Dropping it resets its owner and grants, as migration 105 did for
--- enqueue_workflow.
+-- rather than scanning migration 127's index over suspended rows. Replaced in
+-- place, so the function keeps its owner and grants.
 
-DROP FUNCTION IF EXISTS {{schema}}.send_message(TEXT, JSON, TEXT, TEXT);
-
-CREATE FUNCTION {{schema}}.send_message(
+CREATE OR REPLACE FUNCTION {{schema}}.send_message(
     destination_id TEXT,
     message JSON,
     topic TEXT DEFAULT NULL,

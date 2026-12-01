@@ -575,7 +575,7 @@ pub struct Migration {
 ///   this process has them off.
 /// - **105** and **113** each replace the function 38 defined, and append the same `search_path`
 ///   tail.
-/// - **130** recreates the `send_message` that 14 defined, and appends a `search_path` tail of its
+/// - **130** replaces the `send_message` that 14 defined, and appends a `search_path` tail of its
 ///   own.
 ///
 /// A migration that does not apply renders empty rather than being dropped: versions are
@@ -680,10 +680,10 @@ mod tests {
                 "{version} still defines the function on CockroachDB",
             );
         }
-        // 130 recreates send_message the same way, dropping it first.
+        // 130 replaces send_message the same way.
         assert!(pg_plain[&130].contains("ALTER FUNCTION"));
         assert!(!crdb[&130].contains("ALTER FUNCTION"));
-        assert!(crdb[&130].contains("CREATE FUNCTION"));
+        assert!(crdb[&130].contains("CREATE OR REPLACE FUNCTION"));
 
         // 39 installs a trigger that exists only under LISTEN/NOTIFY.
         assert!(!pg_notify[&39].is_empty(), "39 applies with notify");

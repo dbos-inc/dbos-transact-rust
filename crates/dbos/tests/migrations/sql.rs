@@ -739,57 +739,6 @@ async fn migration_130_send_message_wakes_a_suspended_receiver() {
     }
 }
 
-/// Migration 130 applies over a `send_message` whose fourth parameter has another name, which
-/// `CREATE OR REPLACE` could not rename, and leaves it named `message_id`.
-#[tokio::test]
-async fn migration_130_replaces_a_send_message_with_another_parameter_name() {
-    let db = raw_database().await;
-    let pool = db.pool().await;
-    let schema = dbos::sysdb::DEFAULT_SCHEMA;
-    dbos::sysdb::migrations::runner::run(&pool, schema, true)
-        .await
-        .expect("migration failed");
-    sqlx::raw_sql(
-        r#"DROP FUNCTION "dbos".send_message(TEXT, JSON, TEXT, TEXT);
-           CREATE FUNCTION "dbos".send_message(
-               destination_id TEXT,
-               message JSON,
-               topic TEXT DEFAULT NULL,
-               idempotency_key TEXT DEFAULT NULL
-           ) RETURNS VOID AS $$
-           BEGIN
-               INSERT INTO "dbos".notifications (destination_uuid, topic, message, message_uuid)
-               VALUES (destination_id, COALESCE(topic, '__null__topic__'), message,
-                       COALESCE(idempotency_key, gen_random_uuid()::TEXT));
-           END;
-           $$ LANGUAGE plpgsql;"#,
-    )
-    .execute(&pool)
-    .await
-    .expect("failed to install the other send_message");
-
-    let again: Vec<Migration> = build_migrations(schema, dialect_for(db.backend()), true)
-        .into_iter()
-        .filter(|m| m.version == 130)
-        .collect();
-    assert_eq!(again.len(), 1);
-    apply_all(&pool, schema, &again).await;
-
-    let names: Vec<Vec<String>> = sqlx::query_scalar(
-        "SELECT p.proargnames FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace \
-         WHERE n.nspname = $1 AND p.proname = 'send_message'",
-    )
-    .bind(schema)
-    .fetch_all(&pool)
-    .await
-    .expect("failed to read send_message's parameters");
-    assert_eq!(
-        names,
-        [["destination_id", "message", "topic", "message_id"]],
-        "exactly one send_message, with the fourth parameter renamed"
-    );
-}
-
 /// Migrations 43 and 44 leave only the notifications trigger behind.
 ///
 /// Migration 1 installs notification and workflow-events triggers and 39 adds the streams
