@@ -3597,12 +3597,12 @@ pub struct ScheduleRecord {
     pub last_fired_at: Option<Timestamp>,
     /// Whether missed firings are made up when a paused or stopped schedule resumes.
     pub automatic_backfill: bool,
-    /// The timezone the cron expression is read in, or `None` for UTC, which an empty string also
-    /// reads as.
+    /// The timezone the cron expression is read in, or `None` for UTC. An empty string is written
+    /// as `NULL` and read as `None`.
     pub cron_timezone: Option<String>,
-    /// The queue firings are enqueued onto, or `None` for [`INTERNAL_QUEUE`](crate::sysdb::INTERNAL_QUEUE),
-    /// which an empty string also reads as and is
-    /// written as.
+    /// The queue firings are enqueued onto, or `None` for
+    /// [`INTERNAL_QUEUE`](crate::sysdb::INTERNAL_QUEUE). An empty string is written as `NULL` and
+    /// read as `None`.
     pub queue_name: Option<String>,
     /// The application that owns the schedule, or `None` if it is unclaimed.
     pub application_name: Option<String>,

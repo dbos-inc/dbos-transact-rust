@@ -1530,7 +1530,8 @@ impl PostgresSystemDatabase {
              SELECT m.fork_id, 'ENQUEUED', w.name, w.class_name, w.config_name, \
                 COALESCE($4, w.application_version), w.application_id, \
                 NULLIF(w.authenticated_user, ''), \
-                NULLIF(NULLIF(w.authenticated_roles, ''), 'null'), \
+                CASE WHEN w.authenticated_roles IN ('', 'null', '[]') THEN NULL \
+                     ELSE w.authenticated_roles END, \
                 NULLIF(w.assumed_role, ''), w.serialization, w.request, \
                 COALESCE($5, NULLIF(w.queue_name, ''), $9), \
                 COALESCE($6, NULLIF(w.queue_partition_key, '')), COALESCE(w.priority, 0), \
@@ -1780,7 +1781,7 @@ impl PostgresSystemDatabase {
         .bind(schedule.context)
         .bind(schedule.last_fired_at.map(Timestamp::to_iso8601))
         .bind(schedule.automatic_backfill)
-        .bind(schedule.cron_timezone)
+        .bind(empty_to_none(schedule.cron_timezone))
         .bind(empty_to_none(schedule.queue_name))
         .bind(owner.as_deref())
         .execute(&mut **tx)
@@ -8247,7 +8248,7 @@ impl SystemDatabase for PostgresSystemDatabase {
                     .bind(schedule.context)
                     .bind(schedule.last_fired_at.map(Timestamp::to_iso8601))
                     .bind(schedule.automatic_backfill)
-                    .bind(schedule.cron_timezone)
+                    .bind(empty_to_none(schedule.cron_timezone))
                     .bind(empty_to_none(schedule.queue_name))
                     .bind(owner.as_deref())
                     .execute(&mut *tx)
@@ -8490,7 +8491,7 @@ impl SystemDatabase for PostgresSystemDatabase {
                         if let Change::Set(timezone) = update.cron_timezone {
                             separated
                                 .push("cron_timezone = ")
-                                .push_bind_unseparated(timezone);
+                                .push_bind_unseparated(empty_to_none(timezone));
                         }
                         if let Change::Set(queue_name) = update.queue_name {
                             separated

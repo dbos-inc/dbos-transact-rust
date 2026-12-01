@@ -4451,46 +4451,52 @@ async fn an_empty_user_and_role_read_as_none() {
     assert_eq!(read.assumed_role, None);
 }
 
-/// A fork of a row another SDK wrote with `''` for no user or role, and `'null'` for no roles,
-/// stores each as `NULL`, the one spelling this layer writes.
+/// A fork of a row another SDK wrote with `''` for no user or role, and `''`, `'null'` or `'[]'`
+/// for no roles, stores each as `NULL`, the one spelling this layer writes.
 #[tokio::test]
 async fn a_fork_stores_a_sources_empty_auth_as_null() {
     let (sys, db) = sysdb().await;
-    sys.init_workflow(
-        &workflow("wf-peer-auth"),
-        None,
-        WorkflowIdReusePolicy::ReturnExisting,
-    )
-    .await
-    .unwrap();
     let mut conn = db.admin_connection().await;
-    sqlx::query(sqlx::AssertSqlSafe(
-        "UPDATE dbos.workflow_status \
-         SET authenticated_user = '', assumed_role = '', authenticated_roles = 'null' \
-         WHERE workflow_uuid = 'wf-peer-auth'",
-    ))
-    .execute(&mut conn)
-    .await
-    .unwrap();
-
-    let forks = [Fork {
-        original_id: "wf-peer-auth",
-        forked_id: Some("wf-peer-auth-fork"),
-        start_step: 0,
-    }];
-    sys.fork_workflows(&forks, &ForkOptions::default(), None)
+    for (i, roles) in ["", "null", "[]"].iter().enumerate() {
+        let source = format!("wf-peer-auth-{i}");
+        let fork = format!("{source}-fork");
+        sys.init_workflow(
+            &workflow(&source),
+            None,
+            WorkflowIdReusePolicy::ReturnExisting,
+        )
+        .await
+        .unwrap();
+        sqlx::query(
+            "UPDATE dbos.workflow_status \
+             SET authenticated_user = '', assumed_role = '', authenticated_roles = $2 \
+             WHERE workflow_uuid = $1",
+        )
+        .bind(&source)
+        .bind(roles)
+        .execute(&mut conn)
         .await
         .unwrap();
 
-    let stored: (Option<String>, Option<String>, Option<String>) =
-        sqlx::query_as(sqlx::AssertSqlSafe(
+        let forks = [Fork {
+            original_id: &source,
+            forked_id: Some(&fork),
+            start_step: 0,
+        }];
+        sys.fork_workflows(&forks, &ForkOptions::default(), None)
+            .await
+            .unwrap();
+
+        let stored: (Option<String>, Option<String>, Option<String>) = sqlx::query_as(
             "SELECT authenticated_user, assumed_role, authenticated_roles \
-             FROM dbos.workflow_status WHERE workflow_uuid = 'wf-peer-auth-fork'",
-        ))
+             FROM dbos.workflow_status WHERE workflow_uuid = $1",
+        )
+        .bind(&fork)
         .fetch_one(&mut conn)
         .await
         .unwrap();
-    assert_eq!(stored, (None, None, None));
+        assert_eq!(stored, (None, None, None), "roles {roles:?}");
+    }
 }
 
 /// A duplicate submission does not take the executor stamp from the executor that owns the work.
@@ -14590,36 +14596,38 @@ async fn updating_a_schedule_touches_only_its_definition() {
     assert_eq!(after.last_fired_at, before.last_fired_at);
 }
 
-/// A schedule created or updated with an empty queue name stores `NULL`, the internal queue, so the
-/// column has one spelling for it and reads back as written.
+/// A schedule created, applied or updated with an empty queue name or time zone stores `NULL`, so
+/// each column has one spelling for none and reads back as written.
 #[tokio::test]
-async fn an_empty_schedule_queue_is_stored_as_null() {
+async fn an_empty_schedule_queue_or_zone_is_stored_as_null() {
     let (sys, db) = sysdb().await;
     let mut conn = db.admin_connection().await;
-    let mut stored_queue = async |name: &str| -> Option<String> {
-        sqlx::query_scalar(
-            "SELECT queue_name FROM dbos.workflow_schedules WHERE schedule_name = $1",
+    let mut stored = async |name: &str| -> (Option<String>, Option<String>) {
+        sqlx::query_as(
+            "SELECT queue_name, cron_timezone FROM dbos.workflow_schedules \
+             WHERE schedule_name = $1",
         )
         .bind(name)
         .fetch_one(&mut conn)
         .await
         .unwrap()
     };
+    let empty = |name| NewSchedule {
+        queue_name: Some(""),
+        cron_timezone: Some(""),
+        ..NewSchedule::new(name, "generate_report", "0 0 * * *")
+    };
 
-    sys.create_schedule(
-        &NewSchedule {
-            queue_name: Some(""),
-            ..NewSchedule::new("created", "generate_report", "0 0 * * *")
-        },
-        None,
-    )
-    .await
-    .unwrap();
-    assert_eq!(stored_queue("created").await, None);
+    sys.create_schedule(&empty("created"), None).await.unwrap();
+    assert_eq!(stored("created").await, (None, None));
+
+    sys.apply_schedules(&[empty("applied")]).await.unwrap();
+    assert_eq!(stored("applied").await, (None, None));
 
     sys.create_schedule(
         &NewSchedule {
             queue_name: Some("reports"),
+            cron_timezone: Some("Europe/London"),
             ..NewSchedule::new("updated", "generate_report", "0 0 * * *")
         },
         None,
@@ -14630,13 +14638,14 @@ async fn an_empty_schedule_queue_is_stored_as_null() {
         "updated",
         &ScheduleUpdate {
             queue_name: Change::Set(Some("")),
+            cron_timezone: Change::Set(Some("")),
             ..Default::default()
         },
         None,
     )
     .await
     .unwrap();
-    assert_eq!(stored_queue("updated").await, None);
+    assert_eq!(stored("updated").await, (None, None));
 }
 
 /// A write addressed to a name nothing holds is an error rather than a silent no-op.
