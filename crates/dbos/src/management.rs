@@ -1373,10 +1373,10 @@ impl DBOS {
     /// details, including messages consumed before the schema recorded which step took them.
     ///
     /// **Only a workflow that is not running or waiting to run can be rewound.** One that is
-    /// `PENDING`, `ENQUEUED`, `DELAYED` or `SUSPENDED` is refused with `WorkflowNotRewindable`. An
-    /// id with no row is `NonExistentWorkflow`. Both arrive as [`Error::SystemDatabase`], and
-    /// either way nothing is written. `SUCCESS`, `ERROR`, `CANCELLED` and
-    /// `MAX_RECOVERY_ATTEMPTS_EXCEEDED` are all rewindable.
+    /// `PENDING`, `ENQUEUED`, `DELAYED`, `SUSPENDED` or in a status this build does not know is
+    /// refused with `WorkflowNotRewindable`. An id with no row is `NonExistentWorkflow`. Both
+    /// arrive as [`Error::SystemDatabase`], and either way nothing is written. `SUCCESS`, `ERROR`,
+    /// `CANCELLED` and `MAX_RECOVERY_ATTEMPTS_EXCEEDED` are all rewindable.
     ///
     /// # Rewinding a workflow that is still running
     ///
@@ -1628,7 +1628,8 @@ impl DBOS {
     /// There is no separate listing of queued workflows. [`WorkflowFilter::queues_only`] is that
     /// method, and it composes with every other filter instead of being a second entry point that
     /// repeats them. With no `status` it lists the queue's live work (`ENQUEUED`, `PENDING`,
-    /// `DELAYED`, `SUSPENDED`); name the statuses to see finished, cancelled or dead-lettered ones.
+    /// `DELAYED`, `SUSPENDED`); name the statuses to see finished, cancelled or dead-lettered ones,
+    /// or ones in a status this build does not know.
     ///
     /// ```no_run
     /// # async fn f(dbos: &dbos::DBOS) -> dbos::Result<()> {

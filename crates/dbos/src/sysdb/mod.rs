@@ -293,11 +293,13 @@ pub trait SystemDatabase: Send + Sync {
         fail_if_missing: bool,
     ) -> Result<AwaitedOutcome, Error>;
 
-    /// Waits until one of these workflows has settled, and reports which.
+    /// Waits until one of these workflows is [terminal](types::WorkflowStatus::is_terminal), and
+    /// reports which.
     ///
-    /// "Settled" is the *status* leaving `PENDING`, `ENQUEUED`, `DELAYED` and `SUSPENDED`. So a
-    /// cancelled or dead-lettered workflow counts as settled and can be the one reported, which is
-    /// deliberate: the caller asked which race finished first, not which succeeded, and it has
+    /// Terminal is the *status*: `SUCCESS`, `ERROR`, `CANCELLED` or
+    /// `MAX_RECOVERY_ATTEMPTS_EXCEEDED`, not a status this build does not know, which may still be
+    /// running. So a cancelled or dead-lettered workflow counts and can be the one reported, which
+    /// is deliberate: the caller asked which race finished first, not which succeeded, and it has
     /// [`await_workflow_result`](Self::await_workflow_result) to ask the second question with.
     /// Reporting only successes would leave a caller waiting out its whole fan-out because one
     /// member was cancelled.
@@ -355,10 +357,10 @@ pub trait SystemDatabase: Send + Sync {
         poll_interval: Duration,
     ) -> Result<String, Error>;
 
-    /// Waits until every one of these workflows has settled.
+    /// Waits until every one of these workflows is terminal.
     ///
     /// The all-form of [`await_first_workflow_id`](Self::await_first_workflow_id), with the same
-    /// definition of settled and the same treatment of an id that names no row — so this waits out
+    /// definition of terminal and the same treatment of an id that names no row — so this waits out
     /// a mistyped id rather than reporting it.
     ///
     /// **Each pass asks only about the ids still outstanding**, which is what keeps a long fan-out
@@ -484,11 +486,11 @@ pub trait SystemDatabase: Send + Sync {
     /// rather than bounce this one.
     async fn transition_delayed_workflows(&self) -> Result<u64, Error>;
 
-    /// Cancels up to `limit` unsettled workflows whose deadline has passed, oldest deadline first,
+    /// Cancels up to `limit` active workflows whose deadline has passed, oldest deadline first,
     /// returning the ids it cancelled.
     ///
     /// The workflow-timeout sweep, which every executor of an application runs. It matches on each
-    /// row's own deadline, whoever owns the row and whichever unsettled status it is in, so a
+    /// row's own deadline, whoever owns the row and whichever active status it is in, so a
     /// workflow nobody is running still times out: an `ENQUEUED` or `DELAYED` one no worker has
     /// claimed, a `SUSPENDED` one another executor suspended, or a `PENDING` one whose executor
     /// died. Scoped to this application's rows and unclaimed ones, like the other sweeps.
@@ -503,7 +505,7 @@ pub trait SystemDatabase: Send + Sync {
     /// rows agrees on when a deadline has passed.
     async fn cancel_timed_out_workflows(&self, limit: i64) -> Result<Vec<String>, Error>;
 
-    /// Cancels one workflow if it is unsettled and the database's clock has passed its deadline,
+    /// Cancels one workflow if it is active and the database's clock has passed its deadline,
     /// reporting whether it did.
     ///
     /// What an execution whose local timer has fired uses, so its timeout doesn't depend on the
@@ -766,13 +768,13 @@ pub trait SystemDatabase: Send + Sync {
     /// then of the parent to the step that awaited it.
     ///
     /// Fails with [`Error::NonExistentWorkflow`] if there is no such workflow,
-    /// [`Error::WorkflowNotRewindable`] if it is `PENDING`, `ENQUEUED`, `DELAYED` or `SUSPENDED`,
-    /// and [`Error::RewindInterrupted`] if its status changed while the rewind ran. Each writes
-    /// nothing: the whole rewind is one transaction.
+    /// [`Error::WorkflowNotRewindable`] if it is `PENDING`, `ENQUEUED`, `DELAYED`, `SUSPENDED` or
+    /// a status this build does not know, and [`Error::RewindInterrupted`] if its status changed
+    /// while the rewind ran. Each writes nothing: the whole rewind is one transaction.
     ///
-    /// **`MAX_RECOVERY_ATTEMPTS_EXCEEDED` is rewindable**, because it is not
-    /// [active](types::WorkflowStatus::is_active). Re-running a workflow that kept dying is one of
-    /// the things a rewind is for, and the line drawn here is the one a wait draws: the refused
+    /// **`MAX_RECOVERY_ATTEMPTS_EXCEEDED` is rewindable**, because it is
+    /// [terminal](types::WorkflowStatus::is_terminal). Re-running a workflow that kept dying is one
+    /// of the things a rewind is for, and the line drawn here is the one a wait draws: the refused
     /// statuses are the ones a workflow result is still waited for in.
     ///
     /// `caller` names the workflow step this runs as, when a workflow is doing it. Given one, the
@@ -1214,8 +1216,9 @@ pub trait SystemDatabase: Send + Sync {
     ///
     /// - [`AwaitedStream::Values`] as soon as a look finds a value at `offset`, with up to `limit`
     ///   values from there;
-    /// - [`AwaitedStream::Ended`] once the producer is no longer `PENDING`, `ENQUEUED`, `DELAYED`
-    ///   or `SUSPENDED` and **one more look** still finds nothing. Cancelling a workflow and timing
+    /// - [`AwaitedStream::Ended`] once the producer's status is
+    ///   [terminal](types::WorkflowStatus::is_terminal), not merely one this build does not know,
+    ///   and **one more look** still finds nothing. Cancelling a workflow and timing
     ///   one out set its status from outside while it may still be committing a write, so a status
     ///   read beside an empty offset is not taken alone as the end. The extra look narrows that
     ///   window rather than closing it: a write that commits after it is not seen;
@@ -1774,7 +1777,8 @@ pub trait SystemDatabase: Send + Sync {
     /// read through [`Timestamp::parse_iso8601`](types::Timestamp::parse_iso8601), which accepts
     /// every one of those spellings. A stored value that is not an instant at all is
     /// [`Error::Malformed`] rather than silently a schedule that never fired — the same treatment
-    /// an unrecognised status gets, since both mean the row holds something this build cannot read.
+    /// an unrecognised schedule status gets, since both mean the row holds something this build
+    /// cannot read.
     ///
     /// **No step, unlike its siblings**, and for the same reason it is silent about a missing row:
     /// the scheduler loop writes this after every firing, and a loop is not a workflow step.
@@ -1814,12 +1818,13 @@ pub trait SystemDatabase: Send + Sync {
     /// **The application being renamed must be stopped**, or its own dequeues race this and
     /// re-claim rows behind it. Nothing here can enforce that.
     ///
-    /// Two phases, and the split is the design. Queues, schedules, versions and **in-flight**
+    /// Two phases, and the split is the design. Queues, schedules, versions and **active**
     /// workflows (`PENDING`, `ENQUEUED`, `DELAYED`, `SUSPENDED`) move in one transaction, because
-    /// a half-renamed application dequeues work whose version row it can no longer see. Terminal
+    /// a half-renamed application dequeues work whose version row it can no longer see. The other
     /// workflows and their steps then move in batches: they can be an entire history, and they
     /// scope only observability and garbage collection, so they may lag without anything
-    /// observing a half-renamed state.
+    /// observing a half-renamed state. A workflow in a status this build does not know is not
+    /// active, so it moves in the batches; this build does not dequeue or sweep it.
     ///
     /// Re-running after a failure resumes rather than restarting — every statement is an idempotent
     /// re-own, and the batches are key ranges rather than offsets.

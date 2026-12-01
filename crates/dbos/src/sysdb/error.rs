@@ -23,7 +23,7 @@ use super::types::WorkflowStatus;
 pub enum Error {
     /// The database rejected or could not serve the request.
     Backend(BackendError),
-    /// A stored value could not be understood — an unrecognised status, a missing column.
+    /// A stored value could not be understood — an unrecognised schedule status, a missing column.
     ///
     /// Usually means the database was written by an implementation that knows something this
     /// one does not.
@@ -157,10 +157,10 @@ pub enum Error {
     },
     /// A rewind named a workflow that is running or waiting to run.
     ///
-    /// A `PENDING`, `ENQUEUED`, `DELAYED` or `SUSPENDED` workflow may be running or about to, and
-    /// rewinding it would delete the history its own execution is replaying from. Every other
-    /// status is rewindable, `MAX_RECOVERY_ATTEMPTS_EXCEEDED` included. Cancelling it first makes
-    /// it rewindable.
+    /// A `PENDING`, `ENQUEUED`, `DELAYED` or `SUSPENDED` workflow, or one in a status this build
+    /// does not know, may be running or about to, and rewinding it would delete the history its
+    /// own execution is replaying from. Every other status is rewindable,
+    /// `MAX_RECOVERY_ATTEMPTS_EXCEEDED` included. Cancelling it first makes it rewindable.
     WorkflowNotRewindable {
         /// The workflow named.
         workflow_id: String,

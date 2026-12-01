@@ -1,7 +1,7 @@
 //! The workflow-timeout sweep, which records the timeout of workflows nobody is running.
 //!
-//! Every executor of an application runs this loop. Each pass cancels the application's unsettled
-//! workflows whose deadline has passed, whoever owns them and whichever unsettled status they are
+//! Every executor of an application runs this loop. Each pass cancels the application's active
+//! workflows whose deadline has passed, whoever owns them and whichever active status they are
 //! in, so a workflow nobody is running still times out: an `ENQUEUED` or `DELAYED` child that
 //! inherited its parent's deadline, a workflow another executor suspended, or a `PENDING`
 //! workflow whose executor died. See
