@@ -181,6 +181,10 @@ pub trait SystemDatabase: Send + Sync {
     ///
     /// Each workflow must have a queue, and no delay, deduplication id or debounce: anything else
     /// is [`Error::InvalidInput`], and nothing of the batch is written. A workflow with a
+    /// partition key gets a `created_at` after every row of its queue and key whose range this
+    /// handle reserved earlier, and after the `ENQUEUED` and `PENDING` ones it found in the
+    /// database on its first batch of that key. Concurrent batches are ordered by when they
+    /// reserve, not by when they were called.
     ///
     /// Not retried: a failed call, a lost connection included, returns its error, and the caller
     /// retries. A retry after a commit whose acknowledgement was lost finds its rows there and
