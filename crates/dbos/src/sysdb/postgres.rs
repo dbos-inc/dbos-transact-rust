@@ -138,12 +138,12 @@ fn is_foreign_key_violation(error: &sqlx::Error) -> bool {
         .is_some_and(|code| code == "23503")
 }
 
-/// Treats an empty string as an absent value.
+/// Treats blank text as an absent value, writing it as `NULL` and reading it as `None`.
 ///
-/// Only for the fields where another SDK legitimately writes `""`; everywhere else an empty
-/// string is a caller error and [`NewWorkflow::validate`] rejects it.
-fn empty_to_none(value: Option<&str>) -> Option<&str> {
-    value.filter(|v| !v.is_empty())
+/// Only for the columns where a shared database holds blank text for an absent value; everywhere
+/// else an empty string is a caller error and [`NewWorkflow::validate`] rejects it.
+fn blank_to_none<S: AsRef<str>>(value: Option<S>) -> Option<S> {
+    value.filter(|v| !v.as_ref().trim().is_empty())
 }
 
 /// Whether a driver failure is worth asking again about.
@@ -2018,7 +2018,7 @@ fn payload_column(tables: &Tables, column: PayloadColumn) -> String {
 ///
 /// The column is always a JSON array of strings — unlike `input` and the outcome payloads, whose
 /// encoding is the caller's. Empty maps to `NULL` so "no roles" has one representation, matching
-/// the empty-string normalisation applied to `authenticated_user`.
+/// the blank-string normalisation applied to `authenticated_user`.
 fn encode_roles(roles: &[&str]) -> Option<String> {
     (!roles.is_empty()).then(|| serde_json::to_string(roles).expect("a list of strings is JSON"))
 }
@@ -2029,11 +2029,11 @@ fn encode_roles(roles: &[&str]) -> Option<String> {
 /// workflow with none. Any other value that is not a JSON array of strings is
 /// [`Error::Malformed`]: it means another implementation wrote something this one does not
 /// understand, which is exactly what that variant is for.
-fn decode_roles(stored: Option<&str>) -> Result<Vec<String>, Error> {
-    let Some(json) = stored.filter(|s| !s.trim().is_empty()) else {
+fn decode_roles(stored: Option<String>) -> Result<Vec<String>, Error> {
+    let Some(json) = blank_to_none(stored) else {
         return Ok(Vec::new());
     };
-    serde_json::from_str::<Option<Vec<String>>>(json)
+    serde_json::from_str::<Option<Vec<String>>>(&json)
         .map(Option::unwrap_or_default)
         .map_err(|e| {
             Error::Malformed(format!(
@@ -2327,11 +2327,8 @@ fn schedule_from_row(row: &sqlx::postgres::PgRow) -> Result<ScheduleRecord, Erro
         context: row.try_get("context")?,
         last_fired_at,
         automatic_backfill: row.try_get("automatic_backfill")?,
-        // Blank is no time zone, as `NULL` is: a shared database holds either for UTC.
-        cron_timezone: row
-            .try_get::<Option<String>, _>("cron_timezone")?
-            .filter(|zone| !zone.trim().is_empty()),
-        queue_name: row.try_get("queue_name")?,
+        cron_timezone: blank_to_none(row.try_get("cron_timezone")?),
+        queue_name: blank_to_none(row.try_get("queue_name")?),
         application_name: row.try_get("application_name")?,
     })
 }
@@ -2602,9 +2599,9 @@ fn workflow_from_row(row: &sqlx::postgres::PgRow) -> Result<WorkflowRecord, Erro
         owner_xid: row.try_get("owner_xid")?,
         app_name: row.try_get("application_name")?,
         app_id: row.try_get("application_id")?,
-        authenticated_user: row.try_get("authenticated_user")?,
+        authenticated_user: blank_to_none(row.try_get("authenticated_user")?),
         authenticated_roles: decode_roles(row.try_get("authenticated_roles")?)?,
-        assumed_role: row.try_get("assumed_role")?,
+        assumed_role: blank_to_none(row.try_get("assumed_role")?),
         request: row.try_get("request")?,
 
         deduplication_id: row.try_get("deduplication_id")?,
@@ -3668,11 +3665,11 @@ impl PostgresSystemDatabase {
             .bind(workflow.priority)
             .bind(workflow.queue_partition_key)
             .bind(delay_ms)
-            // An empty string means no auth context and is stored as null, so there is one
+            // Blank text means no auth context and is stored as null, so there is one
             // spelling: storing both would make an `authenticated_user IS NULL` filter miss rows
             // written with the other.
-            .bind(empty_to_none(workflow.authenticated_user))
-            .bind(empty_to_none(workflow.assumed_role))
+            .bind(blank_to_none(workflow.authenticated_user))
+            .bind(blank_to_none(workflow.assumed_role))
             .bind(encode_roles(&workflow.authenticated_roles))
             .bind(workflow.executor_id)
             .bind(workflow.application_version)

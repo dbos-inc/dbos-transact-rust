@@ -12,11 +12,11 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
-use dbos::sysdb::SystemDatabase;
 use dbos::sysdb::postgres::{PostgresSystemDatabase, Settings};
 use dbos::sysdb::types::{
     Change, ScheduleFilter, ScheduleStatus, Timestamp, WorkflowFilter, WorkflowStatus,
 };
+use dbos::sysdb::{INTERNAL_QUEUE, SystemDatabase};
 use dbos::{
     Client, ClientConfig, Config, DBOS, EngineOnly, Error, QueueConflict, QueueOptions,
     ScheduleChange, ScheduleSpec, ScheduledWorkflowInput, WorkflowRef,
@@ -843,15 +843,16 @@ async fn a_schedule_stored_with_an_empty_class_runs_the_free_function() {
     dbos.shutdown().await;
 }
 
-/// A schedule stored with a `''` time zone is read, and fires, as UTC, rather than being refused as
-/// an invalid zone on every read and every tick.
+/// A schedule stored with a `''` time zone and queue reads as UTC on the internal queue, and fires
+/// there, rather than being refused as an invalid zone on every tick and backfill, and enqueued
+/// onto a queue named `""`.
 #[dbos_test_support::test]
-async fn a_schedule_stored_with_an_empty_time_zone_fires_on_utc() {
+async fn a_schedule_stored_with_a_blank_zone_and_queue_reads_as_utc_on_the_internal_queue() {
     let db = test_database().await;
     let dbos = DBOS::new(config("sched-blank-zone-app", &db));
     let (workflow, seen) = recorder(&dbos, "blank-zone-workflow");
 
-    // Stored before launch, so the scheduler first meets the row with its blank zone.
+    // Stored before launch, so the scheduler first meets the row with its blank columns.
     let spec =
         ScheduleSpec::new("blank-zone", &workflow, EVERY_SECOND, &"blank".to_owned()).unwrap();
     let client = client(Some("sched-blank-zone-app"), &db).await;
@@ -859,7 +860,7 @@ async fn a_schedule_stored_with_an_empty_time_zone_fires_on_utc() {
     client.close().await;
     let mut conn = db.admin_connection().await;
     sqlx::query(sqlx::AssertSqlSafe(
-        "UPDATE dbos.workflow_schedules SET cron_timezone = '' \
+        "UPDATE dbos.workflow_schedules SET cron_timezone = '', queue_name = '' \
          WHERE schedule_name = 'blank-zone'",
     ))
     .execute(&mut conn)
@@ -869,14 +870,24 @@ async fn a_schedule_stored_with_an_empty_time_zone_fires_on_utc() {
     dbos.launch().await.expect("launch failed");
     let schedule = dbos.get_schedule("blank-zone").await.unwrap().unwrap();
     assert_eq!(schedule.cron_timezone(), None);
+    assert_eq!(schedule.queue_name(), None);
     let listed = dbos
         .list_schedules(&ScheduleFilter::default())
         .await
         .unwrap();
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0].cron_timezone(), None);
+    assert_eq!(listed[0].queue_name(), None);
 
     eventually("the schedule fires", || !contexts(&seen).is_empty()).await;
+    let run_id = seen.lock().unwrap()[0].0.clone();
+    let run = reader(&db)
+        .await
+        .get_workflow(&run_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(run.queue_name.as_deref(), Some(INTERNAL_QUEUE));
     dbos.shutdown().await;
 }
 

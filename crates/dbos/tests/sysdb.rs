@@ -4425,6 +4425,32 @@ async fn a_roles_column_holding_null_or_blank_text_reads_as_no_roles() {
     }
 }
 
+/// A blank `authenticated_user` or `assumed_role` reads as `None`, as this layer writes an empty
+/// one, so "no user" reads the same whoever wrote the row.
+#[tokio::test]
+async fn a_blank_user_and_role_read_as_none() {
+    let (sys, db) = sysdb().await;
+    sys.init_workflow(
+        &workflow("wf-blank-user"),
+        None,
+        WorkflowIdReusePolicy::ReturnExisting,
+    )
+    .await
+    .unwrap();
+    let mut conn = db.admin_connection().await;
+    sqlx::query(sqlx::AssertSqlSafe(
+        "UPDATE dbos.workflow_status SET authenticated_user = '', assumed_role = '' \
+         WHERE workflow_uuid = 'wf-blank-user'",
+    ))
+    .execute(&mut conn)
+    .await
+    .unwrap();
+
+    let read = sys.get_workflow("wf-blank-user").await.unwrap().unwrap();
+    assert_eq!(read.authenticated_user, None);
+    assert_eq!(read.assumed_role, None);
+}
+
 /// A duplicate submission does not take the executor stamp from the executor that owns the work.
 ///
 /// A re-stamp would hand `executor_id` to whoever submitted last. That misdirects recovery: the
