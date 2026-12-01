@@ -2152,7 +2152,7 @@ fn timed_out_set_sql() -> String {
     )
 }
 
-/// Which rows have timed out: unsettled, with a deadline the database's clock has passed.
+/// Which rows have timed out: active, with a deadline the database's clock has passed.
 ///
 /// The database's clock, so every executor deciding on the same rows agrees on when a deadline has
 /// passed; with process clocks, the executor whose clock ran fastest would decide for all of them.
@@ -2161,9 +2161,9 @@ fn timed_out_set_sql() -> String {
 /// 128), and the sweep would scan the table.
 fn timed_out_where_sql() -> String {
     format!(
-        "status IN ({unsettled}) AND workflow_deadline_epoch_ms IS NOT NULL \
+        "status IN ({active}) AND workflow_deadline_epoch_ms IS NOT NULL \
          AND workflow_deadline_epoch_ms <= {NOW_MS_SQL}",
-        unsettled = unsettled_sql(),
+        active = active_sql(),
     )
 }
 
@@ -2201,9 +2201,9 @@ fn status_list_sql(statuses: &[WorkflowStatus]) -> String {
 
 /// The statuses that mean a workflow has not finished doing anything yet, as a SQL list:
 /// [`WorkflowStatus::ACTIVE`](super::types::WorkflowStatus::ACTIVE).
-fn unsettled_sql() -> &'static str {
-    static UNSETTLED: LazyLock<String> = LazyLock::new(|| status_list_sql(WorkflowStatus::ACTIVE));
-    &UNSETTLED
+fn active_sql() -> &'static str {
+    static ACTIVE: LazyLock<String> = LazyLock::new(|| status_list_sql(WorkflowStatus::ACTIVE));
+    &ACTIVE
 }
 
 /// The statuses that settle a wait for a workflow to finish, as a SQL list:
@@ -8645,7 +8645,7 @@ impl SystemDatabase for PostgresSystemDatabase {
             {
                 // Only the workflow table needs narrowing; the other three have no status.
                 let in_flight = if table == workflow_table {
-                    format!(" AND status IN ({})", unsettled_sql())
+                    format!(" AND status IN ({})", active_sql())
                 } else {
                     String::new()
                 };
