@@ -2194,8 +2194,8 @@ pub(crate) fn spawn_execution(
             let executor = Arc::clone(executor);
             async move {
                 // The row's tag, which says how its input was written and so how the outcome is
-                // written back. A tag this SDK cannot read is an input it cannot decode, and ends
-                // the execution as an undecodable input does: with nothing recorded.
+                // written back. A tag this SDK cannot read ends the execution with nothing
+                // recorded: with no encoding there is nothing to write the outcome in.
                 let encoding = PayloadEncoding::of(serialization.as_deref(), executor.serializer())
                     .map_err(|error| {
                         tracing::warn!(

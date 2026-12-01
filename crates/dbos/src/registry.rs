@@ -336,8 +336,24 @@ impl DBOS {
             Arc::new(move |input: Option<String>, encoding: PayloadEncoding| {
                 let workflow = Arc::clone(&workflow);
                 Box::pin(async move {
-                    let input = decode_input::<P, EngineOnly>(input.as_deref(), &encoding)
-                        .map_err(Failure::Control)?;
+                    // An input that does not decode into the parameter type is the workflow's
+                    // failure, recorded before the body runs. No later attempt could decode it
+                    // differently, so leaving the row for recovery would only hold its queue slot
+                    // until recovery dead-lettered it.
+                    let input = match decode_input::<P, EngineOnly>(input.as_deref(), &encoding) {
+                        Ok(input) => input,
+                        Err(undecodable) => {
+                            tracing::warn!(
+                                error = %undecodable,
+                                "the workflow's input could not be decoded; it is recorded as the \
+                                 workflow's error"
+                            );
+                            return Err(Failure::Recorded(EncodedError::of(
+                                &undecodable,
+                                encoding,
+                            )));
+                        }
+                    };
                     match workflow(input).await {
                         // A plain value, in any encoding: only an input and an error have an
                         // envelope.
@@ -463,8 +479,10 @@ mod tests {
         );
     }
 
+    /// An argument that does not decode is the workflow's own failure, recorded as the decode
+    /// error, not a control signal that would leave the row for recovery to dead-letter.
     #[tokio::test]
-    async fn a_malformed_argument_is_reported_rather_than_panicking() {
+    async fn a_malformed_argument_is_recorded_as_the_workflows_error() {
         let dbos = dbos();
         dbos.register_workflow("double", takes_one).unwrap();
 
@@ -476,15 +494,13 @@ mod tests {
         let err = erased(Some("\"not a number\"".to_owned()), PayloadEncoding::Native)
             .await
             .unwrap_err();
+        let Failure::Recorded(recorded) = err else {
+            panic!("expected the decode error to be recorded, got {err:?}");
+        };
+        let decoded = recorded.decode::<EngineOnly>("wf");
         assert!(
-            matches!(
-                err,
-                Failure::Control(Error::Deserialization {
-                    what: Cow::Borrowed("argument"),
-                    ..
-                })
-            ),
-            "{err:?}"
+            matches!(&decoded, Error::Deserialization { what, .. } if what == "argument"),
+            "{decoded:?}"
         );
     }
 
