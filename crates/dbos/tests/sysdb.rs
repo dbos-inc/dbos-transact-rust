@@ -16938,3 +16938,522 @@ async fn a_hand_off_waits_for_an_owner_checked_write_to_commit() {
         .unwrap();
     assert_eq!(cancelled, ["wf-locked"]);
 }
+
+// --- Suspended workflows ---------------------------------------------------------------------
+//
+// This build never suspends a workflow, so the rows here are written by hand, as an executor that
+// does would leave them: `SUSPENDED`, with the topic a receive waits on in `suspend_key` and its
+// timeout in `delay_until_epoch_ms`.
+
+/// Starts `id` and then sets its row to `status` by hand, with `delay_until_epoch_ms` set to
+/// `delay_until`.
+async fn start_and_set_status(
+    sys: &PostgresSystemDatabase,
+    db: &support::TestDatabase,
+    id: &str,
+    status: &str,
+    delay_until: i64,
+) {
+    sys.init_workflow(&workflow(id), None, WorkflowIdReusePolicy::ReturnExisting)
+        .await
+        .unwrap();
+    sqlx::query(
+        r#"UPDATE "dbos"."workflow_status"
+           SET status = $2, delay_until_epoch_ms = $3, owner_xid = NULL
+           WHERE workflow_uuid = $1"#,
+    )
+    .bind(id)
+    .bind(status)
+    .bind(delay_until)
+    .execute(&db.pool().await)
+    .await
+    .unwrap();
+}
+
+/// `id`'s `delay_until_epoch_ms`.
+async fn delay_until(db: &support::TestDatabase, id: &str) -> Option<i64> {
+    sqlx::query_scalar(
+        r#"SELECT delay_until_epoch_ms FROM "dbos"."workflow_status" WHERE workflow_uuid = $1"#,
+    )
+    .bind(id)
+    .fetch_one(&db.pool().await)
+    .await
+    .unwrap()
+}
+
+/// **A suspended workflow is in flight.** It reads back as `SUSPENDED`, is listed by default and
+/// as a queue's live work, keeps a wait for its result or for the first of a set open, and is
+/// refused by a rewind as any running workflow is.
+#[tokio::test]
+async fn a_suspended_workflow_is_in_flight() {
+    use dbos::sysdb::types::WorkflowFilter as F;
+    let (sys, db) = sysdb().await;
+    start_and_set_status(&sys, &db, "wf-suspended", "SUSPENDED", i64::MAX).await;
+    sqlx::query(
+        r#"UPDATE "dbos"."workflow_status" SET queue_name = 'orders'
+           WHERE workflow_uuid = 'wf-suspended'"#,
+    )
+    .execute(&db.pool().await)
+    .await
+    .unwrap();
+
+    let row = sys.get_workflow("wf-suspended").await.unwrap().unwrap();
+    assert_eq!(row.status, WorkflowStatus::Suspended);
+    assert!(row.status.is_active());
+
+    assert_eq!(ids(&sys, &F::default()).await, ["wf-suspended"]);
+    let queued = F {
+        queues_only: true,
+        ..F::default()
+    };
+    assert_eq!(ids(&sys, &queued).await, ["wf-suspended"], "live work");
+
+    assert!(
+        tokio::time::timeout(
+            BRIEFLY,
+            sys.await_workflow_result("wf-suspended", BRISK_POLL, true)
+        )
+        .await
+        .is_err(),
+        "the wait for its result ended"
+    );
+    assert!(
+        tokio::time::timeout(
+            BRIEFLY,
+            sys.await_first_workflow_id(&["wf-suspended"], BRISK_POLL)
+        )
+        .await
+        .is_err(),
+        "the wait for the first of a set ended"
+    );
+    assert!(
+        tokio::time::timeout(
+            BRIEFLY,
+            sys.await_workflow_ids(&["wf-suspended"], BRISK_POLL)
+        )
+        .await
+        .is_err(),
+        "the wait for every one of a set ended"
+    );
+
+    let err = sys
+        .rewind_workflow("wf-suspended", 0, &RewindOptions::default(), None)
+        .await
+        .expect_err("a suspended workflow was rewound");
+    let Error::WorkflowNotRewindable { status, .. } = err else {
+        panic!("expected WorkflowNotRewindable, got {err:?}");
+    };
+    assert_eq!(status, "SUSPENDED");
+}
+
+/// **A suspended producer keeps its stream open.** A reader with nothing at its offset waits to
+/// its deadline, as it would on a running producer, rather than reading the stream as ended.
+#[tokio::test]
+async fn awaiting_a_suspended_producer_times_out_at_the_deadline() {
+    let (sys, db) = sysdb().await;
+    start_and_set_status(&sys, &db, "wf-suspended", "SUSPENDED", i64::MAX).await;
+
+    let started = std::time::Instant::now();
+    let wait = std::time::Duration::from_millis(300);
+    let deadline = Timestamp::now().checked_add(wait).unwrap();
+    let awaited = sys
+        .await_stream_values(
+            "wf-suspended",
+            "progress",
+            0,
+            10,
+            Some(deadline),
+            std::time::Duration::from_millis(50),
+        )
+        .await
+        .unwrap();
+    assert_eq!(awaited, AwaitedStream::TimedOut);
+    assert!(started.elapsed() >= wait, "timed out early");
+}
+
+/// **A suspended workflow times out at its deadline**, and the sweep clears its `suspend_key`.
+#[tokio::test]
+async fn a_suspended_workflow_is_swept_at_its_deadline() {
+    let (sys, db) = sysdb().await;
+    sys.init_workflow(
+        &NewWorkflow {
+            deadline: Some(Timestamp::from_epoch_ms(1_000)),
+            ..workflow("wf-expired")
+        },
+        None,
+        WorkflowIdReusePolicy::ReturnExisting,
+    )
+    .await
+    .unwrap();
+    sqlx::query(
+        r#"UPDATE "dbos"."workflow_status"
+           SET status = 'SUSPENDED', suspend_key = 'approvals', owner_xid = NULL
+           WHERE workflow_uuid = 'wf-expired'"#,
+    )
+    .execute(&db.pool().await)
+    .await
+    .unwrap();
+
+    assert_eq!(
+        sys.cancel_timed_out_workflows(10).await.unwrap(),
+        ["wf-expired"]
+    );
+    let row = sys.get_workflow("wf-expired").await.unwrap().unwrap();
+    assert_eq!(row.status, WorkflowStatus::Cancelled);
+    assert_eq!(
+        suspend_key(&db, "wf-expired").await,
+        None,
+        "the key was kept"
+    );
+}
+
+/// **A status this build does not know fails the read**, with [`Error::Malformed`] naming it,
+/// rather than being guessed at: a listing that meets the row fails, and so does a read of the
+/// workflow alone.
+#[tokio::test]
+async fn an_unknown_status_fails_the_read() {
+    use dbos::sysdb::types::WorkflowFilter as F;
+    let (sys, db) = sysdb().await;
+    start_and_set_status(&sys, &db, "wf-newer", "SOMETHING_NEWER", 0).await;
+
+    let malformed = |err: Error| match err {
+        Error::Malformed(message) => assert!(message.contains("SOMETHING_NEWER"), "{message}"),
+        other => panic!("expected Malformed, got {other:?}"),
+    };
+    malformed(
+        sys.list_workflows(&F::default(), None)
+            .await
+            .expect_err("a listing read an unknown status"),
+    );
+    malformed(
+        sys.get_workflow("wf-newer")
+            .await
+            .expect_err("a read of the workflow read an unknown status"),
+    );
+}
+
+/// **A send wakes the receivers suspended on its topics**, and nothing else: a `SUSPENDED`
+/// destination waiting on the topic is made due at once, while one waiting on another topic, and a
+/// destination that is not suspended, keep their delay. A send with no topic wakes a receive
+/// waiting on the default topic.
+#[tokio::test]
+async fn a_send_wakes_the_receivers_suspended_on_its_topics() {
+    let (sys, db) = sysdb().await;
+    const LATER: i64 = 4_000_000_000_000;
+    for (id, status, key) in [
+        ("wf-waiting", "SUSPENDED", "approvals"),
+        ("wf-elsewhere", "SUSPENDED", "invoices"),
+        ("wf-running", "PENDING", "approvals"),
+        ("wf-untopicked", "SUSPENDED", dbos::sysdb::NULL_TOPIC),
+    ] {
+        start_and_set_status(&sys, &db, id, status, LATER).await;
+        sqlx::query(
+            r#"UPDATE "dbos"."workflow_status" SET suspend_key = $2
+               WHERE workflow_uuid = $1"#,
+        )
+        .bind(id)
+        .bind(key)
+        .execute(&db.pool().await)
+        .await
+        .unwrap();
+    }
+
+    let to = |destination_id| Message {
+        destination_id,
+        topic: Some("approvals"),
+        message: "\"yes\"",
+        idempotency_key: None,
+    };
+    sys.send_messages(
+        &[to("wf-waiting"), to("wf-elsewhere"), to("wf-running")],
+        Some(PORTABLE_JSON),
+        None,
+        false,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(delay_until(&db, "wf-waiting").await, Some(0), "not woken");
+    assert_eq!(
+        delay_until(&db, "wf-elsewhere").await,
+        Some(LATER),
+        "woken on another topic"
+    );
+    assert_eq!(
+        delay_until(&db, "wf-running").await,
+        Some(LATER),
+        "a row that is not suspended was changed"
+    );
+    assert_eq!(
+        delay_until(&db, "wf-untopicked").await,
+        Some(LATER),
+        "a workflow nothing was sent to was woken"
+    );
+
+    sys.send_message(
+        &Message {
+            destination_id: "wf-untopicked",
+            topic: None,
+            message: "\"yes\"",
+            idempotency_key: None,
+        },
+        Some(PORTABLE_JSON),
+        None,
+        false,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        delay_until(&db, "wf-untopicked").await,
+        Some(0),
+        "a send with no topic did not wake a receive on the default topic"
+    );
+}
+
+/// `id`'s `suspend_key`.
+async fn suspend_key(db: &support::TestDatabase, id: &str) -> Option<String> {
+    sqlx::query_scalar(
+        r#"SELECT suspend_key FROM "dbos"."workflow_status" WHERE workflow_uuid = $1"#,
+    )
+    .bind(id)
+    .fetch_one(&db.pool().await)
+    .await
+    .unwrap()
+}
+
+/// Sets `id` to `SUSPENDED` waiting on `key`, with its delay at `delay_until`. Starts it first if
+/// it does not exist.
+async fn suspend(
+    sys: &PostgresSystemDatabase,
+    db: &support::TestDatabase,
+    id: &str,
+    key: &str,
+    delay_until: i64,
+) {
+    start_and_set_status(sys, db, id, "SUSPENDED", delay_until).await;
+    sqlx::query(r#"UPDATE "dbos"."workflow_status" SET suspend_key = $2 WHERE workflow_uuid = $1"#)
+        .bind(id)
+        .bind(key)
+        .execute(&db.pool().await)
+        .await
+        .unwrap();
+}
+
+/// A message to `destination_id` on `approvals`.
+fn approval(destination_id: &str) -> Message<'_> {
+    Message {
+        destination_id,
+        topic: Some("approvals"),
+        message: "\"yes\"",
+        idempotency_key: None,
+    }
+}
+
+/// **A send from a workflow wakes as a client's does, once**: the send and its wake commit with
+/// the step, so a replay of the step, which finds it recorded, neither delivers again nor wakes the
+/// receiver again. A send from inside a step, which names its owner rather than a step of its own,
+/// wakes too.
+#[tokio::test]
+async fn a_send_from_a_workflow_wakes_once() {
+    let (sys, db) = sysdb().await;
+    const LATER: i64 = 4_000_000_000_000;
+    sys.init_workflow(
+        &workflow("wf-sender"),
+        None,
+        WorkflowIdReusePolicy::ReturnExisting,
+    )
+    .await
+    .unwrap();
+    suspend(&sys, &db, "wf-waiting", "approvals", LATER).await;
+
+    let caller = Some(("wf-sender", 1));
+    sys.send_message(
+        &approval("wf-waiting"),
+        Some(PORTABLE_JSON),
+        caller,
+        false,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(delay_until(&db, "wf-waiting").await, Some(0), "not woken");
+
+    // The receiver ran, found its message, and suspended again.
+    suspend(&sys, &db, "wf-waiting", "approvals", LATER).await;
+    sys.send_message(
+        &approval("wf-waiting"),
+        Some(PORTABLE_JSON),
+        caller,
+        false,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        delay_until(&db, "wf-waiting").await,
+        Some(LATER),
+        "a replayed send woke the receiver again"
+    );
+    assert_eq!(
+        sys.get_all_notifications("wf-waiting").await.unwrap().len(),
+        1,
+        "a replayed send delivered again"
+    );
+
+    let owner_xid = owner_token(&sys, "wf-sender").await;
+    let owner = dbos::sysdb::types::WorkflowOwner {
+        workflow_id: "wf-sender",
+        owner_xid: &owner_xid,
+    };
+    sys.send_message(
+        &approval("wf-waiting"),
+        Some(PORTABLE_JSON),
+        None,
+        false,
+        Some(owner),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        delay_until(&db, "wf-waiting").await,
+        Some(0),
+        "a send from a step did not wake"
+    );
+}
+
+/// **A send to a workflow's forks wakes a fork suspended on its topic**, as it wakes the workflow
+/// the send names.
+#[tokio::test]
+async fn a_send_to_forks_wakes_a_suspended_fork() {
+    let (sys, db) = sysdb().await;
+    const LATER: i64 = 4_000_000_000_000;
+    sys.init_workflow(
+        &workflow("wf-root"),
+        None,
+        WorkflowIdReusePolicy::ReturnExisting,
+    )
+    .await
+    .unwrap();
+    suspend(&sys, &db, "wf-fork", "approvals", LATER).await;
+    sqlx::query(
+        r#"UPDATE "dbos"."workflow_status" SET forked_from = 'wf-root'
+           WHERE workflow_uuid = 'wf-fork'"#,
+    )
+    .execute(&db.pool().await)
+    .await
+    .unwrap();
+
+    sys.send_message(&approval("wf-root"), Some(PORTABLE_JSON), None, true, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        delay_until(&db, "wf-fork").await,
+        Some(0),
+        "the fork was not woken"
+    );
+}
+
+/// **Every write that takes a workflow out of `SUSPENDED` without running it clears its
+/// `suspend_key`**: cancel, resume, and rewind (of a cancelled row still holding a key). A fork
+/// never inherits its source's key. The timeout sweep's clearing
+/// is checked where it sweeps one.
+#[tokio::test]
+async fn cancel_resume_and_rewind_clear_suspend_key() {
+    let (sys, db) = sysdb().await;
+    const LATER: i64 = 4_000_000_000_000;
+
+    suspend(&sys, &db, "wf-cancelled", "approvals", LATER).await;
+    sys.cancel_workflows(&["wf-cancelled"], false, None, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        sys.get_workflow("wf-cancelled")
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        WorkflowStatus::Cancelled
+    );
+    assert_eq!(
+        suspend_key(&db, "wf-cancelled").await,
+        None,
+        "cancel kept it"
+    );
+
+    suspend(&sys, &db, "wf-resumed", "approvals", LATER).await;
+    sys.resume_workflows(&["wf-resumed"], None, None, None, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        sys.get_workflow("wf-resumed")
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        WorkflowStatus::Enqueued
+    );
+    assert_eq!(suspend_key(&db, "wf-resumed").await, None, "resume kept it");
+
+    start_and_set_status(&sys, &db, "wf-rewound", "CANCELLED", 0).await;
+    sqlx::query(
+        r#"UPDATE "dbos"."workflow_status" SET suspend_key = 'approvals'
+           WHERE workflow_uuid = 'wf-rewound'"#,
+    )
+    .execute(&db.pool().await)
+    .await
+    .unwrap();
+    sys.rewind_workflow("wf-rewound", 0, &RewindOptions::default(), None)
+        .await
+        .unwrap();
+    assert_eq!(suspend_key(&db, "wf-rewound").await, None, "rewind kept it");
+
+    suspend(&sys, &db, "wf-source", "approvals", LATER).await;
+    let forks = [Fork {
+        original_id: "wf-source",
+        forked_id: Some("wf-source-fork"),
+        start_step: 0,
+    }];
+    sys.fork_workflows(&forks, &ForkOptions::default(), None)
+        .await
+        .unwrap();
+    assert_eq!(
+        suspend_key(&db, "wf-source-fork").await,
+        None,
+        "the fork inherited it"
+    );
+}
+
+/// **A run's own timeout cancel clears `suspend_key`**, as the sweep's does, so a row cancelled
+/// while `SUSPENDED` keeps no key.
+#[tokio::test]
+async fn a_timeout_cancel_clears_suspend_key() {
+    let (sys, db) = sysdb().await;
+    sys.init_workflow(
+        &NewWorkflow {
+            deadline: Some(Timestamp::from_epoch_ms(1_000)),
+            ..workflow("wf-expired")
+        },
+        None,
+        WorkflowIdReusePolicy::ReturnExisting,
+    )
+    .await
+    .unwrap();
+    sqlx::query(
+        r#"UPDATE "dbos"."workflow_status" SET suspend_key = 'approvals'
+           WHERE workflow_uuid = 'wf-expired'"#,
+    )
+    .execute(&db.pool().await)
+    .await
+    .unwrap();
+    let owner = owner_token(&sys, "wf-expired").await;
+
+    assert!(sys.cancel_if_timed_out("wf-expired", &owner).await.unwrap());
+    let row = sys.get_workflow("wf-expired").await.unwrap().unwrap();
+    assert_eq!(row.status, WorkflowStatus::Cancelled);
+    assert_eq!(
+        suspend_key(&db, "wf-expired").await,
+        None,
+        "the key was kept"
+    );
+}

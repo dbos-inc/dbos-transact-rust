@@ -79,7 +79,7 @@ use super::notify::{
 };
 use super::retry::{RetryPolicy, with_retry};
 use super::{PARTITIONED_DEQUEUE_BATCH_SIZE, PARTITIONED_DEQUEUE_SWEEP_CAP};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, LazyLock, OnceLock};
 use std::time::Duration;
 
 use super::types::step_names;
@@ -2147,7 +2147,8 @@ fn now_ms_plus_sql(operand: &str) -> String {
 fn timed_out_set_sql() -> String {
     format!(
         "status = 'CANCELLED', owner_xid = NULL, deduplication_id = NULL, \
-         started_at_epoch_ms = NULL, updated_at = {NOW_MS_SQL}, completed_at = {NOW_MS_SQL}"
+         started_at_epoch_ms = NULL, updated_at = {NOW_MS_SQL}, completed_at = {NOW_MS_SQL}, \
+         suspend_key = NULL"
     )
 }
 
@@ -2157,11 +2158,12 @@ fn timed_out_set_sql() -> String {
 /// passed; with process clocks, the executor whose clock ran fastest would decide for all of them.
 /// This is the one place that choice is made. The statuses are spelled into the SQL, not bound:
 /// with a bound list a generic plan cannot prove the partial deadline index's predicate (migration
-/// 122), and the sweep would scan the table.
+/// 128), and the sweep would scan the table.
 fn timed_out_where_sql() -> String {
     format!(
-        "status IN ({UNSETTLED}) AND workflow_deadline_epoch_ms IS NOT NULL \
-         AND workflow_deadline_epoch_ms <= {NOW_MS_SQL}"
+        "status IN ({unsettled}) AND workflow_deadline_epoch_ms IS NOT NULL \
+         AND workflow_deadline_epoch_ms <= {NOW_MS_SQL}",
+        unsettled = unsettled_sql(),
     )
 }
 
@@ -2183,10 +2185,8 @@ fn timed_out_sweep_sql(workflow_table: &str) -> String {
     )
 }
 
-/// The three statuses that mean a workflow has not finished doing anything yet.
-///
-/// The SQL spelling of [`WorkflowStatus::is_active`](super::types::WorkflowStatus::is_active):
-/// the two must list the same statuses.
+/// The statuses that mean a workflow has not finished doing anything yet, as a SQL list:
+/// [`WorkflowStatus::ACTIVE`](super::types::WorkflowStatus::ACTIVE), quoted and joined once.
 ///
 /// Spelled into the SQL rather than bound, because these are this crate's own enum rendered by
 /// [`WorkflowStatus::as_str`](super::types::WorkflowStatus::as_str) and never a caller's string —
@@ -2194,9 +2194,18 @@ fn timed_out_sweep_sql(workflow_table: &str) -> String {
 /// that runs once per poll interval for the length of every wait.
 ///
 /// **The complement is the definition of "settled", and it is deliberately wide**: `SUCCESS`,
-/// `ERROR`, `CANCELLED` and `MAX_RECOVERY_ATTEMPTS_EXCEEDED` all end a wait, and only the three
+/// `ERROR`, `CANCELLED` and `MAX_RECOVERY_ATTEMPTS_EXCEEDED` all end a wait, and only the
 /// statuses here keep one open.
-const UNSETTLED: &str = "'PENDING', 'ENQUEUED', 'DELAYED'";
+fn unsettled_sql() -> &'static str {
+    static UNSETTLED: LazyLock<String> = LazyLock::new(|| {
+        WorkflowStatus::ACTIVE
+            .iter()
+            .map(|status| format!("'{}'", status.as_str()))
+            .collect::<Vec<_>>()
+            .join(", ")
+    });
+    &UNSETTLED
+}
 
 /// Every column of `queues` [`queue_from_row`] reads.
 const QUEUE_COLUMNS: &str = "name, concurrency, worker_concurrency, rate_limit_max, \
@@ -2882,7 +2891,7 @@ impl PostgresSystemDatabase {
         let cancelled: Vec<String> = sqlx::query_scalar(AssertSqlSafe(format!(
             "UPDATE {workflow_table} SET status = 'CANCELLED', \
              deduplication_id = NULL, started_at_epoch_ms = NULL, owner_xid = NULL, \
-             updated_at = {NOW_MS_SQL}, completed_at = {NOW_MS_SQL} \
+             updated_at = {NOW_MS_SQL}, completed_at = {NOW_MS_SQL}, suspend_key = NULL \
              WHERE workflow_uuid = ANY($1) \
                AND status NOT IN ('SUCCESS', 'ERROR', 'CANCELLED') \
              RETURNING workflow_uuid"
@@ -3229,6 +3238,39 @@ impl PostgresSystemDatabase {
 }
 
 impl PostgresSystemDatabase {
+    /// Wakes `SUSPENDED` receivers waiting on one of `topics`, in the message's transaction: a
+    /// `delay_until_epoch_ms` of 0 makes them due again. Destinations x topics, so a batch may wake
+    /// a receiver spuriously; its replayed receive finds nothing and suspends again. Status is
+    /// tested in `SET`, not `WHERE`, so the planner cannot scan `idx_workflow_status_suspended`.
+    async fn wake_suspended_receivers(
+        &self,
+        conn: &mut sqlx::PgConnection,
+        destinations: &[&str],
+        topics: &[&str],
+    ) -> Result<(), Error> {
+        if destinations.is_empty() {
+            return Ok(());
+        }
+        let mut destinations = destinations.to_vec();
+        destinations.sort_unstable();
+        destinations.dedup();
+        let mut topics = topics.to_vec();
+        topics.sort_unstable();
+        topics.dedup();
+        let table = self.tables.workflow_status.as_str();
+        sqlx::query(AssertSqlSafe(format!(
+            "UPDATE {table} \
+             SET delay_until_epoch_ms = \
+                 CASE WHEN status = 'SUSPENDED' THEN 0 ELSE delay_until_epoch_ms END \
+             WHERE workflow_uuid = ANY($1::text[]) AND suspend_key = ANY($2::text[])"
+        )))
+        .bind(&destinations)
+        .bind(&topics)
+        .execute(conn)
+        .await?;
+        Ok(())
+    }
+
     /// Every workflow recursively forked from each root, as `root -> descendants`.
     ///
     /// Takes a connection rather than the pool because the answer has to be consistent with the
@@ -3895,11 +3937,11 @@ impl SystemDatabase for PostgresSystemDatabase {
             // A queue listing with no status is the queue's live work, not every row that ever
             // went through one: a finished or cancelled workflow keeps its queue name, and
             // listing it here would bury the work still waiting.
-            vec![
-                WorkflowStatus::Enqueued.as_str(),
-                WorkflowStatus::Pending.as_str(),
-                WorkflowStatus::Delayed.as_str(),
-            ]
+            WorkflowStatus::ACTIVE
+                .iter()
+                .copied()
+                .map(WorkflowStatus::as_str)
+                .collect()
         } else {
             filter
                 .status
@@ -4287,10 +4329,12 @@ impl SystemDatabase for PostgresSystemDatabase {
                                     .unwrap_or_default(),
                             })
                         }
-                        // Still running, queued, or waiting to be released. Nothing to report yet.
+                        // Still running, queued, suspended, or waiting to be released. Nothing to
+                        // report yet.
                         WorkflowStatus::Pending
                         | WorkflowStatus::Enqueued
-                        | WorkflowStatus::Delayed => None,
+                        | WorkflowStatus::Delayed
+                        | WorkflowStatus::Suspended => None,
                     };
                     if let Some(settled) = settled {
                         tracing::debug!(workflow_id, status = status.as_str(), "workflow settled");
@@ -4333,8 +4377,9 @@ impl SystemDatabase for PostgresSystemDatabase {
         // a second settled member is the caller's next question, not this one's.
         let select = format!(
             "SELECT workflow_uuid FROM {workflow_table} \
-             WHERE workflow_uuid = ANY($1) AND status NOT IN ({UNSETTLED}) \
-             LIMIT 1"
+             WHERE workflow_uuid = ANY($1) AND status NOT IN ({unsettled}) \
+             LIMIT 1",
+            unsettled = unsettled_sql(),
         );
         let select = &select;
         let ids: Vec<String> = workflow_ids.iter().map(|id| (*id).to_owned()).collect();
@@ -4382,7 +4427,8 @@ impl SystemDatabase for PostgresSystemDatabase {
         // the rest: a count would say how many are done without saying which.
         let select = format!(
             "SELECT workflow_uuid FROM {workflow_table} \
-             WHERE workflow_uuid = ANY($1) AND status NOT IN ({UNSETTLED})"
+             WHERE workflow_uuid = ANY($1) AND status NOT IN ({unsettled})",
+            unsettled = unsettled_sql(),
         );
         let select = &select;
         // **Where the first-form's caller rejects duplicates, this one accepts them**, because
@@ -4880,7 +4926,7 @@ impl SystemDatabase for PostgresSystemDatabase {
                          queue_partition_key = COALESCE($3, NULLIF(queue_partition_key, '')), \
                          recovery_attempts = 0, workflow_deadline_epoch_ms = NULL, owner_xid = NULL, \
                          deduplication_id = NULL, started_at_epoch_ms = NULL, completed_at = NULL, \
-                         updated_at = {NOW_MS_SQL} \
+                         updated_at = {NOW_MS_SQL}, suspend_key = NULL \
                          WHERE workflow_uuid = ANY($1) AND status NOT IN ('SUCCESS', 'ERROR') \
                          RETURNING workflow_uuid"
                     )))
@@ -5261,7 +5307,8 @@ impl SystemDatabase for PostgresSystemDatabase {
                          recovery_attempts = 0, owner_xid = NULL, \
                          workflow_deadline_epoch_ms = NULL, deduplication_id = NULL, \
                          started_at_epoch_ms = NULL, completed_at = NULL, \
-                         output = NULL, error = NULL, updated_at = {NOW_MS_SQL} \
+                         output = NULL, error = NULL, updated_at = {NOW_MS_SQL}, \
+                         suspend_key = NULL \
                          WHERE workflow_uuid = $1 AND status = $2"
                     )))
                     .bind(workflow_id)
@@ -8606,9 +8653,9 @@ impl SystemDatabase for PostgresSystemDatabase {
             {
                 // Only the workflow table needs narrowing; the other three have no status.
                 let in_flight = if table == workflow_table {
-                    " AND status IN ('PENDING', 'ENQUEUED', 'DELAYED')"
+                    format!(" AND status IN ({})", unsettled_sql())
                 } else {
-                    ""
+                    String::new()
                 };
                 moved[i] = sqlx::query(AssertSqlSafe(format!(
                     "UPDATE {table} SET application_name = $1 WHERE {predicate}{in_flight}"
@@ -8869,6 +8916,9 @@ impl PostgresSystemDatabase {
                 }
                 Err(e) => return Err(e.into()),
             }
+
+            self.wake_suspended_receivers(&mut tx, &destination_ids, &topics)
+                .await?;
 
             // Recorded last and in the same transaction: a step committed without its messages
             // would make a replay skip a send that never happened.
@@ -9523,8 +9573,9 @@ mod tests {
         let generic = ("generic".to_owned(), generic);
         for (kind, plan) in custom.iter().chain([&generic]) {
             let plan = plan.join("\n");
+            // Followed by a space in every plan shape, so a prefix of the name does not pass.
             assert!(
-                plan.contains("idx_workflow_status_deadline"),
+                plan.contains("idx_workflow_status_deadline_v2 "),
                 "{kind}: {plan}"
             );
             assert!(

@@ -260,6 +260,11 @@ pub fn duration_to_ms(field: &'static str, duration: Duration) -> Result<i64, Er
 /// Stored as text and shared with the other SDKs on the same database, so the spellings are a
 /// wire format rather than an internal choice.
 ///
+/// **`#[non_exhaustive]`, because the database is shared.** Another executor on the same database
+/// may write a status this build has never heard of, and a status a later build learns becomes a
+/// variant of its own. A status this build does not know is not a value of this type: reading a
+/// row that holds one fails with [`Error::Malformed`] rather than guessing at what it means.
+///
 /// The serde representation is those same spellings, which is what the rename on the derive is
 /// for: a status that round-trips through a checkpoint — see [`DBOS::list_workflows`] — must
 /// come back as what [`as_str`](Self::as_str) would have written.
@@ -267,6 +272,7 @@ pub fn duration_to_ms(field: &'static str, duration: Duration) -> Result<i64, Er
 /// [`DBOS::list_workflows`]: crate::DBOS::list_workflows
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+#[non_exhaustive]
 pub enum WorkflowStatus {
     /// Claimed by an executor and running.
     Pending,
@@ -274,6 +280,8 @@ pub enum WorkflowStatus {
     Enqueued,
     /// On a queue but not yet eligible, because a delay or a debounce holds it back.
     Delayed,
+    /// Waiting, out of memory, for a message or the end of a durable sleep.
+    Suspended,
     /// Finished, with an output.
     Success,
     /// Finished, with an error.
@@ -291,6 +299,7 @@ impl WorkflowStatus {
             WorkflowStatus::Pending => "PENDING",
             WorkflowStatus::Enqueued => "ENQUEUED",
             WorkflowStatus::Delayed => "DELAYED",
+            WorkflowStatus::Suspended => "SUSPENDED",
             WorkflowStatus::Success => "SUCCESS",
             WorkflowStatus::Error => "ERROR",
             WorkflowStatus::Cancelled => "CANCELLED",
@@ -308,6 +317,7 @@ impl WorkflowStatus {
             "PENDING" => WorkflowStatus::Pending,
             "ENQUEUED" => WorkflowStatus::Enqueued,
             "DELAYED" => WorkflowStatus::Delayed,
+            "SUSPENDED" => WorkflowStatus::Suspended,
             "SUCCESS" => WorkflowStatus::Success,
             "ERROR" => WorkflowStatus::Error,
             "CANCELLED" => WorkflowStatus::Cancelled,
@@ -316,26 +326,34 @@ impl WorkflowStatus {
         })
     }
 
-    /// Whether the workflow has finished and will not run again.
-    pub fn is_terminal(self) -> bool {
-        matches!(
-            self,
-            WorkflowStatus::Success | WorkflowStatus::Error | WorkflowStatus::Cancelled
-        )
+    /// Whether the workflow is running or will run without anyone acting on it: `PENDING`,
+    /// `ENQUEUED`, `DELAYED` until its delay elapses, or `SUSPENDED` until what it waits on
+    /// arrives. `MAX_RECOVERY_ATTEMPTS_EXCEEDED` is not active: it runs again only if someone
+    /// resumes it.
+    pub fn is_active(self) -> bool {
+        // Exhaustive, with no wildcard, so that a new status does not compile until it is
+        // classified here. [`ACTIVE`](Self::ACTIVE) lists the same set, and a test holds the two
+        // together.
+        match self {
+            WorkflowStatus::Pending
+            | WorkflowStatus::Enqueued
+            | WorkflowStatus::Delayed
+            | WorkflowStatus::Suspended => true,
+            WorkflowStatus::Success
+            | WorkflowStatus::Error
+            | WorkflowStatus::Cancelled
+            | WorkflowStatus::MaxRecoveryAttemptsExceeded => false,
+        }
     }
 
-    /// Whether the workflow is running or will run without anyone acting on it: `PENDING`,
-    /// `ENQUEUED`, or `DELAYED` until its delay elapses.
-    ///
-    /// **Not the complement of [`is_terminal`](Self::is_terminal).**
-    /// `MAX_RECOVERY_ATTEMPTS_EXCEEDED` is neither: it is parked rather than finished, and runs
-    /// again only if someone resumes it.
-    pub fn is_active(self) -> bool {
-        matches!(
-            self,
-            WorkflowStatus::Pending | WorkflowStatus::Enqueued | WorkflowStatus::Delayed
-        )
-    }
+    /// Every status [`is_active`](Self::is_active) holds for, in declaration order: the statuses
+    /// a workflow is in flight at, for a listing filter that wants only those.
+    pub const ACTIVE: [WorkflowStatus; 4] = [
+        WorkflowStatus::Pending,
+        WorkflowStatus::Enqueued,
+        WorkflowStatus::Delayed,
+        WorkflowStatus::Suspended,
+    ];
 }
 
 impl fmt::Display for WorkflowStatus {
@@ -667,7 +685,8 @@ pub struct WorkflowRecord {
     /// Wall-clock instant the workflow must finish by.
     #[serde(default)]
     pub deadline: Option<Timestamp>,
-    /// Instant before which the workflow must not be dequeued.
+    /// Instant before which the workflow must not be dequeued. For a `SUSPENDED` workflow, its
+    /// wake time instead: 0 once a send has woken it.
     #[serde(default)]
     pub delay_until: Option<Timestamp>,
     /// Cap past which a debounce may not push the delay any further.
@@ -1292,6 +1311,7 @@ mod tests {
             WorkflowStatus::Pending,
             WorkflowStatus::Enqueued,
             WorkflowStatus::Delayed,
+            WorkflowStatus::Suspended,
             WorkflowStatus::Success,
             WorkflowStatus::Error,
             WorkflowStatus::Cancelled,
@@ -1307,6 +1327,7 @@ mod tests {
         assert_eq!(WorkflowStatus::Pending.as_str(), "PENDING");
         assert_eq!(WorkflowStatus::Enqueued.as_str(), "ENQUEUED");
         assert_eq!(WorkflowStatus::Delayed.as_str(), "DELAYED");
+        assert_eq!(WorkflowStatus::Suspended.as_str(), "SUSPENDED");
         assert_eq!(WorkflowStatus::Success.as_str(), "SUCCESS");
         assert_eq!(WorkflowStatus::Error.as_str(), "ERROR");
         assert_eq!(WorkflowStatus::Cancelled.as_str(), "CANCELLED");
@@ -1323,16 +1344,50 @@ mod tests {
         assert_eq!(WorkflowStatus::parse("pending"), None, "matching is exact");
     }
 
+    /// A status round-trips through serde as its stored spelling, so a checkpointed listing reads
+    /// back as it was written.
     #[test]
-    fn terminal_states_are_the_three_that_stop_execution() {
-        assert!(WorkflowStatus::Success.is_terminal());
-        assert!(WorkflowStatus::Error.is_terminal());
-        assert!(WorkflowStatus::Cancelled.is_terminal());
-        assert!(!WorkflowStatus::Pending.is_terminal());
-        assert!(!WorkflowStatus::Enqueued.is_terminal());
-        assert!(!WorkflowStatus::Delayed.is_terminal());
-        // Parked rather than finished: it can still be resumed.
-        assert!(!WorkflowStatus::MaxRecoveryAttemptsExceeded.is_terminal());
+    fn status_serializes_as_its_stored_spelling() {
+        for status in [
+            WorkflowStatus::Suspended,
+            WorkflowStatus::MaxRecoveryAttemptsExceeded,
+        ] {
+            let json = serde_json::to_string(&status).unwrap();
+            assert_eq!(json, format!("\"{}\"", status.as_str()));
+            assert_eq!(
+                serde_json::from_str::<WorkflowStatus>(&json).unwrap(),
+                status
+            );
+        }
+    }
+
+    /// The statuses a workflow is in flight at, which every wait, sweep and in-flight set counts.
+    #[test]
+    fn active_states_are_the_four_in_flight() {
+        assert!(WorkflowStatus::Pending.is_active());
+        assert!(WorkflowStatus::Enqueued.is_active());
+        assert!(WorkflowStatus::Delayed.is_active());
+        assert!(WorkflowStatus::Suspended.is_active());
+        assert!(!WorkflowStatus::Success.is_active());
+        assert!(!WorkflowStatus::MaxRecoveryAttemptsExceeded.is_active());
+    }
+
+    /// `ACTIVE` lists exactly the statuses `is_active` holds for, so neither can gain a status
+    /// the other lacks.
+    #[test]
+    fn the_active_list_is_what_is_active_holds_for() {
+        let every = [
+            WorkflowStatus::Pending,
+            WorkflowStatus::Enqueued,
+            WorkflowStatus::Delayed,
+            WorkflowStatus::Suspended,
+            WorkflowStatus::Success,
+            WorkflowStatus::Error,
+            WorkflowStatus::Cancelled,
+            WorkflowStatus::MaxRecoveryAttemptsExceeded,
+        ];
+        let active: Vec<_> = every.into_iter().filter(|s| s.is_active()).collect();
+        assert_eq!(active, WorkflowStatus::ACTIVE);
     }
 }
 
@@ -1410,11 +1465,11 @@ pub struct WorkflowFilter<'a> {
     pub queue_names: Vec<&'a str>,
     /// Only queued workflows: with no [`status`](Self::status), only the queue's live work.
     ///
-    /// **With no status given, that is `ENQUEUED`, `PENDING` and `DELAYED`.** A workflow keeps its
-    /// queue after it finishes, is cancelled or dead-letters, so without this a queue listing
-    /// would be every workflow that ever went through one. Name the statuses to see the rest: with
-    /// a status given, this filters on the queue only. `SUSPENDED` belongs in this set once this
-    /// SDK reads it.
+    /// **With no status given, that is the in-flight statuses, [`WorkflowStatus::ACTIVE`]:
+    /// `PENDING`, `ENQUEUED`, `DELAYED` and `SUSPENDED`.** A workflow keeps its queue after it
+    /// finishes, is cancelled or dead-letters, so without this a queue listing would be every
+    /// workflow that ever went through one. Name the statuses to see the rest: with a status
+    /// given, this filters on the queue only.
     pub queues_only: bool,
     /// Schedules that triggered the workflow.
     pub schedule_names: Vec<&'a str>,
@@ -1627,10 +1682,9 @@ impl<'a> Outcome<'a> {
 /// be mistaken for the *awaiting* one having been cancelled. The same distinction is why the
 /// variants below are values — see the second bullet.
 ///
-/// Not named for terminality, because one variant is not terminal:
-/// [`WorkflowStatus::is_terminal`] is deliberately false for
+/// Not named for terminality, because one variant is not finished:
 /// [`MaxRecoveryAttemptsExceeded`](WorkflowStatus::MaxRecoveryAttemptsExceeded), which
-/// [`Parked`](Self::Parked) is. It ends a *wait* without ending the workflow, since the workflow can
+/// [`Parked`](Self::Parked) is, ends a *wait* without ending the workflow, since the workflow can
 /// still be resumed.
 ///
 /// **All four come back as values, including the two that are failures.** Two reasons, and the
