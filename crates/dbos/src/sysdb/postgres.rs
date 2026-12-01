@@ -2206,9 +2206,9 @@ fn active_sql() -> &'static str {
     &ACTIVE
 }
 
-/// The statuses that settle a wait for a workflow to finish, as a SQL list:
+/// The statuses that end a wait for a workflow to finish, as a SQL list:
 /// [`WorkflowStatus::TERMINAL`](super::types::WorkflowStatus::TERMINAL). A status this build does
-/// not know is in neither list, so it does not settle a wait.
+/// not know is in neither list, so it does not end a wait.
 fn terminal_sql() -> &'static str {
     static TERMINAL: LazyLock<String> = LazyLock::new(|| status_list_sql(WorkflowStatus::TERMINAL));
     &TERMINAL

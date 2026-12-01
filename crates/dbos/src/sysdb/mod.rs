@@ -293,13 +293,13 @@ pub trait SystemDatabase: Send + Sync {
         fail_if_missing: bool,
     ) -> Result<AwaitedOutcome, Error>;
 
-    /// Waits until one of these workflows has settled, and reports which.
+    /// Waits until one of these workflows is [terminal](types::WorkflowStatus::is_terminal), and
+    /// reports which.
     ///
-    /// "Settled" is the *status* being [terminal](types::WorkflowStatus::is_terminal): `SUCCESS`,
-    /// `ERROR`, `CANCELLED` or `MAX_RECOVERY_ATTEMPTS_EXCEEDED`, not a status this build does not
-    /// know, which may still be running. So a cancelled or dead-lettered workflow counts as settled
-    /// and can be the one reported, which is deliberate: the caller asked which race finished
-    /// first, not which succeeded, and it has
+    /// Terminal is the *status*: `SUCCESS`, `ERROR`, `CANCELLED` or
+    /// `MAX_RECOVERY_ATTEMPTS_EXCEEDED`, not a status this build does not know, which may still be
+    /// running. So a cancelled or dead-lettered workflow counts and can be the one reported, which
+    /// is deliberate: the caller asked which race finished first, not which succeeded, and it has
     /// [`await_workflow_result`](Self::await_workflow_result) to ask the second question with.
     /// Reporting only successes would leave a caller waiting out its whole fan-out because one
     /// member was cancelled.
@@ -357,10 +357,10 @@ pub trait SystemDatabase: Send + Sync {
         poll_interval: Duration,
     ) -> Result<String, Error>;
 
-    /// Waits until every one of these workflows has settled.
+    /// Waits until every one of these workflows is terminal.
     ///
     /// The all-form of [`await_first_workflow_id`](Self::await_first_workflow_id), with the same
-    /// definition of settled and the same treatment of an id that names no row — so this waits out
+    /// definition of terminal and the same treatment of an id that names no row — so this waits out
     /// a mistyped id rather than reporting it.
     ///
     /// **Each pass asks only about the ids still outstanding**, which is what keeps a long fan-out

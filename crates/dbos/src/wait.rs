@@ -26,7 +26,7 @@
 //!
 //! # What "finished" means here
 //!
-//! **Settled, not succeeded.** A workflow counts as finished once its status is `SUCCESS`,
+//! **Terminal, not succeeded.** A workflow counts as finished once its status is `SUCCESS`,
 //! `ERROR`, `CANCELLED` or `MAX_RECOVERY_ATTEMPTS_EXCEEDED` — so a cancelled or dead-lettered
 //! member ends the wait like any other, and a suspended one, or one in a status this build does
 //! not know, does not.
@@ -517,7 +517,7 @@ impl DBOS {
     /// to some *other* instance is [`Error::WrongInstance`], because this takes its executor from
     /// `self` and its step id from the ambient context.
     ///
-    /// **"Finishes" means settled, not succeeded**: a workflow counts once its status is
+    /// **"Finishes" means terminal, not succeeded**: a workflow counts once its status is
     /// [terminal](crate::sysdb::types::WorkflowStatus::is_terminal), so a cancelled or
     /// dead-lettered member ends the wait like any other, and a suspended one, or one in a status
     /// this build does not know, does not. What a workflow *returned* comes back through its own
@@ -570,7 +570,7 @@ impl DBOS {
     /// The all-form of [`DBOS::select_workflow`], with the same note about the free
     /// [`join_workflows`](fn@join_workflows) being the call a workflow body should make.
     ///
-    /// **"Finishes" means settled, not succeeded** — see
+    /// **"Finishes" means terminal, not succeeded** — see
     /// [`select_workflow`](Self::select_workflow), which shares this call's definition of it.
     /// Nothing is returned because there is nothing to hand back that the caller did not already
     /// have.

@@ -367,7 +367,7 @@ impl WorkflowStatus {
     ];
 
     /// Every status [`is_terminal`](Self::is_terminal) holds for, in declaration order: the
-    /// statuses that settle a wait for a workflow to finish.
+    /// statuses that end a wait for a workflow to finish.
     pub const TERMINAL: &'static [WorkflowStatus] = &[
         WorkflowStatus::Success,
         WorkflowStatus::Error,

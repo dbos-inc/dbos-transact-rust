@@ -151,11 +151,11 @@ async fn select_workflow_reports_the_first_to_settle() {
 
 /// A cancelled workflow ends the wait, exactly as a successful one does.
 ///
-/// "Settled" means the status is terminal: `SUCCESS`, `ERROR`, `CANCELLED` or
+/// A wait ends on a terminal status: `SUCCESS`, `ERROR`, `CANCELLED` or
 /// `MAX_RECOVERY_ATTEMPTS_EXCEEDED`. Reporting only successes would leave a fan-out waiting out a
 /// member nobody is running any more.
 #[tokio::test]
-async fn a_cancelled_workflow_counts_as_settled() {
+async fn a_cancelled_workflow_counts_as_terminal() {
     let db = test_database().await;
     let dbos = DBOS::new(config("wait-cancelled-app", &db));
 
