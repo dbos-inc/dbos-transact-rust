@@ -1214,8 +1214,9 @@ pub trait SystemDatabase: Send + Sync {
     ///
     /// - [`AwaitedStream::Values`] as soon as a look finds a value at `offset`, with up to `limit`
     ///   values from there;
-    /// - [`AwaitedStream::Ended`] once the producer is no longer `PENDING`, `ENQUEUED`, `DELAYED`
-    ///   or `SUSPENDED` and **one more look** still finds nothing. Cancelling a workflow and timing
+    /// - [`AwaitedStream::Ended`] once the producer's status is
+    ///   [terminal](types::WorkflowStatus::is_terminal), not merely one this build does not know,
+    ///   and **one more look** still finds nothing. Cancelling a workflow and timing
     ///   one out set its status from outside while it may still be committing a write, so a status
     ///   read beside an empty offset is not taken alone as the end. The extra look narrows that
     ///   window rather than closing it: a write that commits after it is not seen;

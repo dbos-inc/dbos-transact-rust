@@ -262,8 +262,8 @@ pub fn duration_to_ms(field: &'static str, duration: Duration) -> Result<i64, Er
 ///
 /// **A read never fails on the status.** Another executor on the same database may write one this
 /// build has never heard of. It reads as [`Unknown`](Self::Unknown), carrying the stored spelling,
-/// and is neither active nor finished: anything that needs the workflow finished keeps waiting or
-/// refuses, and nothing writes over a status it does not know. `#[non_exhaustive]`, because a
+/// and is neither [active](Self::is_active) nor [terminal](Self::is_terminal): a wait for its
+/// result or its stream keeps waiting, and a rewind refuses it. `#[non_exhaustive]`, because a
 /// status a later build learns becomes a variant of its own.
 ///
 /// The serde representation is the stored spelling, an unknown one included, so a status that
