@@ -2535,14 +2535,8 @@ fn version_from_row(row: &sqlx::postgres::PgRow) -> Result<VersionInfo, Error> {
     })
 }
 
-/// A stored `workflow_status.status`, or [`Error::Malformed`] for a value this build does not know.
-fn parse_workflow_status(text: &str) -> Result<WorkflowStatus, Error> {
-    WorkflowStatus::parse(text)
-        .ok_or_else(|| Error::Malformed(format!("unknown workflow status {text:?}")))
-}
-
 fn workflow_from_row(row: &sqlx::postgres::PgRow) -> Result<WorkflowRecord, Error> {
-    let status = parse_workflow_status(&row.try_get::<String, _>("status")?)?;
+    let status = WorkflowStatus::from(row.try_get::<String, _>("status")?);
 
     Ok(WorkflowRecord {
         workflow_id: row.try_get("workflow_uuid")?,
@@ -3523,6 +3517,7 @@ impl PostgresSystemDatabase {
             initial_status,
             WorkflowStatus::Enqueued | WorkflowStatus::Delayed
         );
+        let initial_status = &initial_status;
         let initial_attempts = i64::from(!queued);
         // Everything below is generated **outside** the retry, and that is the whole reason the
         // retry is a wrapper rather than a loop around the statement.
@@ -3702,7 +3697,7 @@ impl PostgresSystemDatabase {
             // `BEGIN` round trip and any wait on the row's lock, and so time the deadline late.
             let clock = DatabaseTime::read(row.try_get("db_now")?);
             let recovery_attempts: i64 = row.try_get("recovery_attempts")?;
-            let status = parse_workflow_status(&row.try_get::<String, _>("status")?)?;
+            let status = WorkflowStatus::from(row.try_get::<String, _>("status")?);
             let stored_creator: Option<String> = row.try_get("creator_xid")?;
             let deadline: Option<i64> = row.try_get("workflow_deadline_epoch_ms")?;
             let serialization: Option<String> = row.try_get("serialization")?;
@@ -3933,23 +3928,15 @@ impl SystemDatabase for PostgresSystemDatabase {
     ) -> Result<Vec<WorkflowRecord>, Error> {
         let workflow_table = &self.tables.workflow_status;
         // `status` is the one filter whose values are not already strings.
-        let status: Vec<&str> = if filter.queues_only && filter.status.is_empty() {
+        let statuses: &[WorkflowStatus] = if filter.queues_only && filter.status.is_empty() {
             // A queue listing with no status is the queue's live work, not every row that ever
             // went through one: a finished or cancelled workflow keeps its queue name, and
             // listing it here would bury the work still waiting.
             WorkflowStatus::ACTIVE
-                .iter()
-                .copied()
-                .map(WorkflowStatus::as_str)
-                .collect()
         } else {
-            filter
-                .status
-                .iter()
-                .copied()
-                .map(WorkflowStatus::as_str)
-                .collect()
+            &filter.status
         };
+        let status: Vec<&str> = statuses.iter().map(WorkflowStatus::as_str).collect();
         // `LIKE ANY(...)` needs the wildcard appended to each pattern, and `%` and `_` in a
         // caller's prefix would otherwise be wildcards themselves. Escaped out here because it
         // allocates, and nothing about it depends on the attempt.
@@ -4303,7 +4290,7 @@ impl SystemDatabase for PostgresSystemDatabase {
 
             match row {
                 Some(row) => {
-                    let status = parse_workflow_status(&row.try_get::<String, _>("status")?)?;
+                    let status = WorkflowStatus::from(row.try_get::<String, _>("status")?);
                     let settled = match status {
                         WorkflowStatus::Success => Some(AwaitedOutcome::Succeeded {
                             output: row.try_get("output")?,
@@ -4329,12 +4316,9 @@ impl SystemDatabase for PostgresSystemDatabase {
                                     .unwrap_or_default(),
                             })
                         }
-                        // Still running, queued, suspended, or waiting to be released. Nothing to
+                        // Still in flight, or in a status this build does not know. Nothing to
                         // report yet.
-                        WorkflowStatus::Pending
-                        | WorkflowStatus::Enqueued
-                        | WorkflowStatus::Delayed
-                        | WorkflowStatus::Suspended => None,
+                        _ => None,
                     };
                     if let Some(settled) = settled {
                         tracing::debug!(workflow_id, status = status.as_str(), "workflow settled");
@@ -5205,12 +5189,12 @@ impl SystemDatabase for PostgresSystemDatabase {
                             workflow_ids: vec![workflow_id.to_owned()],
                         });
                     };
-                    // A status this build does not know is refused rather than guessed at. A
-                    // workflow that may be running is refused too: its own execution replays from
-                    // the history this would delete. `MAX_RECOVERY_ATTEMPTS_EXCEEDED` is not
-                    // active and passes, deliberately — see the trait method.
-                    let status = parse_workflow_status(&status)?;
-                    if status.is_active() {
+                    // Only a terminal workflow is rewound. One that may be running is refused: its
+                    // own execution replays from the history this would delete, and a status this
+                    // build does not know may be running too. `MAX_RECOVERY_ATTEMPTS_EXCEEDED` is
+                    // terminal and passes, deliberately — see the trait method.
+                    let status = WorkflowStatus::from(status);
+                    if !status.is_terminal() {
                         return Err(Error::WorkflowNotRewindable {
                             workflow_id: workflow_id.to_owned(),
                             status: status.as_str().to_owned(),
@@ -6474,7 +6458,7 @@ impl SystemDatabase for PostgresSystemDatabase {
                     workflow_ids: vec![workflow_id.to_owned()],
                 });
             };
-            let status = parse_workflow_status(&first.try_get::<String, _>("status")?)?;
+            let status = WorkflowStatus::from(first.try_get::<String, _>("status")?);
 
             // `streams."offset"` is `NOT NULL`, so a NULL here can only mean the join matched
             // nothing: the range is empty, and the one row is the workflow alone.
@@ -6530,8 +6514,9 @@ impl SystemDatabase for PostgresSystemDatabase {
                 return Ok(AwaitedStream::Ended);
             }
             // A `DELAYED` producer has not started, and will write when it does; a parked one will
-            // not write unless someone resumes it.
-            if !read.status.is_active() {
+            // not write unless someone resumes it. One in a status this build does not know may
+            // still write.
+            if read.status.is_terminal() {
                 final_look = true;
                 continue;
             }

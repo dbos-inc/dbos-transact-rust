@@ -1373,10 +1373,10 @@ impl DBOS {
     /// details, including messages consumed before the schema recorded which step took them.
     ///
     /// **Only a workflow that is not running or waiting to run can be rewound.** One that is
-    /// `PENDING`, `ENQUEUED`, `DELAYED` or `SUSPENDED` is refused with `WorkflowNotRewindable`. An
-    /// id with no row is `NonExistentWorkflow`. Both arrive as [`Error::SystemDatabase`], and
-    /// either way nothing is written. `SUCCESS`, `ERROR`, `CANCELLED` and
-    /// `MAX_RECOVERY_ATTEMPTS_EXCEEDED` are all rewindable.
+    /// `PENDING`, `ENQUEUED`, `DELAYED`, `SUSPENDED` or in a status this build does not know is
+    /// refused with `WorkflowNotRewindable`. An id with no row is `NonExistentWorkflow`. Both
+    /// arrive as [`Error::SystemDatabase`], and either way nothing is written. `SUCCESS`, `ERROR`,
+    /// `CANCELLED` and `MAX_RECOVERY_ATTEMPTS_EXCEEDED` are all rewindable.
     ///
     /// # Rewinding a workflow that is still running
     ///

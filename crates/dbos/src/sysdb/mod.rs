@@ -766,13 +766,13 @@ pub trait SystemDatabase: Send + Sync {
     /// then of the parent to the step that awaited it.
     ///
     /// Fails with [`Error::NonExistentWorkflow`] if there is no such workflow,
-    /// [`Error::WorkflowNotRewindable`] if it is `PENDING`, `ENQUEUED`, `DELAYED` or `SUSPENDED`,
-    /// and [`Error::RewindInterrupted`] if its status changed while the rewind ran. Each writes
-    /// nothing: the whole rewind is one transaction.
+    /// [`Error::WorkflowNotRewindable`] if it is `PENDING`, `ENQUEUED`, `DELAYED`, `SUSPENDED` or
+    /// a status this build does not know, and [`Error::RewindInterrupted`] if its status changed
+    /// while the rewind ran. Each writes nothing: the whole rewind is one transaction.
     ///
-    /// **`MAX_RECOVERY_ATTEMPTS_EXCEEDED` is rewindable**, because it is not
-    /// [active](types::WorkflowStatus::is_active). Re-running a workflow that kept dying is one of
-    /// the things a rewind is for, and the line drawn here is the one a wait draws: the refused
+    /// **`MAX_RECOVERY_ATTEMPTS_EXCEEDED` is rewindable**, because it is
+    /// [terminal](types::WorkflowStatus::is_terminal). Re-running a workflow that kept dying is one
+    /// of the things a rewind is for, and the line drawn here is the one a wait draws: the refused
     /// statuses are the ones a workflow result is still waited for in.
     ///
     /// `caller` names the workflow step this runs as, when a workflow is doing it. Given one, the
@@ -1774,7 +1774,8 @@ pub trait SystemDatabase: Send + Sync {
     /// read through [`Timestamp::parse_iso8601`](types::Timestamp::parse_iso8601), which accepts
     /// every one of those spellings. A stored value that is not an instant at all is
     /// [`Error::Malformed`] rather than silently a schedule that never fired — the same treatment
-    /// an unrecognised status gets, since both mean the row holds something this build cannot read.
+    /// an unrecognised schedule status gets, since both mean the row holds something this build
+    /// cannot read.
     ///
     /// **No step, unlike its siblings**, and for the same reason it is silent about a missing row:
     /// the scheduler loop writes this after every firing, and a loop is not a workflow step.
