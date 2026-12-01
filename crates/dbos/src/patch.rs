@@ -86,8 +86,9 @@ use crate::sysdb::types::{Outcome, StepTiming, Timestamp, step_names};
 ///
 /// # Application version
 ///
-/// A workflow is recovered and dequeued only by an executor running the application version that
-/// started it, so new code reaches the old code's executions only if both run under one version.
+/// A workflow is dequeued and run only by an executor running the application version that
+/// started it (an executor on another version can re-enqueue it on recovery, but does not run it),
+/// so new code reaches the old code's executions only if both run under one version.
 /// Patching therefore goes with keeping [`Config::app_version`](crate::Config::app_version) the
 /// same across the deployments that patch. Patches with different names need no versions of their
 /// own: each marker is matched by its name at its position.

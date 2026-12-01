@@ -526,7 +526,7 @@ impl Schedule {
 }
 
 /// [`Error::InsideWorkflow`] for a call made from inside a workflow body or one of its steps.
-fn refuse_inside_workflow(operation: &'static str) -> Result<()> {
+pub(crate) fn refuse_inside_workflow(operation: &'static str) -> Result<()> {
     match Ctx::current() {
         Some(_) => Err(Error::InsideWorkflow {
             operation: operation.into(),
