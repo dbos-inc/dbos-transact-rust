@@ -771,9 +771,6 @@ pub struct WorkflowRecord {
     /// Partition this workflow belongs to, on a partitioned queue.
     #[serde(default)]
     pub queue_partition_key: Option<String>,
-    /// Whether a rate limiter is currently holding this workflow back.
-    #[serde(default)]
-    pub rate_limited: bool,
     /// Schedule that enqueued this workflow, if a schedule did.
     #[serde(default)]
     pub schedule_name: Option<String>,
