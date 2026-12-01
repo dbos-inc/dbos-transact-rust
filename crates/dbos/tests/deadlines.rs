@@ -251,7 +251,7 @@ async fn shutdown_does_not_durably_cancel_a_workflow_that_has_a_deadline() {
 /// A deadline that fires after another execution has already finished the workflow reports **that
 /// outcome**, not a cancellation.
 ///
-/// A timeout cancels only an unsettled row, so the one this execution attempts moves nothing.
+/// A timeout cancels only an active row, so the one this execution attempts moves nothing.
 /// Reporting `WorkflowCancelled` anyway would hand this caller an answer no other caller can see:
 /// the row says `SUCCESS`, and so does `handle.status()` on the very same handle.
 #[tokio::test]
@@ -335,7 +335,7 @@ async fn writer(db: &TestDatabase, app_name: &'static str) -> PostgresSystemData
     )
 }
 
-/// Inserts an unsettled workflow whose deadline is long past, owned by an executor that isn't
+/// Inserts an active workflow whose deadline is long past, owned by an executor that isn't
 /// running, and queued on `queue` when one is given.
 async fn insert_expired(sys: &PostgresSystemDatabase, id: &str, queue: Option<&str>) {
     sys.init_workflow(
