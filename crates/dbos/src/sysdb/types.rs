@@ -266,6 +266,11 @@ pub fn duration_to_ms(field: &'static str, duration: Duration) -> Result<i64, Er
 /// result or its stream keeps waiting, and a rewind refuses it. `#[non_exhaustive]`, because a
 /// status a later build learns becomes a variant of its own.
 ///
+/// **Do not negate [`is_active`](Self::is_active) or [`is_terminal`](Self::is_terminal) to get
+/// the other.** `!is_active()` is not "terminal" and `!is_terminal()` is not "active": both are
+/// also true for `Unknown`. Ask the question you mean in its positive form. Where a negation is
+/// right, it is because `Unknown` belongs on the negated side, and the call site says so.
+///
 /// The serde representation is the stored spelling, an unknown one included, so a status that
 /// round-trips through a checkpoint (see [`DBOS::list_workflows`]) comes back as it was stored.
 ///
