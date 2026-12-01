@@ -17424,8 +17424,8 @@ async fn cancel_resume_and_rewind_clear_suspend_key() {
     );
 }
 
-/// **A run's own timeout cancel clears `suspend_key`**, as the sweep's does: the run that a send
-/// woke is the one still holding the key its receive waited on.
+/// **A run's own timeout cancel clears `suspend_key`**, as the sweep's does, so a row cancelled
+/// while `SUSPENDED` keeps no key.
 #[tokio::test]
 async fn a_timeout_cancel_clears_suspend_key() {
     let (sys, db) = sysdb().await;

@@ -685,7 +685,8 @@ pub struct WorkflowRecord {
     /// Wall-clock instant the workflow must finish by.
     #[serde(default)]
     pub deadline: Option<Timestamp>,
-    /// Instant before which the workflow must not be dequeued.
+    /// Instant before which the workflow must not be dequeued. For a `SUSPENDED` workflow, its
+    /// wake time instead: 0 once a send has woken it.
     #[serde(default)]
     pub delay_until: Option<Timestamp>,
     /// Cap past which a debounce may not push the delay any further.
