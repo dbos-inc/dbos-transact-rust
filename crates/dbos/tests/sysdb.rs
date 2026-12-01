@@ -11024,7 +11024,7 @@ async fn a_rename_moves_every_kind_of_row() {
     register_queue_and_schedule(&pool, "a", Some("alpha")).await;
     alpha.create_application_version("v1", None).await.unwrap();
 
-    // One workflow still in flight and one finished, so both halves of the rename are exercised.
+    // One workflow active and one terminal, so both halves of the rename are exercised.
     alpha
         .init_workflow(
             &workflow("wf-running"),
@@ -11077,7 +11077,7 @@ async fn a_rename_moves_every_kind_of_row() {
             queues: 1,
             schedules: 1,
             versions: 1,
-            workflows: 2, // one in-flight, one terminal
+            workflows: 2, // one active, one terminal
             steps: 1,
         },
     );
@@ -16179,7 +16179,7 @@ async fn a_bounce_writes_the_inputs_to_the_payload_table() {
     assert_eq!(legacy_payloads(&pool, "wf-held").await.0, None);
 }
 
-/// **The timeout sweep cancels every expired unsettled workflow of its application, whoever runs
+/// **The timeout sweep cancels every expired active workflow of its application, whoever runs
 /// it, and nothing else.**
 ///
 /// The rows it must reach are the ones nothing else would time out: a queued workflow no worker
@@ -16981,11 +16981,11 @@ async fn delay_until(db: &support::TestDatabase, id: &str) -> Option<i64> {
     .unwrap()
 }
 
-/// **A suspended workflow is in flight.** It reads back as `SUSPENDED`, is listed by default and
+/// **A suspended workflow is active.** It reads back as `SUSPENDED`, is listed by default and
 /// as a queue's live work, keeps a wait for its result or for the first of a set open, and is
 /// refused by a rewind as any running workflow is.
 #[tokio::test]
-async fn a_suspended_workflow_is_in_flight() {
+async fn a_suspended_workflow_is_active() {
     use dbos::sysdb::types::WorkflowFilter as F;
     let (sys, db) = sysdb().await;
     start_and_set_status(&sys, &db, "wf-suspended", "SUSPENDED", i64::MAX).await;

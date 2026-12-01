@@ -486,11 +486,11 @@ pub trait SystemDatabase: Send + Sync {
     /// rather than bounce this one.
     async fn transition_delayed_workflows(&self) -> Result<u64, Error>;
 
-    /// Cancels up to `limit` unsettled workflows whose deadline has passed, oldest deadline first,
+    /// Cancels up to `limit` active workflows whose deadline has passed, oldest deadline first,
     /// returning the ids it cancelled.
     ///
     /// The workflow-timeout sweep, which every executor of an application runs. It matches on each
-    /// row's own deadline, whoever owns the row and whichever unsettled status it is in, so a
+    /// row's own deadline, whoever owns the row and whichever active status it is in, so a
     /// workflow nobody is running still times out: an `ENQUEUED` or `DELAYED` one no worker has
     /// claimed, a `SUSPENDED` one another executor suspended, or a `PENDING` one whose executor
     /// died. Scoped to this application's rows and unclaimed ones, like the other sweeps.
@@ -505,7 +505,7 @@ pub trait SystemDatabase: Send + Sync {
     /// rows agrees on when a deadline has passed.
     async fn cancel_timed_out_workflows(&self, limit: i64) -> Result<Vec<String>, Error>;
 
-    /// Cancels one workflow if it is unsettled and the database's clock has passed its deadline,
+    /// Cancels one workflow if it is active and the database's clock has passed its deadline,
     /// reporting whether it did.
     ///
     /// What an execution whose local timer has fired uses, so its timeout doesn't depend on the
@@ -1818,9 +1818,9 @@ pub trait SystemDatabase: Send + Sync {
     /// **The application being renamed must be stopped**, or its own dequeues race this and
     /// re-claim rows behind it. Nothing here can enforce that.
     ///
-    /// Two phases, and the split is the design. Queues, schedules, versions and **in-flight**
+    /// Two phases, and the split is the design. Queues, schedules, versions and **active**
     /// workflows (`PENDING`, `ENQUEUED`, `DELAYED`, `SUSPENDED`) move in one transaction, because
-    /// a half-renamed application dequeues work whose version row it can no longer see. Terminal
+    /// a half-renamed application dequeues work whose version row it can no longer see. The other
     /// workflows and their steps then move in batches: they can be an entire history, and they
     /// scope only observability and garbage collection, so they may lag without anything
     /// observing a half-renamed state.

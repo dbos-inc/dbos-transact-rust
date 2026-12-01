@@ -357,8 +357,8 @@ impl WorkflowStatus {
         )
     }
 
-    /// Every known status [`is_active`](Self::is_active) holds for, in declaration order: the
-    /// statuses a workflow is in flight at, for a listing filter that wants only those.
+    /// Every known status [`is_active`](Self::is_active) holds for, in declaration order, for a
+    /// listing filter that wants only active workflows.
     pub const ACTIVE: &'static [WorkflowStatus] = &[
         WorkflowStatus::Pending,
         WorkflowStatus::Enqueued,
@@ -1422,9 +1422,9 @@ mod tests {
         }
     }
 
-    /// The statuses a workflow is in flight at, which every wait, sweep and in-flight set counts.
+    /// The active statuses, which every wait, sweep and active set counts.
     #[test]
-    fn active_states_are_the_four_in_flight() {
+    fn the_four_statuses_are_active() {
         assert!(WorkflowStatus::Pending.is_active());
         assert!(WorkflowStatus::Enqueued.is_active());
         assert!(WorkflowStatus::Delayed.is_active());
@@ -1545,7 +1545,7 @@ pub struct WorkflowFilter<'a> {
     pub queue_names: Vec<&'a str>,
     /// Only queued workflows: with no [`status`](Self::status), only the queue's live work.
     ///
-    /// **With no status given, that is the in-flight statuses, [`WorkflowStatus::ACTIVE`]:
+    /// **With no status given, that is the active statuses, [`WorkflowStatus::ACTIVE`]:
     /// `PENDING`, `ENQUEUED`, `DELAYED` and `SUSPENDED`.** A workflow keeps its queue after it
     /// finishes, is cancelled or dead-letters, so without this a queue listing would be every
     /// workflow that ever went through one. Name the statuses to see the rest: with a status
@@ -2090,7 +2090,7 @@ pub struct ApplicationRowCounts {
     pub schedules: u64,
     /// Registered application versions.
     pub versions: u64,
-    /// Workflows, in-flight and terminal together.
+    /// Workflows, whatever their status.
     pub workflows: u64,
     /// Recorded steps.
     pub steps: u64,

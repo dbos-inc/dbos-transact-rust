@@ -2301,7 +2301,7 @@ enum Ended {
 ///
 /// Whatever the cancel finds, the outcome is what the row records: this cancel, or what settled the
 /// row first (the sweep, an explicit cancel, or another execution, including one resumed meanwhile,
-/// whose outcome this then waits for rather than overwrites). A row the cancel left unsettled is
+/// whose outcome this then waits for rather than overwrites). A row the cancel left active is
 /// waited on until the sweep records its timeout.
 ///
 /// The queue slot is given up first: the body is gone, and waiting here does no work a queue's

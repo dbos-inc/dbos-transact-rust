@@ -608,7 +608,7 @@ async fn migrations_126_and_127_add_the_suspend_key_and_its_index() {
 
 /// Migration 128 builds the workflow-timeout sweep's index and 129 drops the one it supersedes,
 /// migration 122's: the new one is valid, keyed on the deadline alone, and partial over the four
-/// unsettled statuses with a deadline, on both backends.
+/// active statuses with a deadline, on both backends.
 ///
 /// The sweep's plan depends on the predicate: its status literals and its `IS NOT NULL` have to be
 /// ones the planner can prove from the sweep's own `WHERE`.

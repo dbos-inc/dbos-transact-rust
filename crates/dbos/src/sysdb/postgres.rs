@@ -4323,7 +4323,7 @@ impl SystemDatabase for PostgresSystemDatabase {
                                     .unwrap_or_default(),
                             })
                         }
-                        // Still in flight, or in a status this build does not know. Nothing to
+                        // Still active, or in a status this build does not know. Nothing to
                         // report yet.
                         _ => None,
                     };
@@ -8629,8 +8629,8 @@ impl SystemDatabase for PostgresSystemDatabase {
 
         // The atomic half. A rename that committed the queue but not the version registry would
         // leave the application dequeuing work whose version row it can no longer see, so these
-        // four move together or not at all. In-flight means the statuses a dequeue or a sweep can
-        // still act on; everything terminal is only read about.
+        // four move together or not at all. Active means the statuses a dequeue or a sweep can
+        // still act on; every other workflow is only read about.
         let counts = with_retry(&self.retry, "rename_application", move || async move {
             let mut tx = pool.begin().await?;
             let mut moved = [0u64; 4];
@@ -8644,13 +8644,13 @@ impl SystemDatabase for PostgresSystemDatabase {
             .enumerate()
             {
                 // Only the workflow table needs narrowing; the other three have no status.
-                let in_flight = if table == workflow_table {
+                let active = if table == workflow_table {
                     format!(" AND status IN ({})", active_sql())
                 } else {
                     String::new()
                 };
                 moved[i] = sqlx::query(AssertSqlSafe(format!(
-                    "UPDATE {table} SET application_name = $1 WHERE {predicate}{in_flight}"
+                    "UPDATE {table} SET application_name = $1 WHERE {predicate}{active}"
                 )))
                 .bind(new_name)
                 .bind(renamed_from)
@@ -9517,7 +9517,7 @@ mod tests {
         let pool = db.pool().await;
         let sys = PostgresSystemDatabase::from_pool(pool.clone(), &Settings::default());
         let table = sys.tables.workflow_status.as_str();
-        // One row in twenty is unsettled with a deadline an hour ahead; the rest finished with
+        // One row in twenty is active with a deadline an hour ahead; the rest finished with
         // deadlines a minute and more behind. Inserted in an order the deadlines don't follow.
         sqlx::query(AssertSqlSafe(format!(
             "INSERT INTO {table} (workflow_uuid, name, status, workflow_deadline_epoch_ms) \
