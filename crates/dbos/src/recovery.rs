@@ -43,7 +43,7 @@ pub(crate) async fn reenqueue_at_launch(
         .await
         .map_err(Error::SystemDatabase)?
         .into_iter()
-        .map(|(workflow_id, _)| workflow_id)
+        .map(|moved| moved.workflow_id)
         .collect();
     if recovered.is_empty() {
         tracing::debug!("no workflows to recover");
@@ -72,17 +72,14 @@ pub(crate) async fn reenqueue(
         if executor_ids[..i].contains(executor) {
             continue;
         }
-        let workflows = moved.iter().filter(|(_, e)| e == executor).count();
+        let workflows = moved.iter().filter(|m| m.executor_id == *executor).count();
         tracing::info!(
             executor,
             workflows,
             "recovered the executor's PENDING workflows"
         );
     }
-    Ok(moved
-        .into_iter()
-        .map(|(workflow_id, _)| workflow_id)
-        .collect())
+    Ok(moved.into_iter().map(|moved| moved.workflow_id).collect())
 }
 
 impl DBOS {
