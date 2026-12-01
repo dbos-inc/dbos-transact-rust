@@ -733,16 +733,17 @@ pub struct WorkflowRecord {
     /// Deployment identifier, for installations running several applications.
     #[serde(default, rename = "application_id")]
     pub app_id: Option<String>,
-    /// User on whose behalf the workflow runs.
+    /// User on whose behalf the workflow runs. An empty string reads as `None`.
     #[serde(default)]
     pub authenticated_user: Option<String>,
     /// Roles that user holds.
     ///
     /// Decoded from the column's JSON array, which this layer owns — see
-    /// [`NewWorkflow::authenticated_roles`]. A NULL column reads as empty.
+    /// [`NewWorkflow::authenticated_roles`]. `NULL`, the JSON `null` and the empty string read
+    /// as empty.
     #[serde(default)]
     pub authenticated_roles: Vec<String>,
-    /// Role actually assumed for this execution.
+    /// Role actually assumed for this execution. An empty string reads as `None`.
     #[serde(default)]
     pub assumed_role: Option<String>,
     /// Request context captured at creation.
@@ -3596,9 +3597,12 @@ pub struct ScheduleRecord {
     pub last_fired_at: Option<Timestamp>,
     /// Whether missed firings are made up when a paused or stopped schedule resumes.
     pub automatic_backfill: bool,
-    /// The timezone the cron expression is read in, or `None` for UTC.
+    /// The timezone the cron expression is read in, or `None` for UTC. An empty string is written
+    /// as `NULL` and read as `None`.
     pub cron_timezone: Option<String>,
-    /// The queue firings are enqueued onto, or `None` for [`INTERNAL_QUEUE`](crate::sysdb::INTERNAL_QUEUE).
+    /// The queue firings are enqueued onto, or `None` for
+    /// [`INTERNAL_QUEUE`](crate::sysdb::INTERNAL_QUEUE). An empty string is written as `NULL` and
+    /// read as `None`.
     pub queue_name: Option<String>,
     /// The application that owns the schedule, or `None` if it is unclaimed.
     pub application_name: Option<String>,

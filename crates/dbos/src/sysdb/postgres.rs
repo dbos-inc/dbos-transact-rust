@@ -138,12 +138,12 @@ fn is_foreign_key_violation(error: &sqlx::Error) -> bool {
         .is_some_and(|code| code == "23503")
 }
 
-/// Treats an empty string as an absent value.
+/// Treats an empty string as an absent value, writing it as `NULL` and reading it as `None`.
 ///
-/// Only for the fields where another SDK legitimately writes `""`; everywhere else an empty
-/// string is a caller error and [`NewWorkflow::validate`] rejects it.
-fn empty_to_none(value: Option<&str>) -> Option<&str> {
-    value.filter(|v| !v.is_empty())
+/// Only for the columns where a shared database holds `''` for an absent value; everywhere else
+/// an empty string is a caller error and [`NewWorkflow::validate`] rejects it.
+fn empty_to_none<S: AsRef<str>>(value: Option<S>) -> Option<S> {
+    value.filter(|v| !v.as_ref().is_empty())
 }
 
 /// Whether a driver failure is worth asking again about.
@@ -1778,8 +1778,8 @@ impl PostgresSystemDatabase {
         .bind(schedule.context)
         .bind(schedule.last_fired_at.map(Timestamp::to_iso8601))
         .bind(schedule.automatic_backfill)
-        .bind(schedule.cron_timezone)
-        .bind(schedule.queue_name)
+        .bind(empty_to_none(schedule.cron_timezone))
+        .bind(empty_to_none(schedule.queue_name))
         .bind(owner.as_deref())
         .execute(&mut **tx)
         .await?;
@@ -2023,20 +2023,23 @@ fn encode_roles(roles: &[&str]) -> Option<String> {
     (!roles.is_empty()).then(|| serde_json::to_string(roles).expect("a list of strings is JSON"))
 }
 
-/// Decodes the roles column, treating `NULL` as no roles.
+/// Decodes the roles column.
 ///
-/// A value that is not a JSON array of strings is [`Error::Malformed`]: it means another
-/// implementation wrote something this one does not understand, which is exactly what that
-/// variant is for.
+/// `NULL`, the JSON `null` and the empty string are all no roles: a shared database holds each for a
+/// workflow with none. Any other value that is not a JSON array of strings is
+/// [`Error::Malformed`]: it means another implementation wrote something this one does not
+/// understand, which is exactly what that variant is for.
 fn decode_roles(stored: Option<String>) -> Result<Vec<String>, Error> {
-    let Some(json) = stored else {
+    let Some(json) = empty_to_none(stored) else {
         return Ok(Vec::new());
     };
-    serde_json::from_str(&json).map_err(|e| {
-        Error::Malformed(format!(
-            "authenticated_roles is not a JSON array of strings: {e}"
-        ))
-    })
+    serde_json::from_str::<Option<Vec<String>>>(&json)
+        .map(Option::unwrap_or_default)
+        .map_err(|e| {
+            Error::Malformed(format!(
+                "authenticated_roles is not a JSON array of strings: {e}"
+            ))
+        })
 }
 
 /// Which of the two things a checkpointed sleep is.
@@ -2324,8 +2327,8 @@ fn schedule_from_row(row: &sqlx::postgres::PgRow) -> Result<ScheduleRecord, Erro
         context: row.try_get("context")?,
         last_fired_at,
         automatic_backfill: row.try_get("automatic_backfill")?,
-        cron_timezone: row.try_get("cron_timezone")?,
-        queue_name: row.try_get("queue_name")?,
+        cron_timezone: empty_to_none(row.try_get("cron_timezone")?),
+        queue_name: empty_to_none(row.try_get("queue_name")?),
         application_name: row.try_get("application_name")?,
     })
 }
@@ -2596,11 +2599,9 @@ fn workflow_from_row(row: &sqlx::postgres::PgRow) -> Result<WorkflowRecord, Erro
         owner_xid: row.try_get("owner_xid")?,
         app_name: row.try_get("application_name")?,
         app_id: row.try_get("application_id")?,
-        authenticated_user: row.try_get("authenticated_user")?,
-        authenticated_roles: decode_roles(
-            row.try_get::<Option<String>, _>("authenticated_roles")?,
-        )?,
-        assumed_role: row.try_get("assumed_role")?,
+        authenticated_user: empty_to_none(row.try_get("authenticated_user")?),
+        authenticated_roles: decode_roles(row.try_get("authenticated_roles")?)?,
+        assumed_role: empty_to_none(row.try_get("assumed_role")?),
         request: row.try_get("request")?,
 
         deduplication_id: row.try_get("deduplication_id")?,
@@ -3664,9 +3665,8 @@ impl PostgresSystemDatabase {
             .bind(workflow.priority)
             .bind(workflow.queue_partition_key)
             .bind(delay_ms)
-            // An empty string means no auth context and is stored as null, so there is one
-            // spelling: storing both would make an `authenticated_user IS NULL` filter miss rows
-            // written with the other.
+            // An empty string means no auth context and is stored as null, so "no user" has one
+            // spelling in the column.
             .bind(empty_to_none(workflow.authenticated_user))
             .bind(empty_to_none(workflow.assumed_role))
             .bind(encode_roles(&workflow.authenticated_roles))
@@ -8245,8 +8245,8 @@ impl SystemDatabase for PostgresSystemDatabase {
                     .bind(schedule.context)
                     .bind(schedule.last_fired_at.map(Timestamp::to_iso8601))
                     .bind(schedule.automatic_backfill)
-                    .bind(schedule.cron_timezone)
-                    .bind(schedule.queue_name)
+                    .bind(empty_to_none(schedule.cron_timezone))
+                    .bind(empty_to_none(schedule.queue_name))
                     .bind(owner.as_deref())
                     .execute(&mut *tx)
                     .await;
@@ -8488,12 +8488,12 @@ impl SystemDatabase for PostgresSystemDatabase {
                         if let Change::Set(timezone) = update.cron_timezone {
                             separated
                                 .push("cron_timezone = ")
-                                .push_bind_unseparated(timezone);
+                                .push_bind_unseparated(empty_to_none(timezone));
                         }
                         if let Change::Set(queue_name) = update.queue_name {
                             separated
                                 .push("queue_name = ")
-                                .push_bind_unseparated(queue_name);
+                                .push_bind_unseparated(empty_to_none(queue_name));
                         }
                         q.push(" WHERE schedule_name = ").push_bind(name);
                         q.build().execute(&mut *tx).await?.rows_affected() > 0

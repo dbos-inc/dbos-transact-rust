@@ -12,11 +12,11 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
-use dbos::sysdb::SystemDatabase;
 use dbos::sysdb::postgres::{PostgresSystemDatabase, Settings};
 use dbos::sysdb::types::{
     Change, ScheduleFilter, ScheduleStatus, Timestamp, WorkflowFilter, WorkflowStatus,
 };
+use dbos::sysdb::{INTERNAL_QUEUE, SystemDatabase};
 use dbos::{
     Client, ClientConfig, Config, DBOS, EngineOnly, Error, QueueConflict, QueueOptions,
     ScheduleChange, ScheduleSpec, ScheduledWorkflowInput, WorkflowRef,
@@ -840,6 +840,54 @@ async fn a_schedule_stored_with_an_empty_class_runs_the_free_function() {
         .unwrap()
         .unwrap();
     assert_eq!(run.class_name, None, "the run is written with no class");
+    dbos.shutdown().await;
+}
+
+/// A schedule stored with a `''` time zone and queue reads as UTC on the internal queue, and fires
+/// there, rather than being refused as an invalid zone on every tick and backfill, and enqueued
+/// onto a queue named `""`.
+#[dbos_test_support::test]
+async fn a_schedule_stored_with_an_empty_zone_and_queue_reads_as_utc_on_the_internal_queue() {
+    let db = test_database().await;
+    let dbos = DBOS::new(config("sched-empty-zone-app", &db));
+    let (workflow, seen) = recorder(&dbos, "empty-zone-workflow");
+
+    // Stored before launch, so the scheduler first meets the row with its empty columns.
+    let spec =
+        ScheduleSpec::new("empty-zone", &workflow, EVERY_SECOND, &"empty".to_owned()).unwrap();
+    let client = client(Some("sched-empty-zone-app"), &db).await;
+    client.create_schedule(&spec).await.unwrap();
+    client.close().await;
+    let mut conn = db.admin_connection().await;
+    sqlx::query(sqlx::AssertSqlSafe(
+        "UPDATE dbos.workflow_schedules SET cron_timezone = '', queue_name = '' \
+         WHERE schedule_name = 'empty-zone'",
+    ))
+    .execute(&mut conn)
+    .await
+    .unwrap();
+
+    dbos.launch().await.expect("launch failed");
+    let schedule = dbos.get_schedule("empty-zone").await.unwrap().unwrap();
+    assert_eq!(schedule.cron_timezone(), None);
+    assert_eq!(schedule.queue_name(), None);
+    let listed = dbos
+        .list_schedules(&ScheduleFilter::default())
+        .await
+        .unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].cron_timezone(), None);
+    assert_eq!(listed[0].queue_name(), None);
+
+    eventually("the schedule fires", || !contexts(&seen).is_empty()).await;
+    let run_id = seen.lock().unwrap()[0].0.clone();
+    let run = reader(&db)
+        .await
+        .get_workflow(&run_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(run.queue_name.as_deref(), Some(INTERNAL_QUEUE));
     dbos.shutdown().await;
 }
 
