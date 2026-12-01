@@ -174,6 +174,12 @@ impl EnterpriseEngine {
         env!("CARGO_PKG_VERSION")
     }
 
+    /// The serializer this executor is configured with: what decodes a row written under its
+    /// name, for a reader that renders stored payloads.
+    pub fn serializer(&self) -> &crate::Serializer {
+        self.db_conn.serializer()
+    }
+
     /// Re-enqueues the named executors' `PENDING` workflows on this application version, returning
     /// their ids. What Conductor's `recovery` message asks for.
     ///
