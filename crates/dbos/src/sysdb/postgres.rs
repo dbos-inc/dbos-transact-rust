@@ -2185,26 +2185,33 @@ fn timed_out_sweep_sql(workflow_table: &str) -> String {
     )
 }
 
+/// `statuses` as a SQL list of quoted literals.
+///
+/// Spelled into the SQL rather than bound, because these are this crate's own statuses rendered
+/// by [`WorkflowStatus::as_str`](super::types::WorkflowStatus::as_str) and never a caller's string
+/// — the same standing the table names have. Binding them would cost an array parameter on a
+/// query that runs once per poll interval for the length of every wait.
+fn status_list_sql(statuses: &[WorkflowStatus]) -> String {
+    statuses
+        .iter()
+        .map(|status| format!("'{}'", status.as_str()))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 /// The statuses that mean a workflow has not finished doing anything yet, as a SQL list:
-/// [`WorkflowStatus::ACTIVE`](super::types::WorkflowStatus::ACTIVE), quoted and joined once.
-///
-/// Spelled into the SQL rather than bound, because these are this crate's own enum rendered by
-/// [`WorkflowStatus::as_str`](super::types::WorkflowStatus::as_str) and never a caller's string —
-/// the same standing the table names have. Binding them would cost an array parameter on a query
-/// that runs once per poll interval for the length of every wait.
-///
-/// **The complement is the definition of "settled", and it is deliberately wide**: `SUCCESS`,
-/// `ERROR`, `CANCELLED` and `MAX_RECOVERY_ATTEMPTS_EXCEEDED` all end a wait, and only the
-/// statuses here keep one open.
+/// [`WorkflowStatus::ACTIVE`](super::types::WorkflowStatus::ACTIVE).
 fn unsettled_sql() -> &'static str {
-    static UNSETTLED: LazyLock<String> = LazyLock::new(|| {
-        WorkflowStatus::ACTIVE
-            .iter()
-            .map(|status| format!("'{}'", status.as_str()))
-            .collect::<Vec<_>>()
-            .join(", ")
-    });
+    static UNSETTLED: LazyLock<String> = LazyLock::new(|| status_list_sql(WorkflowStatus::ACTIVE));
     &UNSETTLED
+}
+
+/// The statuses that settle a wait for a workflow to finish, as a SQL list:
+/// [`WorkflowStatus::TERMINAL`](super::types::WorkflowStatus::TERMINAL). A status this build does
+/// not know is in neither list, so it does not settle a wait.
+fn terminal_sql() -> &'static str {
+    static TERMINAL: LazyLock<String> = LazyLock::new(|| status_list_sql(WorkflowStatus::TERMINAL));
+    &TERMINAL
 }
 
 /// Every column of `queues` [`queue_from_row`] reads.
@@ -4361,9 +4368,9 @@ impl SystemDatabase for PostgresSystemDatabase {
         // a second settled member is the caller's next question, not this one's.
         let select = format!(
             "SELECT workflow_uuid FROM {workflow_table} \
-             WHERE workflow_uuid = ANY($1) AND status NOT IN ({unsettled}) \
+             WHERE workflow_uuid = ANY($1) AND status IN ({terminal}) \
              LIMIT 1",
-            unsettled = unsettled_sql(),
+            terminal = terminal_sql(),
         );
         let select = &select;
         let ids: Vec<String> = workflow_ids.iter().map(|id| (*id).to_owned()).collect();
@@ -4411,8 +4418,8 @@ impl SystemDatabase for PostgresSystemDatabase {
         // the rest: a count would say how many are done without saying which.
         let select = format!(
             "SELECT workflow_uuid FROM {workflow_table} \
-             WHERE workflow_uuid = ANY($1) AND status NOT IN ({unsettled})",
-            unsettled = unsettled_sql(),
+             WHERE workflow_uuid = ANY($1) AND status IN ({terminal})",
+            terminal = terminal_sql(),
         );
         let select = &select;
         // **Where the first-form's caller rejects duplicates, this one accepts them**, because

@@ -26,9 +26,10 @@
 //!
 //! # What "finished" means here
 //!
-//! **Settled, not succeeded.** A workflow counts as finished once its status leaves `PENDING`,
-//! `ENQUEUED`, `DELAYED` and `SUSPENDED` — so a cancelled or dead-lettered member ends the wait
-//! like any other, and a suspended one does not.
+//! **Settled, not succeeded.** A workflow counts as finished once its status is `SUCCESS`,
+//! `ERROR`, `CANCELLED` or `MAX_RECOVERY_ATTEMPTS_EXCEEDED` — so a cancelled or dead-lettered
+//! member ends the wait like any other, and a suspended one, or one in a status this build does
+//! not know, does not.
 //! The caller asked which race finished first, and a set that has to be re-waited because one
 //! member was cancelled is a wait that can hang on a workflow nobody is running any more.
 //!
@@ -516,11 +517,12 @@ impl DBOS {
     /// to some *other* instance is [`Error::WrongInstance`], because this takes its executor from
     /// `self` and its step id from the ambient context.
     ///
-    /// **"Finishes" means settled, not succeeded**: a workflow counts once its status leaves
-    /// `PENDING`, `ENQUEUED`, `DELAYED` and `SUSPENDED`, so a cancelled or dead-lettered member
-    /// ends the wait like any other, and a suspended one does not. What a workflow *returned*
-    /// comes back through its own [`WorkflowHandle::result`](crate::WorkflowHandle::result),
-    /// typed — this answers *when*, and the handle answers *what*.
+    /// **"Finishes" means settled, not succeeded**: a workflow counts once its status is
+    /// [terminal](crate::sysdb::types::WorkflowStatus::is_terminal), so a cancelled or
+    /// dead-lettered member ends the wait like any other, and a suspended one, or one in a status
+    /// this build does not know, does not. What a workflow *returned* comes back through its own
+    /// [`WorkflowHandle::result`](crate::WorkflowHandle::result), typed — this answers *when*, and
+    /// the handle answers *what*.
     ///
     /// **The winner's id, not its handle.** Returning an owned
     /// [`WorkflowHandle`](crate::WorkflowHandle) would mean taking the whole set by value and

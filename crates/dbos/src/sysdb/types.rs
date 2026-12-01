@@ -365,6 +365,15 @@ impl WorkflowStatus {
         WorkflowStatus::Delayed,
         WorkflowStatus::Suspended,
     ];
+
+    /// Every status [`is_terminal`](Self::is_terminal) holds for, in declaration order: the
+    /// statuses that settle a wait for a workflow to finish.
+    pub const TERMINAL: &'static [WorkflowStatus] = &[
+        WorkflowStatus::Success,
+        WorkflowStatus::Error,
+        WorkflowStatus::Cancelled,
+        WorkflowStatus::MaxRecoveryAttemptsExceeded,
+    ];
 }
 
 impl From<String> for WorkflowStatus {
@@ -1455,8 +1464,10 @@ mod tests {
             WorkflowStatus::Cancelled,
             WorkflowStatus::MaxRecoveryAttemptsExceeded,
         ];
-        let active: Vec<_> = every.into_iter().filter(|s| s.is_active()).collect();
+        let active: Vec<_> = every.iter().filter(|s| s.is_active()).cloned().collect();
         assert_eq!(active, WorkflowStatus::ACTIVE);
+        let terminal: Vec<_> = every.iter().filter(|s| s.is_terminal()).cloned().collect();
+        assert_eq!(terminal, WorkflowStatus::TERMINAL);
     }
 }
 

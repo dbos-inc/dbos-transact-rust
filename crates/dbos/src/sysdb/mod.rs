@@ -295,9 +295,11 @@ pub trait SystemDatabase: Send + Sync {
 
     /// Waits until one of these workflows has settled, and reports which.
     ///
-    /// "Settled" is the *status* leaving `PENDING`, `ENQUEUED`, `DELAYED` and `SUSPENDED`. So a
-    /// cancelled or dead-lettered workflow counts as settled and can be the one reported, which is
-    /// deliberate: the caller asked which race finished first, not which succeeded, and it has
+    /// "Settled" is the *status* being [terminal](types::WorkflowStatus::is_terminal): `SUCCESS`,
+    /// `ERROR`, `CANCELLED` or `MAX_RECOVERY_ATTEMPTS_EXCEEDED`, not a status this build does not
+    /// know, which may still be running. So a cancelled or dead-lettered workflow counts as settled
+    /// and can be the one reported, which is deliberate: the caller asked which race finished
+    /// first, not which succeeded, and it has
     /// [`await_workflow_result`](Self::await_workflow_result) to ask the second question with.
     /// Reporting only successes would leave a caller waiting out its whole fan-out because one
     /// member was cancelled.

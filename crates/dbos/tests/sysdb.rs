@@ -17109,8 +17109,8 @@ async fn a_suspended_workflow_is_swept_at_its_deadline() {
 
 /// **A status this build does not know reads as its stored string**, and is neither active nor
 /// finished. A listing and a read of the workflow return it, a status filter naming it finds it,
-/// a wait for its result and a reader of its stream keep waiting, and a rewind refuses it as
-/// possibly running.
+/// a wait for its result, for a set it is in, and a reader of its stream keep waiting, and a
+/// rewind refuses it as possibly running.
 #[tokio::test]
 async fn an_unknown_status_reads_as_its_stored_string() {
     use dbos::sysdb::types::WorkflowFilter as F;
@@ -17141,6 +17141,21 @@ async fn an_unknown_status_reads_as_its_stored_string() {
         .await
         .is_err(),
         "the wait for its result ended"
+    );
+    assert!(
+        tokio::time::timeout(
+            BRIEFLY,
+            sys.await_first_workflow_id(&["wf-newer"], BRISK_POLL)
+        )
+        .await
+        .is_err(),
+        "the wait for the first of a set ended"
+    );
+    assert!(
+        tokio::time::timeout(BRIEFLY, sys.await_workflow_ids(&["wf-newer"], BRISK_POLL))
+            .await
+            .is_err(),
+        "the wait for every one of a set ended"
     );
     let deadline = Timestamp::now()
         .checked_add(std::time::Duration::from_millis(300))
