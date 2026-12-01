@@ -905,8 +905,8 @@ async fn mark_pending(db: &TestDatabase, workflow_id: &str, executor_id: &str) {
     assert_eq!(updated.rows_affected(), 1, "no workflow {workflow_id}");
 }
 
-/// `recover_workflows` re-enqueues the named executors' `PENDING` workflows and hands back a handle
-/// to each, and is refused inside a workflow or a step.
+/// `recover_workflows` re-enqueues the named executors' `PENDING` workflows and returns their ids,
+/// and is refused inside a workflow or a step.
 #[dbos_test_support::test]
 async fn recover_workflows_re_enqueues_the_named_executors_workflows() {
     let db = test_database().await;
@@ -931,7 +931,7 @@ async fn recover_workflows_re_enqueues_the_named_executors_workflows() {
                 let dbos = dbos.clone();
                 async move {
                     let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
-                    Ok::<usize, Error>(dbos.recover_workflows::<u32, EngineOnly>(&ids).await?.len())
+                    Ok::<usize, Error>(dbos.recover_workflows(&ids).await?.len())
                 }
             })
             .unwrap()
@@ -946,9 +946,7 @@ async fn recover_workflows_re_enqueues_the_named_executors_workflows() {
                         let (dbos, ids) = (dbos.clone(), ids.clone());
                         async move {
                             let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
-                            Ok::<usize, Error>(
-                                dbos.recover_workflows::<u32, EngineOnly>(&ids).await?.len(),
-                            )
+                            Ok::<usize, Error>(dbos.recover_workflows(&ids).await?.len())
                         }
                     })
                     .await
@@ -975,18 +973,18 @@ async fn recover_workflows_re_enqueues_the_named_executors_workflows() {
 
     // Only the named executors' workflows are recovered.
     let none = dbos
-        .recover_workflows::<u32, EngineOnly>(&["other-executor"])
+        .recover_workflows(&["other-executor"])
         .await
         .expect("recovery failed");
     assert!(none.is_empty(), "recovered another executor's workflow");
-    let handles = dbos
-        .recover_workflows::<u32, EngineOnly>(&["dead-executor"])
+    let recovered = dbos
+        .recover_workflows(&["dead-executor"])
         .await
         .expect("recovery failed");
-    let [handle] = <[_; 1]>::try_from(handles).unwrap_or_else(|handles| {
-        panic!("expected one handle, got {}", handles.len());
-    });
-    assert_eq!(handle.workflow_id(), id);
+    assert_eq!(recovered, [id]);
+    let handle = dbos
+        .retrieve_workflow::<u32, EngineOnly>(id)
+        .expect("retrieve failed");
     let output = dbos::__rt::timeout(DEADLINE, handle.result())
         .await
         .expect("the recovered workflow never finished")
@@ -1000,7 +998,7 @@ async fn recover_workflows_re_enqueues_the_named_executors_workflows() {
     // A workflow a live executor holds is not recovered for the dead one.
     mark_pending(&db, id, &live).await;
     let none = dbos
-        .recover_workflows::<u32, EngineOnly>(&["dead-executor"])
+        .recover_workflows(&["dead-executor"])
         .await
         .expect("recovery failed");
     assert!(none.is_empty(), "recovered a live executor's workflow");
@@ -1092,14 +1090,11 @@ async fn recover_workflows_reaches_every_application_version() {
     // A v2 process recovers the dead executor's v1 workflow, freeing the queue's only slot.
     let (v2, target) = launch("v2").await;
     assert_eq!(pending_on_queue().await, 1);
-    let handles = v2
-        .recover_workflows::<String, EngineOnly>(&["dead-executor"])
+    let recovered = v2
+        .recover_workflows(&["dead-executor"])
         .await
         .expect("recovery failed");
-    assert_eq!(
-        handles.iter().map(|h| h.workflow_id()).collect::<Vec<_>>(),
-        [id]
-    );
+    assert_eq!(recovered, [id]);
     assert_eq!(pending_on_queue().await, 0);
 
     // v2 runs its own workflow on that queue, and leaves the v1 workflow where it is.
@@ -1170,12 +1165,9 @@ async fn recover_workflows_fails_with_the_statements_error() {
     .execute(&mut admin)
     .await
     .expect("rename failed");
-    let result = dbos::__rt::timeout(
-        DEADLINE,
-        dbos.recover_workflows::<u32, EngineOnly>(&["dead-executor"]),
-    )
-    .await
-    .expect("recovery never returned");
+    let result = dbos::__rt::timeout(DEADLINE, dbos.recover_workflows(&["dead-executor"]))
+        .await
+        .expect("recovery never returned");
 
     let err = result.expect_err("a failed re-enqueue was reported as a recovery");
     assert!(matches!(err, Error::SystemDatabase(_)), "{err}");
