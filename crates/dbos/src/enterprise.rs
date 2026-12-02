@@ -11,6 +11,7 @@
 use std::sync::Arc;
 use std::time::SystemTime;
 
+use crate::alert::AlertHandler;
 use crate::config::Config;
 use crate::db_connection::DbConnection;
 use crate::identity::ConductorTarget;
@@ -136,6 +137,7 @@ pub struct EnterpriseEngine {
     executor_id: String,
     app_name: String,
     app_version: String,
+    alert_handler: Option<AlertHandler>,
 }
 
 impl EnterpriseEngine {
@@ -145,6 +147,7 @@ impl EnterpriseEngine {
         executor_id: &str,
         app_name: &str,
         app_version: &str,
+        alert_handler: Option<AlertHandler>,
     ) -> Self {
         Self {
             db_conn: Arc::clone(db_conn),
@@ -152,6 +155,7 @@ impl EnterpriseEngine {
             executor_id: executor_id.to_owned(),
             app_name: app_name.to_owned(),
             app_version: app_version.to_owned(),
+            alert_handler,
         }
     }
 
@@ -178,6 +182,12 @@ impl EnterpriseEngine {
     /// This `dbos` crate's version, which Conductor's `executor_info` reports.
     pub fn dbos_version(&self) -> &'static str {
         env!("CARGO_PKG_VERSION")
+    }
+
+    /// The handler the application set with
+    /// [`DBOS::set_alert_handler`](crate::DBOS::set_alert_handler), for Conductor's alerts.
+    pub fn alert_handler(&self) -> Option<&AlertHandler> {
+        self.alert_handler.as_ref()
     }
 
     /// The serializer this executor is configured with: what decodes a row written under its

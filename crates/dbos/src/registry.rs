@@ -1,4 +1,5 @@
-//! Workflow identity, type erasure, and the typed handle registration hands back.
+//! Workflow identity, type erasure, and the typed handle registration hands back; also where the
+//! alert handler is kept, since it is frozen at launch with the workflows.
 //!
 //! Registration turns a typed `async fn` into a JSON-in/JSON-out closure the executor can call
 //! without knowing its types, which is what recovery and queue dequeue need — both start a
@@ -14,6 +15,7 @@ use std::sync::{Arc, RwLock};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
+use crate::alert::AlertHandler;
 use crate::error::{DurableError, EncodedError, EngineOnly, Failure};
 use crate::instance::ExecutorSlot;
 use crate::serialization::{PayloadEncoding, SerializationFormat, decode_input, encode};
@@ -77,7 +79,7 @@ pub struct WorkflowOptions {
     pub serialization: SerializationFormat,
 }
 
-/// Every workflow this instance knows about.
+/// Every workflow this instance knows about, and its alert handler.
 ///
 /// Held by the instance, not the executor: registration happens before launch, and `launch` takes
 /// a [`snapshot`](Self::snapshot) the executor keeps for its lifetime. Recovery reading a registry
@@ -99,6 +101,9 @@ pub(crate) struct Registry {
 #[derive(Default)]
 struct State {
     workflows: HashMap<QualifiedWorkflowName, RegisteredWorkflow>,
+    /// The application's alert handler, frozen with the workflows: launch hands it to the
+    /// enterprise crate.
+    alert_handler: Option<AlertHandler>,
     /// Set when a snapshot is taken, cleared when the executor it was taken for goes away.
     frozen: bool,
 }
@@ -147,6 +152,33 @@ impl Registry {
                 Ok(())
             }
         }
+    }
+
+    /// Sets the alert handler, refusing a second one and refusing outright once frozen.
+    pub(crate) fn set_alert_handler(&self, handler: AlertHandler) -> Result<()> {
+        let mut state = self.write();
+        if state.frozen {
+            return Err(Error::AlreadyLaunched {
+                operation: "set_alert_handler".into(),
+            });
+        }
+        if state.alert_handler.is_some() {
+            return Err(Error::Config(
+                "an alert handler is already set, and an instance has only one".to_owned(),
+            ));
+        }
+        state.alert_handler = Some(handler);
+        Ok(())
+    }
+
+    /// The alert handler, if one is set. Read after [`snapshot`](Self::snapshot), it is the one
+    /// the executor launched with: a frozen registry refuses a new one.
+    pub(crate) fn alert_handler(&self) -> Option<AlertHandler> {
+        self.state
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .alert_handler
+            .clone()
     }
 
     /// Freezes the registry and hands back what it holds, for an executor to keep.
