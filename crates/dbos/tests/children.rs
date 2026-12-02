@@ -2949,7 +2949,7 @@ async fn an_unexpected_step_winning_a_select_step_records_no_winner() {
 
 /// **A child that cannot record its outcome leaves its parent `PENDING`, not failed.** The child's
 /// outcome write fails permanently and rolls back, so the child stays `PENDING`. The parent
-/// awaiting it in the same process gets [`CheckpointFailed`](dbos::sysdb::Error::CheckpointFailed)
+/// awaiting it in the same process gets [`NotRecorded`](dbos::sysdb::Error::NotRecorded)
 /// for the child's outcome, which says nothing about either workflow's result, and is left for
 /// recovery rather than ending `ERROR` with it.
 #[tokio::test]
@@ -2996,7 +2996,7 @@ async fn a_child_that_cannot_record_its_outcome_leaves_its_parent_pending() {
     assert!(
         matches!(
             &failed,
-            Error::SystemDatabase(dbos::sysdb::Error::CheckpointFailed {
+            Error::SystemDatabase(dbos::sysdb::Error::NotRecorded {
                 workflow_id,
                 step_id: None,
                 ..

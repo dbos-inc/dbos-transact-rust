@@ -808,11 +808,11 @@ impl<E> Error<E> {
             // `PatchNondeterminism` ends it, and a rewind or a fork runs it again.
             _ if self.is_nondeterminism() => None,
             // Every other system-database failure a step does not record: a connection loss or a
-            // conflict, a checkpoint that failed, and the signals about the execution, which are
-            // the workflow's cancellation and its loss of ownership. A transient blip, or a record
-            // that could not be written, says nothing about what the workflow computed, and
-            // recording it as the outcome would permanently fail a workflow that had not failed.
-            // Recovery runs it again instead.
+            // conflict, a failure that could not be recorded, and the signals about the execution,
+            // which are the workflow's cancellation and its loss of ownership. A transient blip, or
+            // a record that could not be written, says nothing about what the workflow computed,
+            // and recording it as the outcome would permanently fail a workflow that had not
+            // failed. Recovery runs it again instead.
             //
             // What a step records — a typed refusal, a permanent backend failure, a value this
             // build cannot read — is the opposite case: an answer the call gave, which every
@@ -1118,7 +1118,7 @@ mod tests {
                 sqlstate: None,
                 kind: crate::sysdb::BackendErrorKind::Connection,
             }),
-            permanent().in_checkpoint("wf-1", Some(0)),
+            permanent().not_recorded("wf-1", Some(0)),
             crate::sysdb::Error::WorkflowCancelled {
                 workflow_id: "wf-1".to_owned(),
             },

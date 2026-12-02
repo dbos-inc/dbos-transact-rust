@@ -99,9 +99,9 @@ pub struct StepOptions<E = EngineOnly> {
     /// to find out whether to wait helps nobody.
     ///
     /// **A control signal never reaches it.** Cancellation, shutdown, a transient system-database
-    /// failure — a lost connection or a conflict — and a failed checkpoint end the step before the
-    /// policy is consulted, so a predicate cannot elect to retry against a database that is down,
-    /// and does not need an arm for a case it will never see. Use
+    /// failure — a lost connection or a conflict — and a failure that could not be recorded end the
+    /// step before the policy is consulted, so a predicate cannot elect to retry against a database
+    /// that is down, and does not need an arm for a case it will never see. Use
     /// [`should_retry`](Self::should_retry) rather than writing the `Arc` by hand.
     pub should_retry: Option<ShouldRetry<E>>,
 }
@@ -313,16 +313,15 @@ where
 /// `operation_outputs` has no attempt column.
 ///
 /// **A control signal is never retried.** Cancellation, shutdown, a transient system-database
-/// failure — a lost connection or a conflict — and a failed checkpoint end the step immediately
-/// with nothing recorded, so the workflow stays `PENDING` and is recovered — a database blip is not
-/// evidence that the body is wrong, and retrying against a database that is down would burn the
-/// whole policy before the first useful attempt. Any other system-database failure is the step's
-/// own error.
+/// failure — a lost connection or a conflict — and a failure that could not be recorded end the
+/// step immediately with nothing recorded, so the workflow stays `PENDING` and is recovered — a
+/// database blip is not evidence that the body is wrong, and retrying against a database that is
+/// down would burn the whole policy before the first useful attempt. Any other system-database
+/// failure is the step's own error.
 ///
-/// **A checkpoint that cannot be written fails the step without an outcome.** When the result
-/// cannot be recorded after the body ran, the step returns
-/// [`CheckpointFailed`](crate::sysdb::Error::CheckpointFailed), a control signal, so the workflow
-/// stays `PENDING` and a recovery runs the step again.
+/// **A step whose record cannot be written fails without an outcome.** When the result cannot be
+/// recorded after the body ran, the step returns [`NotRecorded`](crate::sysdb::Error::NotRecorded),
+/// a control signal, so the workflow stays `PENDING` and a recovery runs the step again.
 ///
 /// The recorded `started_at` covers the **whole sequence**, from before the recorded-result check
 /// to after the final attempt, rather than the last attempt alone.
@@ -985,7 +984,7 @@ mod tests {
     ///
     /// The failure is injected after the record's commit, as an ambiguous commit would arrive.
     #[tokio::test]
-    async fn a_step_whose_checkpoint_fails_returns_a_failed_checkpoint() {
+    async fn a_step_whose_record_fails_returns_not_recorded() {
         use crate::sysdb::{BackendError, BackendErrorKind};
         use crate::test_hooks::{fail_once, points};
 
@@ -1009,7 +1008,7 @@ mod tests {
         assert!(
             matches!(
                 &failed,
-                Error::SystemDatabase(crate::sysdb::Error::CheckpointFailed {
+                Error::SystemDatabase(crate::sysdb::Error::NotRecorded {
                     workflow_id,
                     step_id: Some(_),
                     ..
@@ -1019,7 +1018,7 @@ mod tests {
         );
         assert!(
             failed.control().is_some(),
-            "a failed checkpoint leaves the workflow for recovery"
+            "a failure that could not be recorded leaves the workflow for recovery"
         );
 
         dbos.shutdown().await;
@@ -1028,7 +1027,7 @@ mod tests {
     /// **A step whose check fails runs nothing and fails with a signal**, as one whose record
     /// fails does.
     #[tokio::test]
-    async fn a_step_whose_check_fails_runs_nothing_and_returns_a_failed_checkpoint() {
+    async fn a_step_whose_check_fails_runs_nothing_and_returns_not_recorded() {
         use crate::sysdb::{BackendError, BackendErrorKind};
         use crate::test_hooks::{fail_once, points};
 
@@ -1063,7 +1062,7 @@ mod tests {
         assert!(
             matches!(
                 &failed,
-                Error::SystemDatabase(crate::sysdb::Error::CheckpointFailed { .. })
+                Error::SystemDatabase(crate::sysdb::Error::NotRecorded { .. })
             ),
             "{failed:?}"
         );

@@ -107,10 +107,7 @@ where
                 )
                 .await
                 .map_err(|error| {
-                    Error::refused_argument(
-                        "sleep",
-                        error.in_checkpoint(workflow_id, Some(step_id)),
-                    )
+                    Error::refused_argument("sleep", error.not_recorded(workflow_id, Some(step_id)))
                 })?;
 
             // From the recorded wake time, not from now: on a replay `record_sleep` gives back the

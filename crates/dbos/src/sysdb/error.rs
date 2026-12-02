@@ -142,23 +142,23 @@ pub enum Error {
         /// The workflow this execution no longer owns.
         workflow_id: String,
     },
-    /// A step's checkpoint, or a workflow's outcome, could not be checked or written, so it is not
-    /// recorded.
+    /// A failure that could not be recorded: checking a step's record, writing it or committing it
+    /// failed, or writing a workflow's own outcome did.
     ///
-    /// Carries the failure that a step would otherwise record as its own outcome: a permanent
+    /// Carries a failure that a step would otherwise record as its answer: a permanent
     /// [`Backend`](Self::Backend) failure, or a value that could not be read or encoded. It is not
     /// the step's answer, because nothing recorded it, and a replay would run the step again rather
     /// than give it back. A workflow that returns it stays `PENDING`, and a recovery runs it again
-    /// from its last checkpoint.
+    /// from its last recorded step.
     ///
-    /// A connection loss or a conflict while checkpointing is retried instead, and a signal about
-    /// the execution, such as [`WorkflowConflict`](Self::WorkflowConflict), is returned as it is.
-    /// A recorded checkpoint this build cannot decode is not this: it is the replay's answer,
+    /// A connection loss or a conflict while recording is retried instead, and a signal about the
+    /// execution, such as [`WorkflowConflict`](Self::WorkflowConflict), is returned as it is. A
+    /// recorded step this build cannot decode is not this: it is the replay's answer,
     /// [`Malformed`](Self::Malformed) or [`UnknownSerialization`](Self::UnknownSerialization).
-    CheckpointFailed {
+    NotRecorded {
         /// The workflow whose step it is.
         workflow_id: String,
-        /// The step whose checkpoint failed, or `None` for the workflow's own outcome.
+        /// The step that could not be recorded, or `None` for the workflow's own outcome.
         step_id: Option<i32>,
         /// What the system database said.
         error: Box<Error>,
@@ -303,15 +303,15 @@ impl std::fmt::Display for Error {
                     "workflow {workflow_id} is no longer owned by this execution"
                 )
             }
-            Error::CheckpointFailed {
+            Error::NotRecorded {
                 workflow_id,
                 step_id: Some(step_id),
                 error,
             } => write!(
                 f,
-                "workflow {workflow_id} could not checkpoint step {step_id}: {error}"
+                "workflow {workflow_id} could not record step {step_id}: {error}"
             ),
-            Error::CheckpointFailed {
+            Error::NotRecorded {
                 workflow_id,
                 step_id: None,
                 error,
@@ -409,7 +409,7 @@ impl Error {
     ///   retries off gets the failure back, still unrecorded.
     /// - **Signals about the calling execution** — cancelled, no longer the workflow's owner, or
     ///   replaying code that has changed — which end the run rather than answer the call.
-    /// - **[`CheckpointFailed`](Error::CheckpointFailed)**, which says the record itself failed.
+    /// - **[`NotRecorded`](Error::NotRecorded)**, which says the record itself failed.
     ///
     /// A workflow that returns a recorded failure ends with it as its outcome, and one that returns
     /// an unrecorded one is left for recovery: see [`Error::control`](crate::Error).
@@ -422,7 +422,7 @@ impl Error {
             | Error::StepNondeterminism { .. }
             | Error::WorkflowConflict { .. }
             | Error::UnexpectedStep { .. }
-            | Error::CheckpointFailed { .. } => false,
+            | Error::NotRecorded { .. } => false,
             Error::Malformed(_)
             | Error::UnknownSerialization { .. }
             | Error::ConflictingWorkflow { .. }
@@ -439,24 +439,24 @@ impl Error {
         }
     }
 
-    /// This failure of a step's checkpoint, as the step's caller should see it.
+    /// This failure of recording a step, or a workflow's outcome, as the caller should see it.
     ///
     /// A permanent backend failure or a value this build cannot read becomes
-    /// [`CheckpointFailed`](Error::CheckpointFailed): a step would record either as its answer, but
-    /// this one says the record itself failed. Anything else is returned as it is: a connection
-    /// loss or a conflict for [`with_retry`](super::retry::with_retry) to retry, a signal about the
-    /// execution, or a typed refusal of the checkpoint, such as an invalid step name, which no
-    /// recovery would change.
+    /// [`NotRecorded`](Error::NotRecorded): a step would record either as its answer, but this one
+    /// says the record itself failed. Anything else is returned as it is: a connection loss or a
+    /// conflict for [`with_retry`](super::retry::with_retry) to retry, a signal about the
+    /// execution, or a typed refusal of the record, such as an invalid step name, which no recovery
+    /// would change.
     ///
-    /// `step_id` is the step whose checkpoint it is, or `None` for the workflow's own outcome.
-    pub(crate) fn in_checkpoint(self, workflow_id: &str, step_id: Option<i32>) -> Self {
+    /// `step_id` is the step being recorded, or `None` for the workflow's own outcome.
+    pub(crate) fn not_recorded(self, workflow_id: &str, step_id: Option<i32>) -> Self {
         match self {
             Error::Backend(BackendError {
                 kind: BackendErrorKind::Permanent,
                 ..
             })
             | Error::Malformed(_)
-            | Error::UnknownSerialization { .. } => Error::CheckpointFailed {
+            | Error::UnknownSerialization { .. } => Error::NotRecorded {
                 workflow_id: workflow_id.to_owned(),
                 step_id,
                 error: Box::new(self),
@@ -602,39 +602,38 @@ mod tests {
         );
         assert!(
             !backend(BackendErrorKind::Permanent)
-                .in_checkpoint("wf", Some(0))
+                .not_recorded("wf", Some(0))
                 .should_record()
         );
     }
 
-    /// Only a permanent failure or an unreadable value becomes a failed checkpoint: a transient
-    /// failure stays one for the retry, a signal stays the signal, and a typed refusal stays the
-    /// refusal.
+    /// Only a permanent failure or an unreadable value becomes `NotRecorded`: a transient failure
+    /// stays one for the retry, a signal stays the signal, and a typed refusal stays the refusal.
     #[test]
-    fn only_a_recordable_failure_is_a_failed_checkpoint() {
+    fn only_a_recordable_failure_becomes_not_recorded() {
         assert_eq!(
-            backend(BackendErrorKind::Permanent).in_checkpoint("wf", Some(3)),
-            Error::CheckpointFailed {
+            backend(BackendErrorKind::Permanent).not_recorded("wf", Some(3)),
+            Error::NotRecorded {
                 workflow_id: "wf".to_owned(),
                 step_id: Some(3),
                 error: Box::new(backend(BackendErrorKind::Permanent)),
             }
         );
         assert!(matches!(
-            Error::Malformed("unreadable".to_owned()).in_checkpoint("wf", Some(3)),
-            Error::CheckpointFailed { .. }
+            Error::Malformed("unreadable".to_owned()).not_recorded("wf", Some(3)),
+            Error::NotRecorded { .. }
         ));
         assert!(matches!(
             Error::UnknownSerialization {
                 name: "pickle".to_owned(),
             }
-            .in_checkpoint("wf", Some(3)),
-            Error::CheckpointFailed { .. }
+            .not_recorded("wf", Some(3)),
+            Error::NotRecorded { .. }
         ));
         // The workflow's own outcome has no step, and says so.
         assert_eq!(
             backend(BackendErrorKind::Permanent)
-                .in_checkpoint("wf", None)
+                .not_recorded("wf", None)
                 .to_string(),
             "workflow wf could not record its outcome: system database error: boom"
         );
@@ -653,7 +652,7 @@ mod tests {
                 detail: "must not be empty".to_owned(),
             },
         ] {
-            assert_eq!(kept.clone().in_checkpoint("wf", Some(3)), kept);
+            assert_eq!(kept.clone().not_recorded("wf", Some(3)), kept);
         }
     }
 }

@@ -1114,9 +1114,9 @@ impl PostgresSystemDatabase {
     /// - **Fails** — the transaction rolls back, and the failure is recorded afterwards on a
     ///   connection of its own when [`Error::should_record`] says to. See
     ///   [`record_step_failure`](Self::record_step_failure).
-    /// - **The checkpoint fails** — checking the step, recording the result or committing it —
-    ///   permanently: [`Error::CheckpointFailed`], which is not the call's answer. See
-    ///   [`Error::in_checkpoint`].
+    /// - **The record fails** — checking the step, recording the result or committing it —
+    ///   permanently: [`Error::NotRecorded`], which is not the call's answer. See
+    ///   [`Error::not_recorded`].
     ///
     /// Without a `caller` this is just the work on its own transaction: no step is checked and
     /// none is written.
@@ -1155,7 +1155,7 @@ impl PostgresSystemDatabase {
             return Ok(value);
         };
         let checkpoint =
-            |error: Error| error.in_checkpoint(caller.workflow_id, Some(caller.step_id));
+            |error: Error| error.not_recorded(caller.workflow_id, Some(caller.step_id));
 
         // Check, then work: the owner check comes first, so a refusal rolls the work back with
         // it, and the work and its record commit together under the lock the check took.
@@ -1188,7 +1188,7 @@ impl PostgresSystemDatabase {
         };
 
         // The commit is where the work and its record land together, so a failure there is the
-        // checkpoint's: nothing of either is kept.
+        // record's: nothing of either is kept.
         self.record_step_output(&mut tx, caller, step_name, &value, started_at)
             .await
             .map_err(checkpoint)?;
@@ -1325,9 +1325,9 @@ impl PostgresSystemDatabase {
     ///   [`with_retry`], which runs the whole step again.
     /// - **Recorded** — the failure itself is returned, and a replay raises it again.
     /// - **The record fails** — that failure is returned instead, through
-    ///   [`Error::in_checkpoint`], and the step stays unrecorded. A connection loss or a conflict
+    ///   [`Error::not_recorded`], and the step stays unrecorded. A connection loss or a conflict
     ///   has `with_retry` run the step again from the check; anything else is
-    ///   [`Error::CheckpointFailed`], which leaves the workflow for recovery, since a failure
+    ///   [`Error::NotRecorded`], which leaves the workflow for recovery, since a failure
     ///   nothing recorded is not the call's answer.
     /// - **The step is recorded already** — [`Error::StepNondeterminism`], exactly as when a
     ///   success finds it so.
@@ -1357,10 +1357,10 @@ impl PostgresSystemDatabase {
             codec,
             ..
         } = caller;
-        // A custom serializer may fail to encode the error. Then the error stays unrecorded and
-        // the encoding failure is what the caller sees, as a failed checkpoint: the step runs
-        // again on recovery rather than the workflow failing with a reply nothing recorded. The
-        // error itself is logged, since the one returned no longer carries it.
+        // A custom serializer may fail to encode the error. Then the error stays unrecorded and the
+        // encoding failure is what the caller sees, as `NotRecorded`: the step runs again on
+        // recovery rather than the workflow failing with a reply nothing recorded. The error itself
+        // is logged, since the one returned no longer carries it.
         let recorded = match encode_step_value(&error, codec, "an error") {
             Ok(recorded) => recorded,
             Err(encode_error) => {
@@ -1372,7 +1372,7 @@ impl PostgresSystemDatabase {
                     encode_error = %encode_error,
                     "the step failed, but its error could not be encoded to record it"
                 );
-                return encode_error.in_checkpoint(workflow_id, Some(step_id));
+                return encode_error.not_recorded(workflow_id, Some(step_id));
             }
         };
         let record = async {
@@ -1406,7 +1406,7 @@ impl PostgresSystemDatabase {
                 );
                 error
             }
-            Err(record_error) => record_error.in_checkpoint(workflow_id, Some(step_id)),
+            Err(record_error) => record_error.not_recorded(workflow_id, Some(step_id)),
         }
     }
 
@@ -1444,7 +1444,7 @@ impl PostgresSystemDatabase {
             return Ok(value);
         };
         let checkpoint =
-            |error: Error| error.in_checkpoint(caller.workflow_id, Some(caller.step_id));
+            |error: Error| error.not_recorded(caller.workflow_id, Some(caller.step_id));
 
         let (conn, recorded) = async {
             let mut conn = StepConn::Transactional(Box::new(self.pool.begin().await?));
@@ -3323,7 +3323,7 @@ impl PostgresSystemDatabase {
                             );
                         })
                         .map_err(|encode_error| {
-                            encode_error.in_checkpoint(workflow_id, Some(step_id))
+                            encode_error.not_recorded(workflow_id, Some(step_id))
                         })?;
                     (Outcome::Error(&encoded.value), started_at)
                 }
@@ -6308,7 +6308,7 @@ impl SystemDatabase for PostgresSystemDatabase {
             Ok(found)
         })
         .await
-        .map_err(|error| error.in_checkpoint(workflow_id, Some(step_id)))
+        .map_err(|error| error.not_recorded(workflow_id, Some(step_id)))
     }
 
     async fn check_step_at_or_after(
@@ -6401,7 +6401,7 @@ impl SystemDatabase for PostgresSystemDatabase {
             Ok(())
         })
         .await
-        .map_err(|error| error.in_checkpoint(workflow_id, Some(step_id)))
+        .map_err(|error| error.not_recorded(workflow_id, Some(step_id)))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -9985,11 +9985,11 @@ mod tests {
         }
     }
 
-    /// **A record that fails is a failed checkpoint, not the step's answer**, whether the work
-    /// succeeded or failed: the step stays unrecorded, the work's writes roll back, and the caller
-    /// sees [`Error::CheckpointFailed`], which leaves a workflow for recovery.
+    /// **A record that fails is `NotRecorded`, not the step's answer**, whether the work succeeded
+    /// or failed: the step stays unrecorded, the work's writes roll back, and the caller sees
+    /// [`Error::NotRecorded`], which leaves a workflow for recovery.
     #[tokio::test]
-    async fn a_record_that_fails_is_a_failed_checkpoint() {
+    async fn a_record_that_fails_returns_not_recorded() {
         let (sys, _db) = caller().await;
         let sys = &sys;
         let broken = Some(StepCaller {
@@ -10018,7 +10018,7 @@ mod tests {
             assert!(
                 matches!(
                     &outcome,
-                    Error::CheckpointFailed { workflow_id, step_id: Some(0), error }
+                    Error::NotRecorded { workflow_id, step_id: Some(0), error }
                         if workflow_id == "wf-caller" && matches!(**error, Error::Malformed(_))
                 ),
                 "{outcome:?}"
@@ -10033,10 +10033,10 @@ mod tests {
         assert_eq!(name_of_caller(sys).await.as_deref(), Some("checkout"));
     }
 
-    /// **A check or a commit that fails is a failed checkpoint too**, in either runner: a
-    /// permanent failure at the check runs no work, and one at the commit is not the step's answer.
+    /// **A check or a commit that fails is `NotRecorded` too**, in either runner: a permanent
+    /// failure at the check runs no work, and one at the commit is not the step's answer.
     #[tokio::test]
-    async fn a_check_or_a_commit_that_fails_is_a_failed_checkpoint() {
+    async fn a_check_or_a_commit_that_fails_returns_not_recorded() {
         use crate::test_hooks::{fail_once, points};
 
         let db = dbos_test_support::test_database().await;
@@ -10090,7 +10090,7 @@ mod tests {
             assert_eq!(failing.fired(), 1, "{point}");
             assert_eq!(
                 outcome,
-                Err(Error::CheckpointFailed {
+                Err(Error::NotRecorded {
                     workflow_id: id.clone(),
                     step_id: Some(0),
                     error: Box::new(injected()),

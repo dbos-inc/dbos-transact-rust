@@ -110,7 +110,7 @@ where
                 )
                 .await
                 .map_err(|error| {
-                    Error::from_execution(error.in_checkpoint(workflow_id, Some(step_id)))
+                    Error::from_execution(error.not_recorded(workflow_id, Some(step_id)))
                 })?;
             Ok(())
         },
@@ -348,7 +348,7 @@ impl DbConnection {
             .await
             .map_err(|error| {
                 Error::from_execution(match at {
-                    Some((workflow_id, step_id)) => error.in_checkpoint(workflow_id, Some(step_id)),
+                    Some((workflow_id, step_id)) => error.not_recorded(workflow_id, Some(step_id)),
                     None => error,
                 })
             })? {

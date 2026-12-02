@@ -1569,11 +1569,11 @@ pub(crate) async fn create<R, E>(
                 None => Error::SystemDatabase(error),
             });
         }
-        // Anything else a start meets from a workflow is the parent's checkpoint failing, since
-        // the child and its record at the parent's step are one write.
+        // Anything else a start meets from a workflow is `NotRecorded` at the parent's step, since
+        // the child and its record there are one write.
         Err(Error::SystemDatabase(error)) => {
             return Err(Error::SystemDatabase(match &parent {
-                Some(parent) => error.in_checkpoint(parent.workflow_id(), Some(parent.step_id)),
+                Some(parent) => error.not_recorded(parent.workflow_id(), Some(parent.step_id)),
                 None => error,
             }));
         }
@@ -2075,10 +2075,11 @@ impl Parent<'_> {
     ///   unrecorded, since the record is one transaction. A position recorded already is
     ///   [`StepNondeterminism`](crate::sysdb::Error::StepNondeterminism), a cancelled parent is
     ///   [`Error::WorkflowCancelled`], and a parent no longer this execution's is
-    ///   [`WorkflowConflict`](crate::sysdb::Error::WorkflowConflict). A transient failure or a
-    ///   failed checkpoint leaves the parent `PENDING` rather than ending it.
+    ///   [`WorkflowConflict`](crate::sysdb::Error::WorkflowConflict). A transient failure or
+    ///   [`NotRecorded`](crate::sysdb::Error::NotRecorded) leaves the parent `PENDING` rather than
+    ///   ending it.
     /// - **The error can't be encoded**: a custom serializer can fail for its own reasons. The
-    ///   encoding failure is returned as a failed checkpoint and the error logged, so the position
+    ///   encoding failure is returned as `NotRecorded` and the error logged, so the position
     ///   stays unrecorded and the parent `PENDING`, rather than the parent acting on an answer
     ///   nothing recorded.
     async fn record_start_error(
@@ -2100,7 +2101,7 @@ impl Parent<'_> {
                      to record it"
                 );
                 return Error::SystemDatabase(
-                    encode_error.in_checkpoint(self.workflow_id(), Some(self.step_id)),
+                    encode_error.not_recorded(self.workflow_id(), Some(self.step_id)),
                 );
             }
         };
@@ -2165,7 +2166,7 @@ impl Parent<'_> {
             )
             .await
             .map_err(|error| {
-                Error::from_execution(error.in_checkpoint(self.workflow_id(), Some(self.step_id)))
+                Error::from_execution(error.not_recorded(self.workflow_id(), Some(self.step_id)))
             })
     }
 }
@@ -2463,9 +2464,7 @@ async fn execute(
         );
         // A signal wherever it lands: a parent awaiting this workflow in the same process gets it
         // too, and a permanent failure of this write says nothing about either workflow's outcome.
-        Failure::Control(Error::SystemDatabase(
-            error.in_checkpoint(workflow_id, None),
-        ))
+        Failure::Control(Error::SystemDatabase(error.not_recorded(workflow_id, None)))
     })?;
 
     match write {
