@@ -281,6 +281,8 @@ pub mod sysdb;
 mod test_hooks;
 
 #[cfg(feature = "engine")]
+mod alert;
+#[cfg(feature = "engine")]
 mod checkpoint;
 #[cfg(feature = "engine")]
 mod client;
@@ -348,6 +350,8 @@ mod workflow;
 // Flattened deliberately: the crate path is the branding, so these are `dbos::Config` and
 // `dbos::Error` rather than `dbos::config::Config`. `DBOS` is the one type that spells the brand,
 // because it *is* the brand — nobody writes `tokio::TOKIO`.
+#[cfg(feature = "engine")]
+pub use alert::Alert;
 #[cfg(feature = "engine")]
 pub use checkpoint::PendingStep;
 #[cfg(feature = "engine")]
@@ -621,6 +625,7 @@ pub mod __test_hooks {
 #[cfg(feature = "engine")]
 #[doc(hidden)]
 pub mod __enterprise {
+    pub use crate::alert::AlertHandler;
     pub use crate::enterprise::{
         ConductorConnection, ConductorOptions, EnterpriseEngine, EnterpriseProvider,
     };
