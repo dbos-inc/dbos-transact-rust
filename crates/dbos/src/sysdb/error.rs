@@ -23,6 +23,20 @@ use super::types::WorkflowStatus;
 pub enum Error {
     /// The database rejected or could not serve the request.
     Backend(BackendError),
+    /// The database refused an operation that runs as a step: data it rejects (SQLSTATE class
+    /// `22`), a constraint the write breaks (class `23`), or an exception a trigger or function
+    /// raised (`P0001`).
+    ///
+    /// The database's answer to the operation itself, so asking again in the same state gets the
+    /// same reply, and a step records it as it does the other refusals. A workflow that returns it
+    /// has failed with it. The same failure anywhere else, such as in the engine's own
+    /// checkpointing, is a [`Backend`](Error::Backend) one, which is not recorded.
+    Refused {
+        /// What the database said.
+        message: String,
+        /// The SQLSTATE.
+        sqlstate: String,
+    },
     /// A stored value could not be understood — an unrecognised schedule status, a missing column.
     ///
     /// Usually means the database was written by an implementation that knows something this
@@ -221,6 +235,12 @@ impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Error::Backend(e) => write!(f, "system database error: {e}"),
+            Error::Refused { message, sqlstate } => {
+                write!(
+                    f,
+                    "the system database refused the operation: {message} ({sqlstate})"
+                )
+            }
             Error::Malformed(m) => write!(f, "unexpected value in the system database: {m}"),
             Error::UnknownSerialization { name } => {
                 write!(f, "serialization {name} is not available")
@@ -347,41 +367,35 @@ impl std::error::Error for Error {}
 impl Error {
     /// Whether a durable step records this failure as its outcome, so a replay gives it back.
     ///
-    /// Recorded: every failure that asking again cannot change, so a replay takes the branch the
-    /// original run took rather than running the operation again and perhaps taking another.
-    ///
-    /// - **The typed refusals** — "already exists", "no such workflow", "nothing to fork from" —
-    ///   where asking again in the same state gets the same reply.
-    /// - **A permanent [`Backend`](Error::Backend) failure**, which is what escapes
-    ///   [`with_retry`](super::retry::with_retry): a constraint the write breaks, a missing grant, a
-    ///   schema behind the build.
-    /// - **A value this build cannot read**, [`Malformed`](Error::Malformed) or
-    ///   [`UnknownSerialization`](Error::UnknownSerialization).
-    ///
-    /// Recorded even where a later fix could change the answer: the workflow has already acted on
-    /// it, and a replay that answered differently would take a branch the original run did not.
-    /// [`DBOS::fork`](crate::DBOS::fork) from an earlier step is how to run the operation again.
+    /// Only the typed refusals are recorded — "already exists", "no such workflow", "nothing to
+    /// fork from", and [`Refused`](Error::Refused), the database's own refusal of the operation —
+    /// where asking again in the same state gets the same reply. Recording them is what keeps a
+    /// replay on the branch the original run took.
     ///
     /// Never recorded:
     ///
-    /// - **A connection loss or a conflict.** Accidents of the moment: the work rolled back, and
-    ///   `with_retry` runs it again.
+    /// - **Any other [`Backend`](Error::Backend) failure.** Connection loss and conflicts are
+    ///   accidents of the moment: the work rolled back, and
+    ///   [`with_retry`](super::retry::with_retry) runs it again. A statement or lock timeout, a
+    ///   read-only replica after a failover, a schema behind the build or a missing grant is the
+    ///   database or the build rather than an answer, and can be fixed after the fact; a recorded
+    ///   failure would outlive the fix.
+    /// - **A value this build cannot read.** That says something about the build rather than the
+    ///   data; a later build may read it, and a recorded failure would outlive the fix.
     /// - **Signals about the calling execution** — cancelled, no longer the workflow's owner, or
     ///   replaying code that has changed — which end the run rather than answer the call.
-    ///
-    /// A workflow that returns a recorded failure ends with it as its outcome, and one that
-    /// returns an unrecorded one is left for recovery: see [`Error::control`](crate::Error).
     ///
     /// Exhaustive, so a new variant has to be placed on one side or the other.
     pub(crate) fn should_record(&self) -> bool {
         match self {
-            Error::Backend(backend) => backend.kind == BackendErrorKind::Permanent,
-            Error::WorkflowCancelled { .. }
+            Error::Backend(_)
+            | Error::Malformed(_)
+            | Error::UnknownSerialization { .. }
+            | Error::WorkflowCancelled { .. }
             | Error::StepNondeterminism { .. }
             | Error::WorkflowConflict { .. }
             | Error::UnexpectedStep { .. } => false,
-            Error::Malformed(_)
-            | Error::UnknownSerialization { .. }
+            Error::Refused { .. }
             | Error::ConflictingWorkflow { .. }
             | Error::WorkflowIdInUse { .. }
             | Error::InvalidInput { .. }
@@ -395,6 +409,25 @@ impl Error {
             | Error::RegisteredByAnother { .. } => true,
         }
     }
+
+    /// This failure of a step's work, with a permanent backend failure that is the database's
+    /// answer to the operation as [`Refused`](Error::Refused), and anything else as it is.
+    pub(crate) fn into_refusal(self) -> Self {
+        match self {
+            Error::Backend(BackendError {
+                message,
+                sqlstate: Some(sqlstate),
+                kind: BackendErrorKind::Permanent,
+            }) if is_refusal(&sqlstate) => Error::Refused { message, sqlstate },
+            other => other,
+        }
+    }
+}
+
+/// Whether a SQLSTATE is the database refusing the operation itself: a data exception (class
+/// `22`), an integrity constraint violation (class `23`), or `raise_exception` (`P0001`).
+fn is_refusal(sqlstate: &str) -> bool {
+    sqlstate.starts_with("22") || sqlstate.starts_with("23") || sqlstate == "P0001"
 }
 
 /// A failure the database or its driver reported.
@@ -468,6 +501,13 @@ mod tests {
             }
             .should_record()
         );
+        assert!(
+            Error::Refused {
+                message: "violates check constraint".to_owned(),
+                sqlstate: "23514".to_owned(),
+            }
+            .should_record()
+        );
         // Both of a rewind's refusals. The interrupted one is recorded too: unrecorded, a replay
         // would run the rewind again, and could rewind a workflow the original run did not.
         assert!(
@@ -486,23 +526,18 @@ mod tests {
         );
     }
 
-    /// What escapes the retry is an answer asking again cannot change, so it is recorded too.
     #[test]
-    fn a_permanent_failure_or_an_unreadable_value_should_be_recorded() {
-        assert!(backend(BackendErrorKind::Permanent).should_record());
-        assert!(Error::Malformed("unreadable".to_owned()).should_record());
+    fn a_backend_failure_or_a_signal_should_not_be_recorded() {
+        assert!(!backend(BackendErrorKind::Permanent).should_record());
+        assert!(!backend(BackendErrorKind::Connection).should_record());
+        assert!(!backend(BackendErrorKind::Conflict).should_record());
+        assert!(!Error::Malformed("unreadable".to_owned()).should_record());
         assert!(
-            Error::UnknownSerialization {
+            !Error::UnknownSerialization {
                 name: "pickle".to_owned(),
             }
             .should_record()
         );
-    }
-
-    #[test]
-    fn a_transient_failure_or_a_signal_should_not_be_recorded() {
-        assert!(!backend(BackendErrorKind::Connection).should_record());
-        assert!(!backend(BackendErrorKind::Conflict).should_record());
         assert!(
             !Error::WorkflowCancelled {
                 workflow_id: "wf".to_owned(),
@@ -531,5 +566,47 @@ mod tests {
             }
             .should_record()
         );
+    }
+
+    fn with_sqlstate(sqlstate: &str, kind: BackendErrorKind) -> Error {
+        Error::Backend(BackendError {
+            message: "boom".to_owned(),
+            sqlstate: Some(sqlstate.to_owned()),
+            kind,
+        })
+    }
+
+    /// Only the database's answer to the operation becomes a refusal: what a later attempt or a
+    /// fix could change stays a backend failure.
+    #[test]
+    fn only_a_data_constraint_or_raised_failure_is_a_refusal() {
+        for refused in ["22012", "23514", "23503", "P0001"] {
+            assert!(
+                matches!(
+                    with_sqlstate(refused, BackendErrorKind::Permanent).into_refusal(),
+                    Error::Refused { ref sqlstate, .. } if sqlstate == refused
+                ),
+                "{refused}"
+            );
+        }
+        for kept in [
+            "57014", "55P03", "25006", "42P01", "42501", "57P04", "XX000",
+        ] {
+            assert!(
+                matches!(
+                    with_sqlstate(kept, BackendErrorKind::Permanent).into_refusal(),
+                    Error::Backend(_)
+                ),
+                "{kept}"
+            );
+        }
+        assert!(matches!(
+            with_sqlstate("40001", BackendErrorKind::Conflict).into_refusal(),
+            Error::Backend(_)
+        ));
+        assert!(matches!(
+            backend(BackendErrorKind::Permanent).into_refusal(),
+            Error::Backend(_)
+        ));
     }
 }

@@ -845,13 +845,13 @@ async fn forking_from_a_chosen_step_replays_the_steps_below_it() {
     dbos.shutdown().await;
 }
 
-/// **A management call that fails permanently inside a workflow is recorded as its step's
-/// outcome**, so a replay gives the failure back rather than making the call again once its cause
-/// is gone, and a workflow that returns the failure ends `ERROR` rather than waiting for recovery.
+/// **A management call the database refuses inside a workflow is recorded as its step's
+/// outcome**, so a replay gives the refusal back rather than making the call again once its cause
+/// is gone, and a workflow that returns the refusal ends `ERROR` rather than waiting for recovery.
 ///
-/// The failure is a check constraint the cancel breaks: SQLSTATE 23514, which no retry clears.
+/// The refusal is a check constraint the cancel breaks, SQLSTATE 23514: `Refused`.
 #[tokio::test]
-async fn a_permanent_failure_of_a_management_call_is_recorded_and_replayed() {
+async fn a_refused_management_call_is_recorded_and_replayed() {
     let db = test_database().await;
     let dbos = DBOS::new(config("permanent-failure-app", &db));
     let parked = dbos
@@ -904,7 +904,10 @@ async fn a_permanent_failure_of_a_management_call_is_recorded_and_replayed() {
         )
         .await
         .expect("the canceller failed");
-    assert!(refused.starts_with("refused: "), "{refused}");
+    assert!(
+        refused.starts_with("refused: ") && refused.contains("23514"),
+        "{refused}"
+    );
     let steps = dbos
         .list_workflow_steps("the-canceller")
         .await

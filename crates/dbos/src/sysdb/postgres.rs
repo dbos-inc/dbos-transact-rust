@@ -1153,10 +1153,13 @@ impl PostgresSystemDatabase {
             }
         }
 
-        // A failure drops the transaction inside `work`, which rolls it back.
+        // A failure drops the transaction inside `work`, which rolls it back. The database's
+        // refusal of the operation is reported as such with a caller or without one, so the same
+        // call fails the same way inside a workflow and outside it.
         let (mut tx, value) = match work(tx).await {
             Ok(done) => done,
             Err(error) => {
+                let error = error.into_refusal();
                 return match caller {
                     Some(caller) => Err(self
                         .record_step_failure(caller, step_name, error, started_at)
@@ -1408,7 +1411,9 @@ impl PostgresSystemDatabase {
         let Some(caller) = caller else {
             // Nothing to commit on the way out either: the statement committed itself, and the
             // connection goes back to the pool as it drops.
-            let (_conn, value) = work(StepConn::Pooled(self.pool.acquire().await?)).await?;
+            let (_conn, value) = work(StepConn::Pooled(self.pool.acquire().await?))
+                .await
+                .map_err(Error::into_refusal)?;
             return Ok(value);
         };
 
@@ -1426,7 +1431,7 @@ impl PostgresSystemDatabase {
             Ok(done) => done,
             Err(error) => {
                 return Err(self
-                    .record_step_failure(caller, step_name, error, started_at)
+                    .record_step_failure(caller, step_name, error.into_refusal(), started_at)
                     .await);
             }
         };
@@ -9372,12 +9377,13 @@ mod tests {
         }
     }
 
-    /// A permanent backend failure inside the work is recorded as the step's outcome, with none of
-    /// the work's writes, and a replay raises it again without running the work.
+    /// The database's refusal of the work is recorded as the step's outcome, with none of the
+    /// work's writes, and a replay raises it again without running the work.
     ///
-    /// The failure is a real one from the server, a division by zero, which nothing retries.
+    /// The refusal is a real one from the server, a division by zero (`22012`), which nothing
+    /// retries.
     #[tokio::test]
-    async fn a_permanent_failure_in_the_work_is_recorded_and_replayed() {
+    async fn a_refusal_of_the_work_is_recorded_and_replayed() {
         let (sys, _db) = caller().await;
         let sys = &sys;
         let ran = &AtomicU32::new(0);
@@ -9393,27 +9399,58 @@ mod tests {
         };
 
         let failed = run().await.unwrap_err();
-        match &failed {
-            Error::Backend(backend) => {
-                assert_eq!(backend.kind, BackendErrorKind::Permanent, "{backend:?}")
-            }
-            other => panic!("expected a backend error, got {other:?}"),
-        }
+        assert!(
+            matches!(&failed, Error::Refused { sqlstate, .. } if sqlstate == "22012"),
+            "{failed:?}"
+        );
         assert!(
             sys.check_step("wf-caller", 0, STEP)
                 .await
                 .unwrap()
                 .is_some_and(|step| step.error.is_some()),
-            "a permanent failure is recorded"
+            "a refusal is recorded"
         );
         assert_eq!(name_of_caller(sys).await.as_deref(), Some("checkout"));
 
         assert_eq!(
             run().await.unwrap_err(),
             failed,
-            "the replay raises the recorded failure"
+            "the replay raises the recorded refusal"
         );
         assert_eq!(ran.load(Ordering::SeqCst), 1, "the replay runs no work");
+    }
+
+    /// Any other backend failure inside the work leaves neither the work's writes nor a recorded
+    /// error: a statement timeout (`57014`) says nothing about the operation, and a recorded one
+    /// would replay after the load that caused it had passed.
+    #[tokio::test]
+    async fn a_backend_failure_in_the_work_records_nothing() {
+        let (sys, _db) = caller().await;
+        let sys = &sys;
+
+        let outcome = sys
+            .run_transactional_step(unit_caller(), STEP, Timestamp::now(), |mut tx| async move {
+                touch(sys, &mut tx).await?;
+                sqlx::query("SET LOCAL statement_timeout = '50ms'")
+                    .execute(&mut *tx)
+                    .await?;
+                sqlx::query("SELECT pg_sleep(1)").execute(&mut *tx).await?;
+                Ok((tx, 0_i64))
+            })
+            .await;
+
+        match outcome {
+            Err(Error::Backend(backend)) => {
+                assert_eq!(backend.kind, BackendErrorKind::Permanent, "{backend:?}")
+            }
+            other => panic!("expected a backend error, got {other:?}"),
+        }
+        assert_eq!(
+            sys.check_step("wf-caller", 0, STEP).await.unwrap(),
+            None,
+            "a backend failure is not recorded"
+        );
+        assert_eq!(name_of_caller(sys).await.as_deref(), Some("checkout"));
     }
 
     /// A conflict inside the work is retried, and the retry that succeeds is the one checkpoint.
