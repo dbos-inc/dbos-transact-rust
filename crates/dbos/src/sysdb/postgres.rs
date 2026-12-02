@@ -4248,10 +4248,6 @@ impl SystemDatabase for PostgresSystemDatabase {
     }
 
     async fn enqueue_workflows(&self, workflows: &[NewWorkflow<'_>]) -> Result<Vec<String>, Error> {
-        for workflow in workflows {
-            workflow.validate()?;
-            refuse_unbatchable(workflow)?;
-        }
         // An id given twice is one workflow, the first given.
         let mut seen = HashSet::new();
         let mut keys: Vec<CursorKey> = Vec::new();
@@ -4259,6 +4255,8 @@ impl SystemDatabase for PostgresSystemDatabase {
         let mut per_key: Vec<i64> = Vec::new();
         let mut rows: Vec<(&NewWorkflow<'_>, Option<usize>, i64)> = Vec::new();
         for workflow in workflows {
+            workflow.validate()?;
+            refuse_unbatchable(workflow)?;
             if !seen.insert(workflow.workflow_id) {
                 continue;
             }
