@@ -450,6 +450,77 @@ async fn a_portable_workflows_error_is_the_envelope_and_reads_back_as_itself() {
     dbos.shutdown().await;
 }
 
+/// A row another SDK enqueued with arguments that do not decode into the workflow's parameter type
+/// ends `ERROR` with the decode error before the body runs, rather than staying `PENDING`, and
+/// frees its queue slot for the next workflow.
+#[tokio::test]
+async fn an_input_that_does_not_decode_ends_the_workflow_in_error() {
+    let db = test_database().await;
+    let dbos = DBOS::new(config("portable-bad-input", &db));
+    let ran = Arc::new(AtomicU32::new(0));
+    dbos.register_workflow_with("double", portable(), {
+        let ran = Arc::clone(&ran);
+        move |n: u32| {
+            ran.fetch_add(1, Ordering::SeqCst);
+            async move { Ok::<_, Error>(n * 2) }
+        }
+    })
+    .unwrap();
+    dbos.launch().await.expect("launch failed");
+    dbos.register_queue(
+        "one-at-a-time",
+        QueueOptions {
+            concurrency: Some(1),
+            ..QueueOptions::default()
+        },
+        QueueConflict::UpdateIfLatestVersion,
+    )
+    .await
+    .unwrap();
+    let client = client(&db).await;
+    let enqueue = |arg: Value| {
+        client.enqueue_portable::<u32, EngineOnly>(
+            "double",
+            PortableWorkflowArgs {
+                positional_args: vec![arg],
+                ..PortableWorkflowArgs::default()
+            },
+            EnqueueOptions::new("one-at-a-time"),
+        )
+    };
+
+    let bad = enqueue(json!("not a number")).await.unwrap();
+    let id = bad.workflow_id().to_owned();
+    let error = tokio::time::timeout(DEADLINE, bad.result())
+        .await
+        .expect("the workflow stayed PENDING")
+        .unwrap_err();
+    assert!(
+        matches!(&error, Error::Deserialization { what, .. } if what == "argument"),
+        "{error:?}"
+    );
+    assert_eq!(
+        scalar(
+            &db,
+            r#"SELECT status FROM "dbos"."workflow_status" WHERE workflow_uuid = $1"#,
+            &id
+        )
+        .await
+        .as_deref(),
+        Some("ERROR")
+    );
+    assert_eq!(ran.load(Ordering::SeqCst), 0, "the body ran");
+
+    // Its slot is free: the next workflow on the one-at-a-time queue runs.
+    let good = enqueue(json!(21)).await.unwrap();
+    let doubled = tokio::time::timeout(DEADLINE, good.result())
+        .await
+        .expect("the next workflow never ran")
+        .unwrap();
+    assert_eq!(doubled, 42);
+    dbos.shutdown().await;
+}
+
 /// A workflow another SDK failed, read by a client here: the envelope's four fields, as written.
 #[tokio::test]
 async fn another_sdks_error_reads_as_portable() {
