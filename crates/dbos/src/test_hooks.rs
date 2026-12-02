@@ -50,6 +50,16 @@ pub mod points {
     /// retry presents the same creator token, finds its own row, and must not be refused.
     pub const INIT_WORKFLOW_COMMIT: &str = "init_workflow_commit";
 
+    /// In `enqueue_workflows`, inside the batch's transaction, **after** it has inserted its rows
+    /// and **before** it commits. Scope: each workflow id of the batch. Failing here rolls the
+    /// batch back.
+    pub const ENQUEUE_WORKFLOWS: &str = "enqueue_workflows";
+
+    /// In `enqueue_workflows`, **after** the batch's transaction has committed. Scope: each
+    /// workflow id of the batch. Failing here with a retryable error loses the acknowledgement of
+    /// a batch that landed.
+    pub const ENQUEUE_WORKFLOWS_COMMIT: &str = "enqueue_workflows_commit";
+
     /// In `record_step`, **after** the transaction that records the step has committed, and before
     /// the call returns. Scope: the workflow id.
     ///
