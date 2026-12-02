@@ -491,11 +491,14 @@ async fn an_input_that_does_not_decode_ends_the_workflow_in_error() {
 
     let bad = enqueue(json!("not a number")).await.unwrap();
     let id = bad.workflow_id().to_owned();
-    let error = tokio::time::timeout(Duration::from_secs(15), bad.result())
+    let error = tokio::time::timeout(DEADLINE, bad.result())
         .await
         .expect("the workflow stayed PENDING")
         .unwrap_err();
-    assert!(error.to_string().contains("argument"), "{error:?}");
+    assert!(
+        matches!(&error, Error::Deserialization { what, .. } if what == "argument"),
+        "{error:?}"
+    );
     assert_eq!(
         scalar(
             &db,

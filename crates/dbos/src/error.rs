@@ -252,6 +252,11 @@ pub enum Error<E = EngineOnly> {
     ///
     /// Usually a signature that changed under a workflow already in flight — the row holds what
     /// the old code wrote, and the new code cannot read it.
+    ///
+    /// Also a workflow's recorded outcome: a workflow whose input does not decode into its
+    /// parameter type ends `ERROR` with this error, `what` being `argument`, before its body
+    /// runs. [`DBOS::resume`](crate::DBOS::resume) runs it again once the code can read the
+    /// input.
     #[error("could not deserialize the workflow {what}: {message}")]
     Deserialization {
         /// Which value: `argument`, `result`, `error`.
