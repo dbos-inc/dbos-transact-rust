@@ -255,8 +255,9 @@ pub enum Error<E = EngineOnly> {
     ///
     /// Also a workflow's recorded outcome: a workflow whose input does not decode into its
     /// parameter type ends `ERROR` with this error, `what` being `argument`, before its body
-    /// runs. [`DBOS::resume`](crate::DBOS::resume) runs it again once the code can read the
-    /// input.
+    /// runs. [`DBOS::rewind`](crate::DBOS::rewind) runs it again under the same ID once the code
+    /// can read the input; [`DBOS::resume`](crate::DBOS::resume) leaves an `ERROR` workflow as it
+    /// is.
     #[error("could not deserialize the workflow {what}: {message}")]
     Deserialization {
         /// Which value: `argument`, `result`, `error`.
