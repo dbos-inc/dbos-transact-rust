@@ -7,14 +7,17 @@
 
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use dbos::__enterprise::{
     ConductorConnection, ConductorOptions, EnterpriseEngine, EnterpriseProvider, async_trait,
 };
+use dbos::sysdb::SystemDatabase;
+use dbos::sysdb::postgres::{PostgresSystemDatabase, Settings};
+use dbos::sysdb::types::WorkflowStatus;
 use dbos::{
-    Config, CustomSerializer, DBOS, Enterprise, Error, Payload, PayloadSlot, Serializer,
-    StartOptions,
+    Config, CustomSerializer, DBOS, Enterprise, Error, Payload, PayloadSlot, ScheduleSpec,
+    ScheduledWorkflowInput, SerializationFormat, Serializer, StartOptions, WorkflowOptions,
 };
 
 use dbos_test_support::{TestDatabase, test_database};
@@ -264,6 +267,78 @@ async fn the_engine_recovers_the_executors_conductor_names() {
     survivor.shutdown().await;
 }
 
+/// Conductor's recovery request reaches a workflow of another application version, which recovery
+/// at launch leaves alone, and re-enqueues it on its own version.
+#[dbos_test_support::test]
+async fn the_engine_recovers_workflows_of_every_application_version() {
+    let db = test_database().await;
+    let reader = PostgresSystemDatabase::from_pool(db.pool().await, &Settings::default());
+    let build = |version: &str, config: Config| {
+        let dbos = DBOS::new(Config {
+            app_version: Some(version.to_owned()),
+            ..config
+        });
+        let workflow = dbos
+            .register_workflow("target", async |()| Ok::<u32, Error>(1))
+            .unwrap();
+        (dbos, workflow)
+    };
+    let executor = || Config {
+        executor_id: Some("versioned-executor".to_owned()),
+        ..config("enterprise-version-app", &db)
+    };
+
+    let id = "left-pending-on-v1";
+    let (old, workflow) = build("v1", executor());
+    old.launch().await.expect("launch failed");
+    let handle = workflow
+        .start_with(
+            (),
+            StartOptions {
+                workflow_id: Some(id),
+                ..StartOptions::default()
+            },
+        )
+        .await
+        .expect("start failed");
+    assert_eq!(handle.result().await.expect("the workflow failed"), 1);
+    old.shutdown().await;
+    let updated =
+        sqlx::query("UPDATE dbos.workflow_status SET status = 'PENDING' WHERE workflow_uuid = $1")
+            .bind(id)
+            .execute(&mut db.admin_connection().await)
+            .await
+            .expect("update failed");
+    assert_eq!(updated.rows_affected(), 1);
+
+    // Recovery at launch covers only the executor's own version.
+    let (relaunched, _workflow) = build("v2", executor());
+    relaunched.launch().await.expect("relaunch failed");
+    let row = reader.get_workflow(id).await.unwrap().unwrap();
+    assert_eq!(row.status, WorkflowStatus::Pending);
+    assert_eq!(row.executor_id.as_deref(), Some("versioned-executor"));
+    relaunched.shutdown().await;
+
+    // Conductor's recovery re-enqueues it on its own version, which this executor does not run.
+    let seen = Arc::new(Seen::default());
+    let (survivor, _workflow) = build(
+        "v2",
+        with_conductor(config("enterprise-version-app", &db), &seen),
+    );
+    survivor.launch().await.expect("launch failed");
+    let recovered = seen
+        .engine()
+        .recover(&["versioned-executor"])
+        .await
+        .expect("recovery failed");
+    assert_eq!(recovered, [id]);
+    let row = reader.get_workflow(id).await.unwrap().unwrap();
+    assert_eq!(row.status, WorkflowStatus::Enqueued);
+    assert_eq!(row.app_version.as_deref(), Some("v1"));
+
+    survivor.shutdown().await;
+}
+
 /// A client that never finishes stopping is abandoned, and shutdown still closes the database.
 #[dbos_test_support::test]
 async fn a_conductor_client_stuck_stopping_does_not_hold_shutdown() {
@@ -281,5 +356,166 @@ async fn a_conductor_client_stuck_stopping_does_not_hold_shutdown() {
         .await
         .expect("relaunch waited on the previous shutdown")
         .expect("relaunch failed");
+    dbos.shutdown().await;
+}
+
+/// Conductor's backfill and trigger: the engine enqueues a schedule's runs under the scheduler's
+/// ids, a second backfill of the same window enqueues nothing new, the runs complete here, and a
+/// run of a workflow registered portable is written portable, as the scheduler writes it.
+#[dbos_test_support::test]
+async fn the_engine_backfills_and_triggers_a_schedule() {
+    let db = test_database().await;
+    let seen = Arc::new(Seen::default());
+    let dbos = DBOS::new(with_conductor(
+        config("enterprise-schedule-app", &db),
+        &seen,
+    ));
+    let runs = Arc::new(AtomicU32::new(0));
+    let workflow = dbos
+        .register_workflow("ticked", {
+            let runs = Arc::clone(&runs);
+            move |_: ScheduledWorkflowInput<String>| {
+                let runs = Arc::clone(&runs);
+                async move {
+                    runs.fetch_add(1, Ordering::SeqCst);
+                    Ok::<(), Error>(())
+                }
+            }
+        })
+        .unwrap();
+    let portable = dbos
+        .register_workflow_with(
+            "portable-ticked",
+            WorkflowOptions {
+                serialization: SerializationFormat::Portable,
+            },
+            |input: ScheduledWorkflowInput<String>| async move { Ok::<_, Error>(input.context) },
+        )
+        .unwrap();
+    dbos.launch().await.expect("launch failed");
+    // Daily, twelve hours from now, so the scheduler itself never fires it during the test, and at
+    // half past, so no tick falls on the window's edges below whatever hour that is.
+    let hour = (SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        / 3600
+        + 12)
+        % 24;
+    let spec = ScheduleSpec::new(
+        "daily",
+        &workflow,
+        format!("0 30 {hour} * * *"),
+        &"context".to_owned(),
+    )
+    .unwrap();
+    dbos.create_schedule(&spec).await.unwrap();
+    let portable_spec = ScheduleSpec::new(
+        "portable-daily",
+        &portable,
+        format!("0 30 {hour} * * *"),
+        &"emea".to_owned(),
+    )
+    .unwrap();
+    dbos.create_schedule(&portable_spec).await.unwrap();
+
+    let engine = seen.engine();
+    let at = |rfc3339: &str| SystemTime::from(rfc3339.parse::<jiff::Timestamp>().unwrap());
+    let (start, end) = (at("2025-01-01T00:00:00Z"), at("2025-01-03T00:00:00Z"));
+    let backfilled = engine.backfill_schedule("daily", start, end).await.unwrap();
+    assert_eq!(
+        backfilled,
+        [
+            format!("sched-daily-2025-01-01T{hour:02}:30:00Z"),
+            format!("sched-daily-2025-01-02T{hour:02}:30:00Z"),
+        ]
+    );
+    let triggered = engine.trigger_schedule("daily").await.unwrap();
+    assert!(triggered.starts_with("sched-daily-trigger-"), "{triggered}");
+    for id in backfilled.iter().chain([&triggered]) {
+        let handle = dbos.retrieve_workflow::<(), Error>(id).unwrap();
+        dbos::__rt::timeout(DEADLINE, handle.result())
+            .await
+            .expect("a run didn't finish")
+            .expect("a run failed");
+    }
+    assert_eq!(runs.load(Ordering::SeqCst), 3);
+
+    // Again over the same window: the same ids, and no new runs.
+    assert_eq!(
+        engine.backfill_schedule("daily", start, end).await.unwrap(),
+        backfilled
+    );
+    let rows = engine
+        .sysdb()
+        .list_workflows(
+            &dbos::sysdb::types::WorkflowFilter {
+                schedule_names: vec!["daily"],
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 3, "a second backfill enqueued a tick again");
+    // A tick enqueued again would reuse its id, so it shows as a row no longer finished.
+    assert!(
+        rows.iter()
+            .all(|row| row.status == dbos::sysdb::types::WorkflowStatus::Success),
+        "a second backfill ran a tick again: {rows:?}"
+    );
+    // The workflow's registration decides how a run's input is written, for a backfill and a
+    // trigger alike.
+    let mut portable_runs = engine
+        .backfill_schedule("portable-daily", start, end)
+        .await
+        .unwrap();
+    portable_runs.push(engine.trigger_schedule("portable-daily").await.unwrap());
+    for id in &portable_runs {
+        let handle = dbos.retrieve_workflow::<String, Error>(id).unwrap();
+        let context = dbos::__rt::timeout(DEADLINE, handle.result())
+            .await
+            .expect("a portable run didn't finish")
+            .expect("a portable run failed");
+        assert_eq!(context, "emea");
+    }
+    let rows = engine
+        .sysdb()
+        .list_workflows(
+            &dbos::sysdb::types::WorkflowFilter {
+                schedule_names: vec!["portable-daily"],
+                load_input: true,
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 3);
+    for row in &rows {
+        assert_eq!(
+            row.serialization.as_deref(),
+            Some("portable_json"),
+            "{row:?}"
+        );
+        let input: serde_json::Value =
+            serde_json::from_str(row.input.as_deref().expect("a run has an input")).unwrap();
+        assert_eq!(
+            input["positionalArgs"][0]["context"], "emea",
+            "the input is the portable envelope: {input}"
+        );
+    }
+
+    let missing = engine
+        .trigger_schedule("no-such-schedule")
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            missing,
+            Error::SystemDatabase(dbos::sysdb::Error::NotRegistered { .. })
+        ),
+        "{missing:?}"
+    );
     dbos.shutdown().await;
 }

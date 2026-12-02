@@ -1,4 +1,4 @@
-//! Recovery on launch: returning what a previous process abandoned to its queue.
+//! Recovery, on launch and on request: returning what a previous process abandoned to its queue.
 //!
 //! **Recovery is a re-enqueue, and that is the whole of it.** A `PENDING` row whose executor is
 //! gone goes back to `ENQUEUED`, and whichever executor next polls its queue runs it. This module
@@ -24,17 +24,19 @@
 //! runner starts, so recovered work is not racing a dequeue pass that is already in flight.
 
 use crate::error::{Error, Result};
+use crate::instance::DBOS;
+use crate::schedule::refuse_inside_workflow;
 use crate::sysdb::{INTERNAL_QUEUE, SystemDatabase};
 
-/// Returns the abandoned workflows of `executor_ids` on `app_version` to their queues.
+/// Returns the abandoned workflows of `executor_ids` to their queues, and their ids: on
+/// `app_version` only when one is given, on every version otherwise.
 ///
-/// Called by [`Executor::start`](crate::instance::Executor) for its own id, and by the Conductor
-/// client for the executors Conductor names. Returns ids, not handles: this process may run none
-/// of them.
+/// Called at launch with this executor and its version, and with no version by
+/// [`DBOS::recover_workflows`] and the Conductor client.
 pub(crate) async fn reenqueue(
     sysdb: &dyn SystemDatabase,
     executor_ids: &[&str],
-    app_version: &str,
+    app_version: Option<&str>,
 ) -> Result<Vec<String>> {
     let recovered = sysdb
         .reenqueue_for_recovery(executor_ids, app_version, INTERNAL_QUEUE)
@@ -45,8 +47,30 @@ pub(crate) async fn reenqueue(
     } else {
         tracing::info!(
             workflows = recovered.len(),
-            "re-enqueued workflows a previous run left PENDING"
+            "re-enqueued PENDING workflows for recovery"
         );
     }
     Ok(recovered)
+}
+
+impl DBOS {
+    /// Re-enqueues the `PENDING` workflows of the named executors, on every application version,
+    /// and returns the ids of the workflows it moved.
+    ///
+    /// Ids rather than handles because the workflows may be of any kind: pass an id to
+    /// [`retrieve_workflow`](DBOS::retrieve_workflow) with that workflow's types to await it.
+    ///
+    /// Name only executors that have stopped: a running executor's workflows are re-enqueued too.
+    /// A workflow that is no longer `PENDING`, or that another executor now holds, is not returned,
+    /// so naming no executor, or one with nothing to recover, returns an empty list.
+    ///
+    /// Fails with [`Error::NotLaunched`] before launch, with [`Error::InsideWorkflow`] when called
+    /// from a workflow or one of its steps, and with the statement's error, as
+    /// [`Error::SystemDatabase`], when the re-enqueue fails.
+    pub async fn recover_workflows(&self, executor_ids: &[&str]) -> Result<Vec<String>> {
+        const OPERATION: &str = "recover workflows";
+        let executor = self.executor(OPERATION)?;
+        refuse_inside_workflow(OPERATION)?;
+        reenqueue(executor.db_connection().sysdb(), executor_ids, None).await
+    }
 }

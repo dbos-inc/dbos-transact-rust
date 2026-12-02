@@ -9,10 +9,12 @@
 //! crate pins `dbos = "=0.7.N"`.
 
 use std::sync::Arc;
+use std::time::SystemTime;
 
 use crate::config::Config;
 use crate::db_connection::DbConnection;
 use crate::identity::ConductorTarget;
+use crate::registry::RegistrySnapshot;
 use crate::sysdb::SystemDatabase;
 use crate::{Error, Result};
 
@@ -129,6 +131,8 @@ impl std::fmt::Debug for ConductorOptions {
 /// enterprise crate builds, so that would be a cycle.
 pub struct EnterpriseEngine {
     db_conn: Arc<DbConnection>,
+    /// The workflows this executor was launched with, which a schedule's run is encoded for.
+    workflows: RegistrySnapshot,
     executor_id: String,
     app_name: String,
     app_version: String,
@@ -137,12 +141,14 @@ pub struct EnterpriseEngine {
 impl EnterpriseEngine {
     pub(crate) fn new(
         db_conn: &Arc<DbConnection>,
+        workflows: &RegistrySnapshot,
         executor_id: &str,
         app_name: &str,
         app_version: &str,
     ) -> Self {
         Self {
             db_conn: Arc::clone(db_conn),
+            workflows: Arc::clone(workflows),
             executor_id: executor_id.to_owned(),
             app_name: app_name.to_owned(),
             app_version: app_version.to_owned(),
@@ -180,14 +186,50 @@ impl EnterpriseEngine {
         self.db_conn.serializer()
     }
 
-    /// Re-enqueues the named executors' `PENDING` workflows on this application version, returning
-    /// their ids. What Conductor's `recovery` message asks for.
+    /// Re-enqueues the named executors' `PENDING` workflows on every application version,
+    /// returning their ids. What Conductor's `recovery` message asks for.
     ///
     /// **Only for executors that are gone.** Each matching workflow loses its owner and goes back
     /// to a queue, so naming a running executor, this one included, hands work it is still running
-    /// to another runner.
+    /// to another runner. A recovered workflow keeps its application version.
     pub async fn recover(&self, executor_ids: &[&str]) -> Result<Vec<String>> {
-        crate::recovery::reenqueue(self.db_conn.sysdb(), executor_ids, &self.app_version).await
+        crate::recovery::reenqueue(self.db_conn.sysdb(), executor_ids, None).await
+    }
+
+    /// Enqueues a run of the named schedule for every tick strictly between `start` and `end` that
+    /// hasn't run, and returns the ids of every tick in that window, those already run included.
+    /// What Conductor's `backfill_schedule` message asks for.
+    ///
+    /// A tick's id is the one the scheduler gives it, so a second backfill of the same window, or
+    /// one overlapping the scheduler's own runs, enqueues only what is missing.
+    ///
+    /// A tick that can't be enqueued doesn't stop the rest: the call goes on through the window,
+    /// then fails with the first tick's error, leaving the others enqueued. Asking again fills in
+    /// only what is still missing.
+    pub async fn backfill_schedule(
+        &self,
+        name: &str,
+        start: SystemTime,
+        end: SystemTime,
+    ) -> Result<Vec<String>> {
+        let handles: Vec<crate::WorkflowHandle<()>> = self
+            .db_conn
+            .backfill_schedule(name, start, end, Some(&self.workflows))
+            .await?;
+        Ok(handles
+            .iter()
+            .map(|handle| handle.workflow_id().to_owned())
+            .collect())
+    }
+
+    /// Enqueues one run of the named schedule now, under an id of its own, and returns that id.
+    /// What Conductor's `trigger_schedule` message asks for.
+    pub async fn trigger_schedule(&self, name: &str) -> Result<String> {
+        let handle: crate::WorkflowHandle<()> = self
+            .db_conn
+            .trigger_schedule(name, Some(&self.workflows))
+            .await?;
+        Ok(handle.workflow_id().to_owned())
     }
 }
 

@@ -500,7 +500,7 @@ async fn repeated_recoveries_through_the_queue_park_the_workflow() {
             break;
         }
         // And what recovery does to a row whose executor is gone.
-        sys.reenqueue_for_recovery(&["local"], "v1", INTERNAL_QUEUE)
+        sys.reenqueue_for_recovery(&["local"], Some("v1"), INTERNAL_QUEUE)
             .await
             .unwrap();
     }
@@ -3827,7 +3827,7 @@ async fn reenqueue_for_recovery_returns_workflows_to_their_own_queues() {
     assert_eq!(claimed, ["wf-was-queued"]);
 
     let mut moved = sys
-        .reenqueue_for_recovery(&["alpha"], "v1", INTERNAL_QUEUE)
+        .reenqueue_for_recovery(&["alpha"], Some("v1"), INTERNAL_QUEUE)
         .await
         .unwrap();
     moved.sort();
@@ -3872,7 +3872,7 @@ async fn reenqueue_for_recovery_leaves_a_workflow_a_live_executor_took() {
         .unwrap();
 
     assert_eq!(
-        sys.reenqueue_for_recovery(&["dead"], "v1", INTERNAL_QUEUE)
+        sys.reenqueue_for_recovery(&["dead"], Some("v1"), INTERNAL_QUEUE)
             .await
             .unwrap(),
         ["wf-taken-over"],
@@ -3894,7 +3894,7 @@ async fn reenqueue_for_recovery_leaves_a_workflow_a_live_executor_took() {
 
     // The dead executor's sweep runs again, and finds nothing of its own.
     assert!(
-        sys.reenqueue_for_recovery(&["dead"], "v1", INTERNAL_QUEUE)
+        sys.reenqueue_for_recovery(&["dead"], Some("v1"), INTERNAL_QUEUE)
             .await
             .unwrap()
             .is_empty(),
@@ -3947,18 +3947,58 @@ async fn reenqueue_for_recovery_is_scoped_by_executor_and_version() {
     .unwrap();
 
     assert_eq!(
-        sys.reenqueue_for_recovery(&["alpha"], "v1", INTERNAL_QUEUE)
+        sys.reenqueue_for_recovery(&["alpha"], Some("v1"), INTERNAL_QUEUE)
             .await
             .unwrap(),
         ["wf-mine"],
     );
     assert!(
-        sys.reenqueue_for_recovery(&[], "v1", INTERNAL_QUEUE)
+        sys.reenqueue_for_recovery(&[], Some("v1"), INTERNAL_QUEUE)
             .await
             .unwrap()
             .is_empty(),
         "naming no executors moved something",
     );
+}
+
+/// With no version, every version's work of the named executors moves, keeping its version. An
+/// executor not named is left alone.
+#[tokio::test]
+async fn reenqueue_for_recovery_with_no_version_reaches_every_version() {
+    let (sys, _db) = sysdb().await;
+    for (id, executor, version) in [
+        ("wf-alpha-v1", "alpha", "v1"),
+        ("wf-alpha-v0", "alpha", "v0"),
+        ("wf-beta-v0", "beta", "v0"),
+        ("wf-gamma-v1", "gamma", "v1"),
+    ] {
+        let wf = NewWorkflow {
+            executor_id: Some(executor),
+            application_version: Some(version),
+            ..NewWorkflow::new(id)
+        };
+        sys.init_workflow(&wf, None, WorkflowIdReusePolicy::ReturnExisting)
+            .await
+            .unwrap();
+    }
+
+    let mut moved = sys
+        .reenqueue_for_recovery(&["alpha", "beta"], None, INTERNAL_QUEUE)
+        .await
+        .unwrap();
+    moved.sort();
+    assert_eq!(moved, ["wf-alpha-v0", "wf-alpha-v1", "wf-beta-v0"]);
+    for (id, version) in [
+        ("wf-alpha-v0", "v0"),
+        ("wf-alpha-v1", "v1"),
+        ("wf-beta-v0", "v0"),
+    ] {
+        let row = sys.get_workflow(id).await.unwrap().unwrap();
+        assert_eq!(row.status, WorkflowStatus::Enqueued);
+        assert_eq!(row.app_version.as_deref(), Some(version));
+    }
+    let unnamed = sys.get_workflow("wf-gamma-v1").await.unwrap().unwrap();
+    assert_eq!(unnamed.status, WorkflowStatus::Pending);
 }
 
 /// A delay can be moved while the workflow is held, and not after it is released.
@@ -16558,7 +16598,7 @@ async fn the_owner_token_follows_claims_and_is_cleared_by_every_hand_off() {
         Some("claim-1")
     );
 
-    sys.reenqueue_for_recovery(&["local"], "v1", INTERNAL_QUEUE)
+    sys.reenqueue_for_recovery(&["local"], Some("v1"), INTERNAL_QUEUE)
         .await
         .unwrap();
     assert_eq!(

@@ -4605,7 +4605,7 @@ impl SystemDatabase for PostgresSystemDatabase {
     async fn reenqueue_for_recovery(
         &self,
         executor_ids: &[&str],
-        application_version: &str,
+        application_version: Option<&str>,
         recovery_queue: &str,
     ) -> Result<Vec<String>, Error> {
         if executor_ids.is_empty() {
@@ -4624,7 +4624,7 @@ impl SystemDatabase for PostgresSystemDatabase {
             // `NULLIF` is for rows this crate did not write: older SDK versions stored "not
             // queued" as the empty string rather than NULL, and without it
             // such a row would keep `''` as its queue name and never be polled by anything.
-            let ids: Vec<String> = sqlx::query_scalar(AssertSqlSafe(format!(
+            let moved: Vec<String> = sqlx::query_scalar(AssertSqlSafe(format!(
                 "UPDATE {workflow_table} \
                  SET status = 'ENQUEUED', \
                      started_at_epoch_ms = NULL, \
@@ -4633,7 +4633,7 @@ impl SystemDatabase for PostgresSystemDatabase {
                      queue_name = COALESCE(NULLIF(queue_name, ''), $1) \
                  WHERE status = 'PENDING' \
                    AND executor_id = ANY($2) \
-                   AND application_version = $3 \
+                   AND ($3::text IS NULL OR application_version = $3) \
                    AND ($4::text IS NULL \
                         OR application_name = $4 \
                         OR application_name IS NULL) \
@@ -4645,7 +4645,7 @@ impl SystemDatabase for PostgresSystemDatabase {
             .bind(application_name)
             .fetch_all(pool)
             .await?;
-            Ok(ids)
+            Ok(moved)
         })
         .await
     }
