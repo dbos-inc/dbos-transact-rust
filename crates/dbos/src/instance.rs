@@ -96,7 +96,13 @@ impl Executor {
                 prepare(db_conn.sysdb(), &executor_id, &app_version, self_recovery).await?;
             let conductor = match conductor {
                 Some((enterprise, options)) => Some(enterprise.provider().conductor(
-                    EnterpriseEngine::new(&db_conn, &executor_id, &app_name, &app_version),
+                    EnterpriseEngine::new(
+                        &db_conn,
+                        &workflows,
+                        &executor_id,
+                        &app_name,
+                        &app_version,
+                    ),
                     options,
                 )?),
                 None => None,
