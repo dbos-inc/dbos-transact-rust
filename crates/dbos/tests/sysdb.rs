@@ -9931,6 +9931,71 @@ async fn a_rewind_refuses_an_empty_option() {
     );
 }
 
+/// **A rewind that waits on another's lock of the workflow reads the status it left.**
+///
+/// The rival stands in for a second rewind of the same workflow, part-way through its
+/// transaction: it holds the row, and commits the `ENQUEUED` a rewind leaves. A rewind that read
+/// the status without the lock would pass its check on the stale `SUCCESS`, and then collide with
+/// whatever the rival wrote. Locked, it waits, reads `ENQUEUED`, and is refused for it.
+#[tokio::test]
+async fn a_rewind_waits_for_a_concurrent_one_and_is_refused() {
+    let db = test_database().await;
+    if skip_without_lock_waits(&db) {
+        return;
+    }
+    let pool = db.pool().await;
+    let sys = std::sync::Arc::new(PostgresSystemDatabase::from_pool(
+        pool.clone(),
+        &Settings::default(),
+    ));
+    let id = "wf-rewound-twice";
+    finished_stream_writer(&sys, id, &[], false).await;
+
+    let mut rival = pool.begin().await.unwrap();
+    sqlx::query("SELECT status FROM dbos.workflow_status WHERE workflow_uuid = $1 FOR UPDATE")
+        .bind(id)
+        .execute(&mut *rival)
+        .await
+        .unwrap();
+
+    let rewinding = {
+        let sys = std::sync::Arc::clone(&sys);
+        tokio::spawn(async move {
+            sys.rewind_workflow(id, 0, &RewindOptions::default(), None)
+                .await
+        })
+    };
+    let mut waiting = false;
+    for _ in 0..200 {
+        let waits: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_stat_activity \
+             WHERE datname = current_database() AND wait_event_type = 'Lock'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        if waits > 0 {
+            waiting = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(waiting, "the rewind never waited on the rival's lock");
+
+    sqlx::query("UPDATE dbos.workflow_status SET status = 'ENQUEUED' WHERE workflow_uuid = $1")
+        .bind(id)
+        .execute(&mut *rival)
+        .await
+        .unwrap();
+    rival.commit().await.unwrap();
+
+    let err = rewinding.await.unwrap().unwrap_err();
+    let Error::WorkflowNotRewindable { status, .. } = err else {
+        panic!("expected WorkflowNotRewindable, got {err:?}");
+    };
+    assert_eq!(status, "ENQUEUED");
+}
+
 /// A read waiting at a cap of one does not hold its permit across the calls around it.
 ///
 /// The loop is above this layer, so unlike `recv` and `get_event` the permit is taken and released

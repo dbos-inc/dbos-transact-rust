@@ -9,15 +9,15 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use dbos::sysdb::SystemDatabase;
 use dbos::sysdb::postgres::{PostgresSystemDatabase, Settings};
 use dbos::sysdb::types::{WorkflowFilter, WorkflowStatus};
+use dbos::sysdb::{self, SystemDatabase};
 use dbos::{
     Children, Client, ClientConfig, Config, DBOS, EngineOnly, Error, Fork, ForkOptions,
     ListWorkflowStepsOptions, QueueRequest, ResumeOptions, StartOptions,
 };
 
-use dbos_test_support::{TestDatabase, test_database};
+use dbos_test_support::{TestDatabase, raw_database, test_database};
 
 /// The version an instance in this file launches with: DBOS computes none, so a launch without
 /// one fails.
@@ -845,15 +845,22 @@ async fn forking_from_a_chosen_step_replays_the_steps_below_it() {
     dbos.shutdown().await;
 }
 
-/// **A management call the database refuses inside a workflow is recorded as its step's
-/// outcome**, so a replay gives the refusal back rather than making the call again once its cause
-/// is gone, and a workflow that returns the refusal ends `ERROR` rather than waiting for recovery.
+/// **A management call that fails permanently inside a workflow is recorded as its step's
+/// outcome**, so a replay gives the failure back rather than making the call again once its cause
+/// is gone, and a workflow that returns the failure ends `ERROR` rather than waiting for recovery.
 ///
-/// The refusal is a check constraint the cancel breaks, SQLSTATE 23514: `Refused`.
+/// The failure is a check constraint the cancel breaks: SQLSTATE 23514, which no retry clears.
+/// Outside a workflow the same cancel fails the same way.
+///
+/// On a database of its own, because it adds and drops that constraint: a pooled one would carry
+/// it to the next test if an assertion failed in between.
 #[tokio::test]
-async fn a_refused_management_call_is_recorded_and_replayed() {
-    let db = test_database().await;
-    let dbos = DBOS::new(config("permanent-failure-app", &db));
+async fn a_permanent_failure_of_a_management_call_is_recorded_and_replayed() {
+    let db = raw_database().await;
+    let dbos = DBOS::new(Config {
+        migrate: true,
+        ..config("permanent-failure-app", &db)
+    });
     let parked = dbos
         .register_workflow("parked", |()| async { Ok::<u32, Error>(0) })
         .unwrap();
@@ -917,6 +924,19 @@ async fn a_refused_management_call_is_recorded_and_replayed() {
         "the failure is recorded: {steps:?}"
     );
 
+    let outside = dbos.cancel("victim").await;
+    assert!(
+        matches!(
+            &outside,
+            Err(Error::SystemDatabase(sysdb::Error::Backend(sysdb::BackendError {
+                sqlstate: Some(sqlstate),
+                kind: sysdb::BackendErrorKind::Permanent,
+                ..
+            }))) if sqlstate == "23514"
+        ),
+        "outside a workflow: {outside:?}"
+    );
+
     // Returned, it is the workflow's outcome: no recovery could change the recorded answer.
     let returned = propagator
         .run_with(
@@ -927,7 +947,17 @@ async fn a_refused_management_call_is_recorded_and_replayed() {
             },
         )
         .await;
-    assert!(returned.is_err(), "the cancel went through: {returned:?}");
+    assert!(
+        matches!(
+            &returned,
+            Err(Error::SystemDatabase(sysdb::Error::Backend(sysdb::BackendError {
+                sqlstate: Some(sqlstate),
+                kind: sysdb::BackendErrorKind::Permanent,
+                ..
+            }))) if sqlstate == "23514"
+        ),
+        "{returned:?}"
+    );
     let row = reader(&db)
         .await
         .get_workflow("the-propagator")

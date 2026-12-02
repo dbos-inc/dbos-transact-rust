@@ -290,7 +290,7 @@ fn expand(race: &Race) -> TokenStream2 {
                 }
 
                 // Checked on the replay exactly as on a fresh race. A replayed branch still reads
-                // its own row, so a cancellation, an interruption or a database failure arrives
+                // its own row, so a cancellation, an interruption or a failed checkpoint arrives
                 // here too — and handing one to the arm would let a transient failure decide what
                 // the arm did, which is the divergence the recorded winner exists to prevent.
                 // Nothing is recorded either way: this select already has its row.
@@ -334,7 +334,7 @@ fn expand(race: &Race) -> TokenStream2 {
                 // timeout makes.
                 ::core::mem::drop(( #( #branch, )* ));
 
-                // A control signal — a cancellation, an interruption, a database failure — is not
+                // A control signal — a cancellation, an interruption, a failed checkpoint — is not
                 // the race's decision, and is returned with nothing recorded, exactly as the call
                 // that produced it returned it. See `control_error`.
                 let #failed = match #at {

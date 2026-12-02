@@ -158,7 +158,7 @@ fn empty_to_none<S: AsRef<str>>(value: Option<S>) -> Option<S> {
 /// | `08P01` at `ERROR` | protocol violation — a malformed request | permanent |
 /// | `57014` | statement cancelled — but see CockroachDB's drain below | permanent |
 /// | `57P04` | database dropped | permanent |
-/// | anything else | the request reached the database and was refused | permanent |
+/// | anything else | the request reached the database and was rejected | permanent |
 ///
 /// `53` is grouped with connections: `53300 too_many_connections` is a failure to obtain a
 /// connection, and the difference only decides whether
@@ -168,7 +168,7 @@ fn empty_to_none<S: AsRef<str>>(value: Option<S>) -> Option<S> {
 /// yet, which is right for a class whose every member means the same thing. Class `40` is not
 /// one: only `40001` and `40P01` say the database rolled the transaction back so a peer could
 /// commit, which is what makes a replay safe. `40002`, an integrity constraint violated at commit,
-/// is a refusal like any other; `40003`, statement completion unknown, is how CockroachDB reports
+/// is a rejection like any other; `40003`, statement completion unknown, is how CockroachDB reports
 /// an ambiguous result, where the transaction may have committed and a replay could apply it
 /// twice. Both are permanent, so they reach the caller.
 ///
@@ -1020,6 +1020,10 @@ impl std::ops::DerefMut for StepConn {
 /// run took. The step runners record a failure only when [`Error::should_record`] says to, so none
 /// of them is one [`with_retry`] would retry.
 ///
+/// A row this build cannot decode is the replay's answer, as an unreadable checkpoint of any step
+/// is: [`Error::Malformed`] or [`Error::UnknownSerialization`], which a workflow that returns it
+/// fails with.
+///
 /// **Decoded by the row's tag, through the caller's codec**, whatever that codec would itself
 /// write — so a checkpoint written under an earlier configuration still replays, and one under a
 /// tag the codec cannot read is [`Error::UnknownSerialization`] rather than a guess.
@@ -1110,6 +1114,9 @@ impl PostgresSystemDatabase {
     /// - **Fails** — the transaction rolls back, and the failure is recorded afterwards on a
     ///   connection of its own when [`Error::should_record`] says to. See
     ///   [`record_step_failure`](Self::record_step_failure).
+    /// - **The checkpoint fails** — checking the step, recording the result or committing it —
+    ///   permanently: [`Error::CheckpointFailed`], which is not the call's answer. See
+    ///   [`Error::in_checkpoint`].
     ///
     /// Without a `caller` this is just the work on its own transaction: no step is checked and
     /// none is written.
@@ -1142,42 +1149,50 @@ impl PostgresSystemDatabase {
         F: Fn(sqlx::Transaction<'static, sqlx::Postgres>) -> Fut + Send + Sync,
         Fut: Future<Output = Result<(sqlx::Transaction<'static, sqlx::Postgres>, T), Error>> + Send,
     {
-        let mut tx = self.pool.begin().await?;
+        let Some(caller) = caller else {
+            let (tx, value) = work(self.pool.begin().await?).await?;
+            tx.commit().await?;
+            return Ok(value);
+        };
+        let checkpoint = |error: Error| error.in_checkpoint(caller.workflow_id, caller.step_id);
 
         // Check, then work: the owner check comes first, so a refusal rolls the work back with
         // it, and the work and its record commit together under the lock the check took.
-        if let Some(caller) = caller {
+        let (tx, recorded) = async {
+            let mut tx = self.pool.begin().await?;
             self.check_owner_on(&mut tx, caller.owner()).await?;
-            if let Some(step) = self
+            let recorded = self
                 .check_step_on(&mut tx, caller.workflow_id, caller.step_id, step_name)
-                .await?
-            {
-                tx.commit().await?;
-                return replayed_output(&step, caller, step_name);
-            }
+                .await?;
+            Ok::<_, Error>((tx, recorded))
+        }
+        .await
+        .map_err(checkpoint)?;
+        if let Some(step) = recorded {
+            tx.commit()
+                .await
+                .map_err(|error| checkpoint(error.into()))?;
+            return replayed_output(&step, caller, step_name);
         }
 
-        // A failure drops the transaction inside `work`, which rolls it back. The database's
-        // refusal of the operation is reported as such with a caller or without one, so the same
-        // call fails the same way inside a workflow and outside it.
+        // A failure drops the transaction inside `work`, which rolls it back.
         let (mut tx, value) = match work(tx).await {
             Ok(done) => done,
             Err(error) => {
-                let error = error.into_refusal();
-                return match caller {
-                    Some(caller) => Err(self
-                        .record_step_failure(caller, step_name, error, started_at)
-                        .await),
-                    None => Err(error),
-                };
+                return Err(self
+                    .record_step_failure(caller, step_name, error, started_at)
+                    .await);
             }
         };
 
-        if let Some(caller) = caller {
-            self.record_step_output(&mut tx, caller, step_name, &value, started_at)
-                .await?;
-        }
-        tx.commit().await?;
+        // The commit is where the work and its record land together, so a failure there is the
+        // checkpoint's: nothing of either is kept.
+        self.record_step_output(&mut tx, caller, step_name, &value, started_at)
+            .await
+            .map_err(checkpoint)?;
+        tx.commit()
+            .await
+            .map_err(|error| checkpoint(error.into()))?;
         Ok(value)
     }
 
@@ -1302,8 +1317,11 @@ impl PostgresSystemDatabase {
     /// - **Not to be recorded** — returned as it is. A connection loss or a conflict goes back to
     ///   [`with_retry`], which runs the whole step again.
     /// - **Recorded** — the failure itself is returned, and a replay raises it again.
-    /// - **The record fails** — that failure is returned instead, and the step stays unrecorded.
-    ///   If it is retryable, `with_retry` runs the step again from the check.
+    /// - **The record fails** — that failure is returned instead, through
+    ///   [`Error::in_checkpoint`], and the step stays unrecorded. A connection loss or a conflict
+    ///   has `with_retry` run the step again from the check; anything else is
+    ///   [`Error::CheckpointFailed`], which leaves the workflow for recovery, since a failure
+    ///   nothing recorded is not the call's answer.
     /// - **The step is recorded already** — [`Error::StepNondeterminism`], exactly as when a
     ///   success finds it so.
     ///
@@ -1333,9 +1351,9 @@ impl PostgresSystemDatabase {
             ..
         } = caller;
         // A custom serializer may fail to encode the error. Then the error stays unrecorded and
-        // the encoding failure is what the caller sees — not a recordable answer, so the step runs
-        // again rather than the workflow failing with a reply nothing recorded. The error itself
-        // is logged, since the one returned no longer carries it.
+        // the encoding failure is what the caller sees, as a failed checkpoint: the step runs
+        // again on recovery rather than the workflow failing with a reply nothing recorded. The
+        // error itself is logged, since the one returned no longer carries it.
         let recorded = match encode_step_value(&error, codec, "an error") {
             Ok(recorded) => recorded,
             Err(encode_error) => {
@@ -1347,7 +1365,7 @@ impl PostgresSystemDatabase {
                     encode_error = %encode_error,
                     "the step failed, but its error could not be encoded to record it"
                 );
-                return encode_error;
+                return encode_error.in_checkpoint(workflow_id, step_id);
             }
         };
         let record = async {
@@ -1381,7 +1399,7 @@ impl PostgresSystemDatabase {
                 );
                 error
             }
-            Err(record_error) => record_error,
+            Err(record_error) => record_error.in_checkpoint(workflow_id, step_id),
         }
     }
 
@@ -1415,18 +1433,22 @@ impl PostgresSystemDatabase {
         let Some(caller) = caller else {
             // Nothing to commit on the way out either: the statement committed itself, and the
             // connection goes back to the pool as it drops.
-            let (_conn, value) = work(StepConn::Pooled(self.pool.acquire().await?))
-                .await
-                .map_err(Error::into_refusal)?;
+            let (_conn, value) = work(StepConn::Pooled(self.pool.acquire().await?)).await?;
             return Ok(value);
         };
+        let checkpoint = |error: Error| error.in_checkpoint(caller.workflow_id, caller.step_id);
 
-        let mut conn = StepConn::Transactional(Box::new(self.pool.begin().await?));
-        self.check_owner_on(&mut conn, caller.owner()).await?;
-        if let Some(step) = self
-            .check_step_on(&mut conn, caller.workflow_id, caller.step_id, step_name)
-            .await?
-        {
+        let (conn, recorded) = async {
+            let mut conn = StepConn::Transactional(Box::new(self.pool.begin().await?));
+            self.check_owner_on(&mut conn, caller.owner()).await?;
+            let recorded = self
+                .check_step_on(&mut conn, caller.workflow_id, caller.step_id, step_name)
+                .await?;
+            Ok::<_, Error>((conn, recorded))
+        }
+        .await
+        .map_err(checkpoint)?;
+        if let Some(step) = recorded {
             return replayed_output(&step, caller, step_name);
         }
 
@@ -1435,14 +1457,18 @@ impl PostgresSystemDatabase {
             Ok(done) => done,
             Err(error) => {
                 return Err(self
-                    .record_step_failure(caller, step_name, error.into_refusal(), started_at)
+                    .record_step_failure(caller, step_name, error, started_at)
                     .await);
             }
         };
         self.record_step_output(&mut conn, caller, step_name, &value, started_at)
-            .await?;
+            .await
+            .map_err(checkpoint)?;
         match conn {
-            StepConn::Transactional(tx) => (*tx).commit().await?,
+            StepConn::Transactional(tx) => (*tx)
+                .commit()
+                .await
+                .map_err(|error| checkpoint(error.into()))?,
             // Unreachable: this arm of the function built a `Transactional` above, and `work`
             // hands back what it was given.
             StepConn::Pooled(_) => {}
@@ -5589,8 +5615,13 @@ impl SystemDatabase for PostgresSystemDatabase {
                     let notifications_table = tables.notifications.as_str();
                     let output_table = tables.workflow_output.as_str();
 
+                    // Locked, so that two rewinds of one workflow run one after the other. The
+                    // second then reads the status the first left, `ENQUEUED`, and is refused
+                    // for it. Unlocked, both would pass the check below, and the second's event
+                    // restore would collide with the first's: an integrity violation, recorded
+                    // as a calling workflow's answer.
                     let status: Option<String> = sqlx::query_scalar(AssertSqlSafe(format!(
-                        "SELECT status FROM {workflow_table} WHERE workflow_uuid = $1"
+                        "SELECT status FROM {workflow_table} WHERE workflow_uuid = $1 FOR UPDATE"
                     )))
                     .bind(workflow_id)
                     .fetch_optional(&mut *tx)
@@ -5689,8 +5720,9 @@ impl SystemDatabase for PostgresSystemDatabase {
                     .execute(&mut *tx)
                     .await?;
 
-                    // Guarded on the status read above: if anything moved the row since, the
-                    // rewind would be re-enqueuing a workflow in a state it never checked. The
+                    // Guarded on the status read above as well as locked by it: if anything moved
+                    // the row since, the rewind would be re-enqueuing a workflow in a state it
+                    // never checked. The
                     // legacy `output` and `error` columns are cleared with the payload row, as
                     // `record_workflow_outcome` clears them. The timeout is kept so the dequeue
                     // derives a fresh deadline.
@@ -6257,6 +6289,7 @@ impl SystemDatabase for PostgresSystemDatabase {
                 .await
         })
         .await
+        .map_err(|error| error.in_checkpoint(workflow_id, step_id))
     }
 
     async fn check_step_at_or_after(
@@ -6349,6 +6382,7 @@ impl SystemDatabase for PostgresSystemDatabase {
             Ok(())
         })
         .await
+        .map_err(|error| error.in_checkpoint(workflow_id, step_id))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -9665,6 +9699,18 @@ mod tests {
         (sys, db)
     }
 
+    /// The SQLSTATE of a permanent backend failure, and `None` for anything else.
+    fn sqlstate_of(error: &Error) -> Option<&str> {
+        match error {
+            Error::Backend(BackendError {
+                sqlstate,
+                kind: BackendErrorKind::Permanent,
+                ..
+            }) => sqlstate.as_deref(),
+            _ => None,
+        }
+    }
+
     /// Renames `wf-caller` on the work's transaction, so a test can tell whether the work's
     /// writes were kept.
     async fn touch(
@@ -9760,13 +9806,13 @@ mod tests {
         }
     }
 
-    /// The database's refusal of the work is recorded as the step's outcome, with none of the
-    /// work's writes, and a replay raises it again without running the work.
+    /// A permanent backend failure inside the work is recorded as the step's outcome, with none of
+    /// the work's writes, and a replay raises it again without running the work.
     ///
-    /// The refusal is a real one from the server, a division by zero (`22012`), which nothing
+    /// The failure is a real one from the server, a division by zero (`22012`), which nothing
     /// retries.
     #[tokio::test]
-    async fn a_refusal_of_the_work_is_recorded_and_replayed() {
+    async fn a_permanent_failure_in_the_work_is_recorded_and_replayed() {
         let (sys, _db) = caller().await;
         let sys = &sys;
         let ran = &AtomicU32::new(0);
@@ -9782,36 +9828,32 @@ mod tests {
         };
 
         let failed = run().await.unwrap_err();
-        assert!(
-            matches!(&failed, Error::Refused { sqlstate, .. } if sqlstate == "22012"),
-            "{failed:?}"
-        );
+        assert_eq!(sqlstate_of(&failed), Some("22012"), "{failed:?}");
         assert!(
             sys.check_step("wf-caller", 0, STEP)
                 .await
                 .unwrap()
                 .is_some_and(|step| step.error.is_some()),
-            "a refusal is recorded"
+            "a permanent failure is recorded"
         );
         assert_eq!(name_of_caller(sys).await.as_deref(), Some("checkout"));
 
         assert_eq!(
             run().await.unwrap_err(),
             failed,
-            "the replay raises the recorded refusal"
+            "the replay raises the recorded failure"
         );
         assert_eq!(ran.load(Ordering::SeqCst), 1, "the replay runs no work");
     }
 
-    /// Any other backend failure inside the work leaves neither the work's writes nor a recorded
-    /// error: a statement timeout (`57014`) says nothing about the operation, and a recorded one
-    /// would replay after the load that caused it had passed.
+    /// A statement timeout (`57014`) is recorded like any other permanent failure: the workflow
+    /// has seen it, and a replay that ran the work again could answer differently.
     #[tokio::test]
-    async fn a_backend_failure_in_the_work_records_nothing() {
+    async fn a_statement_timeout_in_the_work_is_recorded() {
         let (sys, _db) = caller().await;
         let sys = &sys;
 
-        let outcome = sys
+        let failed = sys
             .run_transactional_step(unit_caller(), STEP, Timestamp::now(), |mut tx| async move {
                 touch(sys, &mut tx).await?;
                 sqlx::query("SET LOCAL statement_timeout = '50ms'")
@@ -9820,18 +9862,154 @@ mod tests {
                 sqlx::query("SELECT pg_sleep(1)").execute(&mut *tx).await?;
                 Ok((tx, 0_i64))
             })
-            .await;
+            .await
+            .unwrap_err();
 
-        match outcome {
-            Err(Error::Backend(backend)) => {
-                assert_eq!(backend.kind, BackendErrorKind::Permanent, "{backend:?}")
-            }
-            other => panic!("expected a backend error, got {other:?}"),
+        assert_eq!(sqlstate_of(&failed), Some("57014"), "{failed:?}");
+        assert!(
+            sys.check_step("wf-caller", 0, STEP)
+                .await
+                .unwrap()
+                .is_some_and(|step| step.error.is_some()),
+            "a statement timeout is recorded"
+        );
+        assert_eq!(name_of_caller(sys).await.as_deref(), Some("checkout"));
+    }
+
+    /// Without a calling workflow, either runner returns the work's failure as it is.
+    #[tokio::test]
+    async fn a_failure_without_a_caller_is_returned_as_it_is() {
+        let (sys, _db) = caller().await;
+        let sys = &sys;
+
+        let transactional = sys
+            .run_transactional_step(None, STEP, Timestamp::now(), |mut tx| async move {
+                let quotient: i64 = sqlx::query_scalar("SELECT 1::BIGINT / 0::BIGINT")
+                    .fetch_one(&mut *tx)
+                    .await?;
+                Ok((tx, quotient))
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(
+            sqlstate_of(&transactional),
+            Some("22012"),
+            "{transactional:?}"
+        );
+
+        let single = sys
+            .run_single_statement_step(None, STEP, Timestamp::now(), |mut conn| async move {
+                let quotient: i64 = sqlx::query_scalar("SELECT 1::BIGINT / 0::BIGINT")
+                    .fetch_one(&mut *conn)
+                    .await?;
+                Ok((conn, quotient))
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(sqlstate_of(&single), Some("22012"), "{single:?}");
+    }
+
+    /// A single statement's permanent failure is recorded and replayed as a transactional step's
+    /// is.
+    #[tokio::test]
+    async fn a_failed_single_statement_is_recorded_and_replayed() {
+        let (sys, _db) = caller().await;
+        let sys = &sys;
+        let ran = &AtomicU32::new(0);
+        let run = || {
+            sys.run_single_statement_step(
+                unit_caller(),
+                STEP,
+                Timestamp::now(),
+                |mut conn| async move {
+                    ran.fetch_add(1, Ordering::SeqCst);
+                    let quotient: i64 = sqlx::query_scalar("SELECT 1::BIGINT / 0::BIGINT")
+                        .fetch_one(&mut *conn)
+                        .await?;
+                    Ok((conn, quotient))
+                },
+            )
+        };
+
+        let failed = run().await.unwrap_err();
+        assert_eq!(sqlstate_of(&failed), Some("22012"), "{failed:?}");
+        assert!(
+            sys.check_step("wf-caller", 0, STEP)
+                .await
+                .unwrap()
+                .is_some_and(|step| step.error.is_some()),
+            "a permanent failure is recorded"
+        );
+        assert_eq!(
+            run().await.unwrap_err(),
+            failed,
+            "the replay raises the recorded failure"
+        );
+        assert_eq!(ran.load(Ordering::SeqCst), 1, "the replay runs no work");
+    }
+
+    /// A codec that cannot write anything, so every record a step makes through it fails.
+    #[derive(Debug)]
+    struct BrokenCodec;
+
+    impl StepCodec for BrokenCodec {
+        fn encode(&self, _value: serde_json::Value) -> Result<EncodedValue, Error> {
+            Err(Error::Malformed("this codec writes nothing".to_owned()))
+        }
+
+        fn decode(
+            &self,
+            value: &str,
+            serialization: Option<&str>,
+        ) -> Result<serde_json::Value, Error> {
+            UnitCodec.decode(value, serialization)
+        }
+    }
+
+    /// **A record that fails is a failed checkpoint, not the step's answer**, whether the work
+    /// succeeded or failed: the step stays unrecorded, the work's writes roll back, and the caller
+    /// sees [`Error::CheckpointFailed`], which leaves a workflow for recovery.
+    #[tokio::test]
+    async fn a_record_that_fails_is_a_failed_checkpoint() {
+        let (sys, _db) = caller().await;
+        let sys = &sys;
+        let broken = Some(StepCaller {
+            codec: &BrokenCodec,
+            ..unit_caller().unwrap()
+        });
+
+        let succeeded = sys
+            .run_transactional_step(broken, STEP, Timestamp::now(), |mut tx| async move {
+                touch(sys, &mut tx).await?;
+                Ok((tx, 1_i64))
+            })
+            .await
+            .unwrap_err();
+        let failed = sys
+            .run_single_statement_step(broken, STEP, Timestamp::now(), |mut conn| async move {
+                let quotient: i64 = sqlx::query_scalar("SELECT 1::BIGINT / 0::BIGINT")
+                    .fetch_one(&mut *conn)
+                    .await?;
+                Ok((conn, quotient))
+            })
+            .await
+            .unwrap_err();
+
+        for outcome in [succeeded, failed] {
+            assert!(
+                matches!(
+                    &outcome,
+                    Error::CheckpointFailed { workflow_id, step_id: 0, error }
+                        if workflow_id == "wf-caller" && matches!(**error, Error::Malformed(_))
+                ),
+                "{outcome:?}"
+            );
+            assert!(!outcome.should_record(), "{outcome:?}");
         }
         assert_eq!(
             sys.check_step("wf-caller", 0, STEP).await.unwrap(),
             None,
-            "a backend failure is not recorded"
+            "nothing is recorded"
         );
         assert_eq!(name_of_caller(sys).await.as_deref(), Some("checkout"));
     }

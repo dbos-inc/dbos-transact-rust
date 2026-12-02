@@ -320,7 +320,7 @@ pub async fn record_select<E: DurableError>(recording: Recording, winner: usize)
 /// Takes a control signal out of the winning branch's slot, if that is what it holds.
 ///
 /// **A control signal is not the race's decision.** A step that ends in a cancellation, an
-/// interruption or a database failure records nothing — [`step`](crate::step()) hands it back with
+/// interruption, a transient database failure or a failed checkpoint records nothing — [`step`](crate::step()) hands it back with
 /// the row untouched, so the workflow stays pending and is recovered — and the race it won has to
 /// do the same. Recording that branch as the winner would pin every recovery to a branch that never
 /// ran its body and never race the others again; and a control signal tends to arrive *fast*, one

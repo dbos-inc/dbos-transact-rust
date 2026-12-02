@@ -2780,7 +2780,7 @@ async fn a_select_step_races_a_step_against_a_childs_result() {
 }
 
 /// **A control signal winning a race is not the race's decision.** A step that ends in a
-/// cancellation, an interruption or a database failure records nothing, so the workflow stays
+/// cancellation, an interruption or a transient database failure records nothing, so the workflow stays
 /// pending and is recovered — and the race it won has to do the same. Recording the branch as the
 /// winner would pin every recovery to a branch that never ran its body, and never race the other
 /// again.
