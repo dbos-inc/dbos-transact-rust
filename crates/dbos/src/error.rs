@@ -786,21 +786,17 @@ impl<E> Error<E> {
             Error::Interrupted { workflow_id } => Some(Error::Interrupted {
                 workflow_id: workflow_id.clone(),
             }),
-            // Every system-database failure but a typed refusal. A database failure is a failure
-            // of the engine's substrate; it is never a statement about what the workflow
-            // computed, so recording it as that workflow's outcome asserts something false. A
-            // transient blip while the engine checkpoints would otherwise permanently fail a
-            // workflow that had not failed — and the row is the only copy of that fact.
+            // Every system-database failure a step does not record: a connection loss or a
+            // conflict, and the signals about the execution. A transient blip while the engine
+            // checkpoints says nothing about what the workflow computed, and recording it as the
+            // outcome would permanently fail a workflow that had not failed. Recovery runs it
+            // again instead. `UnexpectedStep` is deterministic, but it says the code changed
+            // under the workflow, which a fixed deployment can still finish.
             //
-            // A deterministic one — `UnexpectedStep`, `Malformed` — retries rather than failing
-            // fast. That is the deliberate trade: `MAX_RECOVERY_ATTEMPTS` bounds it and parks the
-            // workflow, where recording ERROR would have discarded work a fixed deployment could
-            // still have finished.
-            //
-            // A typed refusal — "already exists", "no such workflow" — is the opposite case: an
-            // answer the call gave, which its step records and every replay gives back. Waiting
-            // for a later recovery cannot change it, so a workflow that returns one has failed
-            // with it, as it would with any step's error.
+            // What a step records — a typed refusal, a permanent backend failure, a value this
+            // build cannot read — is the opposite case: an answer the call gave, which every
+            // replay gives back. Waiting for a later recovery cannot change it, so a workflow that
+            // returns one has failed with it, as it would with any step's error.
             Error::SystemDatabase(error) if !error.should_record() => {
                 Some(Error::SystemDatabase(error.clone()))
             }
@@ -1049,22 +1045,32 @@ mod tests {
         );
     }
 
+    /// What a step records is the call's answer, so a workflow returning it has failed with it;
+    /// a transient failure or a signal about the execution leaves the workflow for recovery.
     #[test]
-    fn a_typed_refusal_is_an_outcome_and_database_trouble_a_signal() {
-        let refused: Error = Error::SystemDatabase(crate::sysdb::Error::AlreadyRegistered {
-            kind: "Schedule".into(),
-            name: "nightly".to_owned(),
-        });
-        assert!(
-            refused.control().is_none(),
-            "a refusal is the call's answer, so a workflow returning it has failed"
-        );
-
-        let signals: [crate::sysdb::Error; 4] = [
+    fn a_recorded_failure_is_an_outcome_and_a_transient_one_a_signal() {
+        let outcomes: [crate::sysdb::Error; 3] = [
+            crate::sysdb::Error::AlreadyRegistered {
+                kind: "Schedule".into(),
+                name: "nightly".to_owned(),
+            },
             crate::sysdb::Error::Backend(crate::sysdb::BackendError {
                 message: "relation does not exist".to_owned(),
                 sqlstate: Some("42P01".to_owned()),
                 kind: crate::sysdb::BackendErrorKind::Permanent,
+            }),
+            crate::sysdb::Error::Malformed("unreadable".to_owned()),
+        ];
+        for outcome in outcomes {
+            let error: Error = Error::SystemDatabase(outcome);
+            assert!(error.control().is_none(), "{error} is an outcome");
+        }
+
+        let signals: [crate::sysdb::Error; 4] = [
+            crate::sysdb::Error::Backend(crate::sysdb::BackendError {
+                message: "connection reset".to_owned(),
+                sqlstate: None,
+                kind: crate::sysdb::BackendErrorKind::Connection,
             }),
             crate::sysdb::Error::WorkflowCancelled {
                 workflow_id: "wf-1".to_owned(),
@@ -1073,7 +1079,12 @@ mod tests {
                 workflow_id: "wf-1".to_owned(),
                 step_id: 0,
             },
-            crate::sysdb::Error::Malformed("unreadable".to_owned()),
+            crate::sysdb::Error::UnexpectedStep {
+                workflow_id: "wf-1".to_owned(),
+                step_id: 0,
+                expected: "a".to_owned(),
+                recorded: "b".to_owned(),
+            },
         ];
         for signal in signals {
             let error: Error = Error::SystemDatabase(signal);

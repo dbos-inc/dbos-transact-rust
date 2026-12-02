@@ -9372,37 +9372,48 @@ mod tests {
         }
     }
 
-    /// A backend failure inside the work leaves neither the work's writes nor a recorded error.
+    /// A permanent backend failure inside the work is recorded as the step's outcome, with none of
+    /// the work's writes, and a replay raises it again without running the work.
     ///
-    /// The failure is a real one from the server, a division by zero, which is permanent, so
-    /// nothing retries it. Recording it would replay it after whatever caused it had been fixed.
+    /// The failure is a real one from the server, a division by zero, which nothing retries.
     #[tokio::test]
-    async fn a_backend_failure_in_the_work_records_nothing() {
+    async fn a_permanent_failure_in_the_work_is_recorded_and_replayed() {
         let (sys, _db) = caller().await;
         let sys = &sys;
-
-        let outcome = sys
-            .run_transactional_step(unit_caller(), STEP, Timestamp::now(), |mut tx| async move {
+        let ran = &AtomicU32::new(0);
+        let run = || {
+            sys.run_transactional_step(unit_caller(), STEP, Timestamp::now(), |mut tx| async move {
+                ran.fetch_add(1, Ordering::SeqCst);
                 touch(sys, &mut tx).await?;
                 let quotient: i64 = sqlx::query_scalar("SELECT 1::BIGINT / 0::BIGINT")
                     .fetch_one(&mut *tx)
                     .await?;
                 Ok((tx, quotient))
             })
-            .await;
+        };
 
-        match outcome {
-            Err(Error::Backend(backend)) => {
+        let failed = run().await.unwrap_err();
+        match &failed {
+            Error::Backend(backend) => {
                 assert_eq!(backend.kind, BackendErrorKind::Permanent, "{backend:?}")
             }
             other => panic!("expected a backend error, got {other:?}"),
         }
-        assert_eq!(
-            sys.check_step("wf-caller", 0, STEP).await.unwrap(),
-            None,
-            "a backend failure is never recorded"
+        assert!(
+            sys.check_step("wf-caller", 0, STEP)
+                .await
+                .unwrap()
+                .is_some_and(|step| step.error.is_some()),
+            "a permanent failure is recorded"
         );
         assert_eq!(name_of_caller(sys).await.as_deref(), Some("checkout"));
+
+        assert_eq!(
+            run().await.unwrap_err(),
+            failed,
+            "the replay raises the recorded failure"
+        );
+        assert_eq!(ran.load(Ordering::SeqCst), 1, "the replay runs no work");
     }
 
     /// A conflict inside the work is retried, and the retry that succeeds is the one checkpoint.

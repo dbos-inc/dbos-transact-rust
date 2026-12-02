@@ -98,10 +98,10 @@ pub struct StepOptions<E = EngineOnly> {
     /// **It is evaluated before the backoff sleep**, so declining an error costs no wait: waiting
     /// to find out whether to wait helps nobody.
     ///
-    /// **A control signal never reaches it.** Cancellation, shutdown and system-database failures
-    /// other than a typed refusal end the step before the policy is consulted, so a predicate
-    /// cannot elect to retry against a database that is down, and does not need an arm for a case
-    /// it will never see. Use
+    /// **A control signal never reaches it.** Cancellation, shutdown and a transient
+    /// system-database failure — a lost connection or a conflict — end the step before the policy
+    /// is consulted, so a predicate cannot elect to retry against a database that is down, and
+    /// does not need an arm for a case it will never see. Use
     /// [`should_retry`](Self::should_retry) rather than writing the `Arc` by hand.
     pub should_retry: Option<ShouldRetry<E>>,
 }
@@ -312,11 +312,11 @@ where
 /// sees one outcome, and the intermediate failures live only in logs and spans. That is why
 /// `operation_outputs` has no attempt column.
 ///
-/// **A control signal is never retried.** Cancellation, shutdown, and any system-database failure
-/// other than a typed refusal end the step immediately with nothing recorded, so the workflow
-/// stays `PENDING` and is recovered — a database blip is not evidence that the body is wrong, and
-/// retrying against a database that is down would burn the whole policy before the first useful
-/// attempt.
+/// **A control signal is never retried.** Cancellation, shutdown, and a transient system-database
+/// failure — a lost connection or a conflict — end the step immediately with nothing recorded, so
+/// the workflow stays `PENDING` and is recovered — a database blip is not evidence that the body
+/// is wrong, and retrying against a database that is down would burn the whole policy before the
+/// first useful attempt. Any other system-database failure is the step's own error.
 ///
 /// The recorded `started_at` covers the **whole sequence**, from before the recorded-result check
 /// to after the final attempt, rather than the last attempt alone.

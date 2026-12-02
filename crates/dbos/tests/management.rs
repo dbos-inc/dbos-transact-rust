@@ -845,6 +845,120 @@ async fn forking_from_a_chosen_step_replays_the_steps_below_it() {
     dbos.shutdown().await;
 }
 
+/// **A management call that fails permanently inside a workflow is recorded as its step's
+/// outcome**, so a replay gives the failure back rather than making the call again once its cause
+/// is gone, and a workflow that returns the failure ends `ERROR` rather than waiting for recovery.
+///
+/// The failure is a check constraint the cancel breaks: SQLSTATE 23514, which no retry clears.
+#[tokio::test]
+async fn a_permanent_failure_of_a_management_call_is_recorded_and_replayed() {
+    let db = test_database().await;
+    let dbos = DBOS::new(config("permanent-failure-app", &db));
+    let parked = dbos
+        .register_workflow("parked", |()| async { Ok::<u32, Error>(0) })
+        .unwrap();
+    let canceller = dbos
+        .register_workflow("canceller", |victim: String| async move {
+            let cancelled = dbos::cancel_workflow::<EngineOnly>(&victim).await;
+            Ok::<String, Error>(match cancelled {
+                Ok(()) => "cancelled".to_owned(),
+                Err(error) => format!("refused: {error}"),
+            })
+        })
+        .unwrap();
+    let propagator = dbos
+        .register_workflow("propagator", |victim: String| async move {
+            dbos::cancel_workflow::<EngineOnly>(&victim).await?;
+            Ok::<(), Error>(())
+        })
+        .unwrap();
+    dbos.launch().await.expect("launch failed");
+
+    parked
+        .start_with(
+            (),
+            StartOptions {
+                workflow_id: Some("victim"),
+                queue: Some(QueueRequest::new("a-queue-with-no-row")),
+                ..StartOptions::default()
+            },
+        )
+        .await
+        .expect("enqueue failed");
+    let mut admin = db.admin_connection().await;
+    sqlx::query(sqlx::AssertSqlSafe(
+        "ALTER TABLE dbos.workflow_status ADD CONSTRAINT victim_stays CHECK \
+         (workflow_uuid <> 'victim' OR status <> 'CANCELLED') NOT VALID",
+    ))
+    .execute(&mut admin)
+    .await
+    .unwrap();
+
+    let refused = canceller
+        .run_with(
+            "victim".to_owned(),
+            dbos::RunOptions {
+                workflow_id: Some("the-canceller"),
+                ..dbos::RunOptions::default()
+            },
+        )
+        .await
+        .expect("the canceller failed");
+    assert!(refused.starts_with("refused: "), "{refused}");
+    let steps = dbos
+        .list_workflow_steps("the-canceller")
+        .await
+        .expect("listing failed");
+    assert!(
+        steps.first().is_some_and(|step| step.error.is_some()),
+        "the failure is recorded: {steps:?}"
+    );
+
+    // Returned, it is the workflow's outcome: no recovery could change the recorded answer.
+    let returned = propagator
+        .run_with(
+            "victim".to_owned(),
+            dbos::RunOptions {
+                workflow_id: Some("the-propagator"),
+                ..dbos::RunOptions::default()
+            },
+        )
+        .await;
+    assert!(returned.is_err(), "the cancel went through: {returned:?}");
+    let row = reader(&db)
+        .await
+        .get_workflow("the-propagator")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.status, WorkflowStatus::Error);
+
+    // With the cause gone, a replay still gives back the recorded failure and cancels nothing.
+    sqlx::query(sqlx::AssertSqlSafe(
+        "ALTER TABLE dbos.workflow_status DROP CONSTRAINT victim_stays",
+    ))
+    .execute(&mut admin)
+    .await
+    .unwrap();
+    let replayed = dbos
+        .fork::<String, EngineOnly>("the-canceller", 1)
+        .await
+        .expect("fork failed")
+        .result()
+        .await
+        .expect("the fork failed");
+    assert_eq!(replayed, refused);
+    let victim = reader(&db)
+        .await
+        .get_workflow("victim")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(victim.status, WorkflowStatus::Enqueued);
+
+    dbos.shutdown().await;
+}
+
 /// **A fork can adopt a replacement for a child that failed.**
 ///
 /// The parent runs a child, which fails, failing the parent. The child is re-run as a fork of

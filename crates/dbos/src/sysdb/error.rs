@@ -347,34 +347,42 @@ impl std::error::Error for Error {}
 impl Error {
     /// Whether a durable step records this failure as its outcome, so a replay gives it back.
     ///
-    /// Only the typed refusals are recorded — "already exists", "no such workflow", "nothing to
-    /// fork from" — where asking again in the same state gets the same reply. Recording them is
-    /// what keeps a replay on the branch the original run took.
+    /// Recorded: every failure that asking again cannot change, so a replay takes the branch the
+    /// original run took rather than running the operation again and perhaps taking another.
+    ///
+    /// - **The typed refusals** — "already exists", "no such workflow", "nothing to fork from" —
+    ///   where asking again in the same state gets the same reply.
+    /// - **A permanent [`Backend`](Error::Backend) failure**, which is what escapes
+    ///   [`with_retry`](super::retry::with_retry): a constraint the write breaks, a missing grant, a
+    ///   schema behind the build.
+    /// - **A value this build cannot read**, [`Malformed`](Error::Malformed) or
+    ///   [`UnknownSerialization`](Error::UnknownSerialization).
+    ///
+    /// Recorded even where a later fix could change the answer: the workflow has already acted on
+    /// it, and a replay that answered differently would take a branch the original run did not.
+    /// [`DBOS::fork`](crate::DBOS::fork) from an earlier step is how to run the operation again.
     ///
     /// Never recorded:
     ///
-    /// - **Any [`Backend`](Error::Backend) failure.** Connection loss and conflicts are accidents
-    ///   of the moment: the work rolled back, and [`with_retry`](super::retry::with_retry) runs it
-    ///   again. A permanent one is the database or the build rather than an answer — a schema
-    ///   behind the build, a missing grant, a column the driver cannot decode — because every
-    ///   answer the schema can give is already mapped to a typed variant. Each can be fixed after
-    ///   the fact, and a recorded failure would outlive the fix.
-    /// - **A value this build cannot read.** That says something about the build rather than the
-    ///   data; a later build may read it, and a recorded failure would outlive the fix.
+    /// - **A connection loss or a conflict.** Accidents of the moment: the work rolled back, and
+    ///   `with_retry` runs it again.
     /// - **Signals about the calling execution** — cancelled, no longer the workflow's owner, or
     ///   replaying code that has changed — which end the run rather than answer the call.
+    ///
+    /// A workflow that returns a recorded failure ends with it as its outcome, and one that
+    /// returns an unrecorded one is left for recovery: see [`Error::control`](crate::Error).
     ///
     /// Exhaustive, so a new variant has to be placed on one side or the other.
     pub(crate) fn should_record(&self) -> bool {
         match self {
-            Error::Backend(_)
-            | Error::Malformed(_)
-            | Error::UnknownSerialization { .. }
-            | Error::WorkflowCancelled { .. }
+            Error::Backend(backend) => backend.kind == BackendErrorKind::Permanent,
+            Error::WorkflowCancelled { .. }
             | Error::StepNondeterminism { .. }
             | Error::WorkflowConflict { .. }
             | Error::UnexpectedStep { .. } => false,
-            Error::ConflictingWorkflow { .. }
+            Error::Malformed(_)
+            | Error::UnknownSerialization { .. }
+            | Error::ConflictingWorkflow { .. }
             | Error::WorkflowIdInUse { .. }
             | Error::InvalidInput { .. }
             | Error::QueueDeduplicated { .. }
@@ -478,18 +486,23 @@ mod tests {
         );
     }
 
+    /// What escapes the retry is an answer asking again cannot change, so it is recorded too.
     #[test]
-    fn a_backend_failure_or_a_signal_should_not_be_recorded() {
-        assert!(!backend(BackendErrorKind::Permanent).should_record());
-        assert!(!backend(BackendErrorKind::Connection).should_record());
-        assert!(!backend(BackendErrorKind::Conflict).should_record());
-        assert!(!Error::Malformed("unreadable".to_owned()).should_record());
+    fn a_permanent_failure_or_an_unreadable_value_should_be_recorded() {
+        assert!(backend(BackendErrorKind::Permanent).should_record());
+        assert!(Error::Malformed("unreadable".to_owned()).should_record());
         assert!(
-            !Error::UnknownSerialization {
+            Error::UnknownSerialization {
                 name: "pickle".to_owned(),
             }
             .should_record()
         );
+    }
+
+    #[test]
+    fn a_transient_failure_or_a_signal_should_not_be_recorded() {
+        assert!(!backend(BackendErrorKind::Connection).should_record());
+        assert!(!backend(BackendErrorKind::Conflict).should_record());
         assert!(
             !Error::WorkflowCancelled {
                 workflow_id: "wf".to_owned(),
@@ -506,6 +519,15 @@ mod tests {
         assert!(
             !Error::WorkflowConflict {
                 workflow_id: "wf".to_owned(),
+            }
+            .should_record()
+        );
+        assert!(
+            !Error::UnexpectedStep {
+                workflow_id: "wf".to_owned(),
+                step_id: 0,
+                expected: "a".to_owned(),
+                recorded: "b".to_owned(),
             }
             .should_record()
         );
