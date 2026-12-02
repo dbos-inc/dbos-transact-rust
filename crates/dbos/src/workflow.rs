@@ -2067,8 +2067,8 @@ impl Parent<'_> {
     ///   unrecorded, since the record is one transaction. A position recorded already is
     ///   [`StepNondeterminism`](crate::sysdb::Error::StepNondeterminism), a cancelled parent is
     ///   [`Error::WorkflowCancelled`], and a parent no longer this execution's is
-    ///   [`WorkflowConflict`](crate::sysdb::Error::WorkflowConflict). Database trouble leaves the
-    ///   parent `PENDING` rather than ending it.
+    ///   [`WorkflowConflict`](crate::sysdb::Error::WorkflowConflict). A transient failure or a
+    ///   failed checkpoint leaves the parent `PENDING` rather than ending it.
     /// - **The error can't be encoded**: a custom serializer can fail for its own reasons. The
     ///   encoding failure is returned and the error logged, so the position stays unrecorded
     ///   rather than the parent acting on an answer nothing recorded.

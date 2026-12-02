@@ -786,12 +786,21 @@ impl<E> Error<E> {
             Error::Interrupted { workflow_id } => Some(Error::Interrupted {
                 workflow_id: workflow_id.clone(),
             }),
-            // Every system-database failure a step does not record: a connection loss or a
-            // conflict, a checkpoint that failed, and the signals about the execution. A transient
-            // blip, or a record that could not be written, says nothing about what the workflow
-            // computed, and recording it as the outcome would permanently fail a workflow that had
-            // not failed. Recovery runs it again instead. `UnexpectedStep` is deterministic, but it
-            // says the code changed under the workflow, which a fixed deployment can still finish.
+            // Code that no longer matches the workflow's history: a recovery reached a different
+            // step than the one recorded, or this execution recorded a step twice. Never recorded
+            // at the step, since it is not the call's answer, but the workflow's outcome: every
+            // recovery under the same code would fail the same way. The workflow ends `ERROR`, as
+            // `PatchNondeterminism` ends it, and a rewind or a fork runs it again.
+            Error::SystemDatabase(
+                crate::sysdb::Error::UnexpectedStep { .. }
+                | crate::sysdb::Error::StepNondeterminism { .. },
+            ) => None,
+            // Every other system-database failure a step does not record: a connection loss or a
+            // conflict, a checkpoint that failed, and the signals about the execution, which are
+            // the workflow's cancellation and its loss of ownership. A transient blip, or a record
+            // that could not be written, says nothing about what the workflow computed, and
+            // recording it as the outcome would permanently fail a workflow that had not failed.
+            // Recovery runs it again instead.
             //
             // What a step records — a typed refusal, a permanent backend failure, a value this
             // build cannot read — is the opposite case: an answer the call gave, which every
@@ -1045,9 +1054,9 @@ mod tests {
         );
     }
 
-    /// What a step records is the call's answer, so a workflow returning it has failed with it;
-    /// a transient failure, a failed checkpoint or a signal about the execution leaves the
-    /// workflow for recovery.
+    /// What a step records is the call's answer, so a workflow returning it has failed with it,
+    /// as it has with code that no longer matches its history; a transient failure, a failed
+    /// checkpoint or a signal about the execution leaves the workflow for recovery.
     #[test]
     fn a_recorded_failure_is_an_outcome_and_an_unrecorded_one_a_signal() {
         let permanent = || {
@@ -1066,6 +1075,16 @@ mod tests {
             crate::sysdb::Error::Malformed("unreadable".to_owned()),
             crate::sysdb::Error::UnknownSerialization {
                 name: "pickle".to_owned(),
+            },
+            crate::sysdb::Error::StepNondeterminism {
+                workflow_id: "wf-1".to_owned(),
+                step_id: 0,
+            },
+            crate::sysdb::Error::UnexpectedStep {
+                workflow_id: "wf-1".to_owned(),
+                step_id: 0,
+                expected: "a".to_owned(),
+                recorded: "b".to_owned(),
             },
         ];
         for outcome in outcomes {
@@ -1093,16 +1112,6 @@ mod tests {
             },
             crate::sysdb::Error::WorkflowConflict {
                 workflow_id: "wf-1".to_owned(),
-            },
-            crate::sysdb::Error::StepNondeterminism {
-                workflow_id: "wf-1".to_owned(),
-                step_id: 0,
-            },
-            crate::sysdb::Error::UnexpectedStep {
-                workflow_id: "wf-1".to_owned(),
-                step_id: 0,
-                expected: "a".to_owned(),
-                recorded: "b".to_owned(),
             },
         ];
         for signal in signals {

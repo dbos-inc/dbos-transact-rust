@@ -119,9 +119,9 @@
 //!
 //! Branching on such a value outside a step is the commonest way a recovery diverges. When a
 //! recovery reaches a different step than the one recorded at that position, the call fails with
-//! [`Error::SystemDatabase`] holding [`sysdb::Error::UnexpectedStep`]. That isn't recorded as the
-//! workflow's outcome: the workflow stays `PENDING`, and recovery tries it again until it is
-//! parked.
+//! [`Error::SystemDatabase`] holding [`sysdb::Error::UnexpectedStep`]. A workflow that returns it
+//! ends `ERROR` with it, since every recovery under the same code would fail the same way.
+//! [`DBOS::rewind`] or [`DBOS::fork`] runs it again once the code matches.
 //!
 //! **Most divergence reports nothing**, so don't rely on that error. A recovery compares step names
 //! and not inputs, and only at positions that have a record. If `charge` above were chosen outside
