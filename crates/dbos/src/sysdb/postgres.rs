@@ -1154,7 +1154,8 @@ impl PostgresSystemDatabase {
             tx.commit().await?;
             return Ok(value);
         };
-        let checkpoint = |error: Error| error.in_checkpoint(caller.workflow_id, caller.step_id);
+        let checkpoint =
+            |error: Error| error.in_checkpoint(caller.workflow_id, Some(caller.step_id));
 
         // Check, then work: the owner check comes first, so a refusal rolls the work back with
         // it, and the work and its record commit together under the lock the check took.
@@ -1164,6 +1165,7 @@ impl PostgresSystemDatabase {
             let recorded = self
                 .check_step_on(&mut tx, caller.workflow_id, caller.step_id, step_name)
                 .await?;
+            test_hook!(crate::test_hooks::points::STEP_CHECK, caller.workflow_id)?;
             Ok::<_, Error>((tx, recorded))
         }
         .await
@@ -1193,6 +1195,11 @@ impl PostgresSystemDatabase {
         tx.commit()
             .await
             .map_err(|error| checkpoint(error.into()))?;
+        test_hook!(
+            crate::test_hooks::points::STEP_RUNNER_COMMIT,
+            caller.workflow_id
+        )
+        .map_err(checkpoint)?;
         Ok(value)
     }
 
@@ -1365,7 +1372,7 @@ impl PostgresSystemDatabase {
                     encode_error = %encode_error,
                     "the step failed, but its error could not be encoded to record it"
                 );
-                return encode_error.in_checkpoint(workflow_id, step_id);
+                return encode_error.in_checkpoint(workflow_id, Some(step_id));
             }
         };
         let record = async {
@@ -1399,7 +1406,7 @@ impl PostgresSystemDatabase {
                 );
                 error
             }
-            Err(record_error) => record_error.in_checkpoint(workflow_id, step_id),
+            Err(record_error) => record_error.in_checkpoint(workflow_id, Some(step_id)),
         }
     }
 
@@ -1436,7 +1443,8 @@ impl PostgresSystemDatabase {
             let (_conn, value) = work(StepConn::Pooled(self.pool.acquire().await?)).await?;
             return Ok(value);
         };
-        let checkpoint = |error: Error| error.in_checkpoint(caller.workflow_id, caller.step_id);
+        let checkpoint =
+            |error: Error| error.in_checkpoint(caller.workflow_id, Some(caller.step_id));
 
         let (conn, recorded) = async {
             let mut conn = StepConn::Transactional(Box::new(self.pool.begin().await?));
@@ -1444,6 +1452,7 @@ impl PostgresSystemDatabase {
             let recorded = self
                 .check_step_on(&mut conn, caller.workflow_id, caller.step_id, step_name)
                 .await?;
+            test_hook!(crate::test_hooks::points::STEP_CHECK, caller.workflow_id)?;
             Ok::<_, Error>((conn, recorded))
         }
         .await
@@ -1473,6 +1482,11 @@ impl PostgresSystemDatabase {
             // hands back what it was given.
             StepConn::Pooled(_) => {}
         }
+        test_hook!(
+            crate::test_hooks::points::STEP_RUNNER_COMMIT,
+            caller.workflow_id
+        )
+        .map_err(checkpoint)?;
         Ok(value)
     }
 
@@ -3294,11 +3308,11 @@ impl PostgresSystemDatabase {
                 }
                 (Err(refusal), SleepKind::Durable(codec)) => {
                     // A custom serializer may fail to encode the refusal. Then nothing is
-                    // recorded and the encoding failure is what the caller sees, so the position
-                    // is decided afresh next time rather than answered by a refusal nothing
-                    // recorded.
-                    encoded = encode_step_value(refusal, codec, "an error").inspect_err(
-                        |encode_error| {
+                    // recorded and the encoding failure is what the caller sees, as a failed
+                    // checkpoint, so the position is decided afresh next time rather than answered
+                    // by a refusal nothing recorded.
+                    encoded = encode_step_value(refusal, codec, "an error")
+                        .inspect_err(|encode_error| {
                             tracing::warn!(
                                 workflow_id,
                                 step_id,
@@ -3307,8 +3321,10 @@ impl PostgresSystemDatabase {
                                 "the sleep was refused, but the refusal could not be encoded to \
                                  record it"
                             );
-                        },
-                    )?;
+                        })
+                        .map_err(|encode_error| {
+                            encode_error.in_checkpoint(workflow_id, Some(step_id))
+                        })?;
                     (Outcome::Error(&encoded.value), started_at)
                 }
                 // A deadline too far out is held at the largest instant above, never refused.
@@ -4677,6 +4693,7 @@ impl SystemDatabase for PostgresSystemDatabase {
             .execute(&mut *tx)
             .await?;
 
+            test_hook!(crate::test_hooks::points::WORKFLOW_OUTCOME, workflow_id)?;
             tx.commit().await?;
             Ok(OutcomeWrite::Recorded)
         })
@@ -5722,10 +5739,9 @@ impl SystemDatabase for PostgresSystemDatabase {
 
                     // Guarded on the status read above as well as locked by it: if anything moved
                     // the row since, the rewind would be re-enqueuing a workflow in a state it
-                    // never checked. The
-                    // legacy `output` and `error` columns are cleared with the payload row, as
-                    // `record_workflow_outcome` clears them. The timeout is kept so the dequeue
-                    // derives a fresh deadline.
+                    // never checked. The legacy `output` and `error` columns are cleared with the
+                    // payload row, as `record_workflow_outcome` clears them. The timeout is kept
+                    // so the dequeue derives a fresh deadline.
                     let updated = sqlx::query(AssertSqlSafe(format!(
                         "UPDATE {workflow_table} SET status = 'ENQUEUED', \
                          queue_name = COALESCE($3, NULLIF(queue_name, ''), $6), \
@@ -6285,11 +6301,14 @@ impl SystemDatabase for PostgresSystemDatabase {
         let pool = &self.pool;
         with_retry(&self.retry, "check_step", move || async move {
             let mut conn = pool.acquire().await?;
-            self.check_step_on(&mut conn, workflow_id, step_id, step_name)
-                .await
+            let found = self
+                .check_step_on(&mut conn, workflow_id, step_id, step_name)
+                .await?;
+            test_hook!(crate::test_hooks::points::STEP_CHECK, workflow_id)?;
+            Ok(found)
         })
         .await
-        .map_err(|error| error.in_checkpoint(workflow_id, step_id))
+        .map_err(|error| error.in_checkpoint(workflow_id, Some(step_id)))
     }
 
     async fn check_step_at_or_after(
@@ -6382,7 +6401,7 @@ impl SystemDatabase for PostgresSystemDatabase {
             Ok(())
         })
         .await
-        .map_err(|error| error.in_checkpoint(workflow_id, step_id))
+        .map_err(|error| error.in_checkpoint(workflow_id, Some(step_id)))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -9999,7 +10018,7 @@ mod tests {
             assert!(
                 matches!(
                     &outcome,
-                    Error::CheckpointFailed { workflow_id, step_id: 0, error }
+                    Error::CheckpointFailed { workflow_id, step_id: Some(0), error }
                         if workflow_id == "wf-caller" && matches!(**error, Error::Malformed(_))
                 ),
                 "{outcome:?}"
@@ -10012,6 +10031,78 @@ mod tests {
             "nothing is recorded"
         );
         assert_eq!(name_of_caller(sys).await.as_deref(), Some("checkout"));
+    }
+
+    /// **A check or a commit that fails is a failed checkpoint too**, in either runner: a
+    /// permanent failure at the check runs no work, and one at the commit is not the step's answer.
+    #[tokio::test]
+    async fn a_check_or_a_commit_that_fails_is_a_failed_checkpoint() {
+        use crate::test_hooks::{fail_once, points};
+
+        let db = dbos_test_support::test_database().await;
+        let sys = PostgresSystemDatabase::from_pool(db.pool().await, &Settings::default());
+        let sys = &sys;
+        let injected = || {
+            Error::Backend(BackendError {
+                message: "injected by a test hook".to_owned(),
+                sqlstate: None,
+                kind: BackendErrorKind::Permanent,
+            })
+        };
+        for (point, single) in [
+            (points::STEP_CHECK, false),
+            (points::STEP_CHECK, true),
+            (points::STEP_RUNNER_COMMIT, false),
+            (points::STEP_RUNNER_COMMIT, true),
+        ] {
+            let id = format!("{point}-{single}-{}", uuid::Uuid::new_v4());
+            sys.init_workflow(
+                &NewWorkflow::new(&id),
+                None,
+                WorkflowIdReusePolicy::ReturnExisting,
+            )
+            .await
+            .expect("init_workflow failed");
+            crate::context::own_for_test(&db, &id).await;
+            let caller = Some(StepCaller {
+                workflow_id: &id,
+                step_id: 0,
+                codec: &UnitCodec,
+                owner_xid: crate::context::TEST_OWNER,
+            });
+            let ran = &AtomicU32::new(0);
+
+            let failing = fail_once(point, &id, injected());
+            let outcome = if single {
+                sys.run_single_statement_step(caller, STEP, Timestamp::now(), |conn| async move {
+                    ran.fetch_add(1, Ordering::SeqCst);
+                    Ok((conn, 1_i64))
+                })
+                .await
+            } else {
+                sys.run_transactional_step(caller, STEP, Timestamp::now(), |tx| async move {
+                    ran.fetch_add(1, Ordering::SeqCst);
+                    Ok((tx, 1_i64))
+                })
+                .await
+            };
+
+            assert_eq!(failing.fired(), 1, "{point}");
+            assert_eq!(
+                outcome,
+                Err(Error::CheckpointFailed {
+                    workflow_id: id.clone(),
+                    step_id: Some(0),
+                    error: Box::new(injected()),
+                }),
+                "{point}, single statement: {single}"
+            );
+            assert_eq!(
+                ran.load(Ordering::SeqCst),
+                u32::from(point == points::STEP_RUNNER_COMMIT),
+                "{point}: the work runs only once the check has passed"
+            );
+        }
     }
 
     /// A conflict inside the work is retried, and the retry that succeeds is the one checkpoint.

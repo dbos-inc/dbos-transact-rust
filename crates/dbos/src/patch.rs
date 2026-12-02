@@ -291,7 +291,7 @@ impl PatchPoint {
         let found = match sysdb
             .check_step_at_or_after(workflow_id, step_id)
             .await
-            .map_err(Error::from_sysdb)?
+            .map_err(|error| Error::from_sysdb(error.in_checkpoint(workflow_id, Some(step_id))))?
         {
             None => Found::Nothing,
             Some((at, recorded)) if at == step_id && recorded == marker_name => Found::ThisMarker,

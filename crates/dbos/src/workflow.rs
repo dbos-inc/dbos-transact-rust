@@ -1569,6 +1569,14 @@ pub(crate) async fn create<R, E>(
                 None => Error::SystemDatabase(error),
             });
         }
+        // Anything else a start meets from a workflow is the parent's checkpoint failing, since
+        // the child and its record at the parent's step are one write.
+        Err(Error::SystemDatabase(error)) => {
+            return Err(Error::SystemDatabase(match &parent {
+                Some(parent) => error.in_checkpoint(parent.workflow_id(), Some(parent.step_id)),
+                None => error,
+            }));
+        }
         Err(error) => return Err(error),
         // **The start records the workflow that was joined**, not the id this call derived,
         // so a replay of this position resolves to the same workflow instead of trying to
@@ -2070,8 +2078,9 @@ impl Parent<'_> {
     ///   [`WorkflowConflict`](crate::sysdb::Error::WorkflowConflict). A transient failure or a
     ///   failed checkpoint leaves the parent `PENDING` rather than ending it.
     /// - **The error can't be encoded**: a custom serializer can fail for its own reasons. The
-    ///   encoding failure is returned and the error logged, so the position stays unrecorded
-    ///   rather than the parent acting on an answer nothing recorded.
+    ///   encoding failure is returned as a failed checkpoint and the error logged, so the position
+    ///   stays unrecorded and the parent `PENDING`, rather than the parent acting on an answer
+    ///   nothing recorded.
     async fn record_start_error(
         &self,
         executor: &Executor,
@@ -2090,7 +2099,9 @@ impl Parent<'_> {
                     "the child workflow start failed, but its error could not be encoded \
                      to record it"
                 );
-                return Error::SystemDatabase(encode_error);
+                return Error::SystemDatabase(
+                    encode_error.in_checkpoint(self.workflow_id(), Some(self.step_id)),
+                );
             }
         };
         // Read once, outside the retry inside `record_step`, so a retried write carries the same
@@ -2153,7 +2164,9 @@ impl Parent<'_> {
                 self.owner_xid(),
             )
             .await
-            .map_err(Error::from_execution)
+            .map_err(|error| {
+                Error::from_execution(error.in_checkpoint(self.workflow_id(), Some(self.step_id)))
+            })
     }
 }
 
@@ -2448,7 +2461,11 @@ async fn execute(
             error = %error,
             "could not record the workflow's outcome: the row stays PENDING"
         );
-        Failure::Control(Error::SystemDatabase(error))
+        // A signal wherever it lands: a parent awaiting this workflow in the same process gets it
+        // too, and a permanent failure of this write says nothing about either workflow's outcome.
+        Failure::Control(Error::SystemDatabase(
+            error.in_checkpoint(workflow_id, None),
+        ))
     })?;
 
     match write {

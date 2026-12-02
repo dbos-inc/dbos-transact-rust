@@ -17,7 +17,7 @@ use dbos::{
     ListWorkflowStepsOptions, QueueRequest, ResumeOptions, StartOptions,
 };
 
-use dbos_test_support::{TestDatabase, raw_database, test_database};
+use dbos_test_support::{TestDatabase, test_database};
 
 /// The version an instance in this file launches with: DBOS computes none, so a launch without
 /// one fails.
@@ -852,15 +852,15 @@ async fn forking_from_a_chosen_step_replays_the_steps_below_it() {
 /// The failure is a check constraint the cancel breaks: SQLSTATE 23514, which no retry clears.
 /// Outside a workflow the same cancel fails the same way.
 ///
-/// On a database of its own, because it adds and drops that constraint: a pooled one would carry
-/// it to the next test if an assertion failed in between.
+/// The constraint and the workflow it guards are named for this run alone, so a constraint left
+/// behind by a failed assertion holds no other test's rows, on this lease or a later one.
 #[tokio::test]
 async fn a_permanent_failure_of_a_management_call_is_recorded_and_replayed() {
-    let db = raw_database().await;
-    let dbos = DBOS::new(Config {
-        migrate: true,
-        ..config("permanent-failure-app", &db)
-    });
+    let db = test_database().await;
+    let dbos = DBOS::new(config("permanent-failure-app", &db));
+    let run = uuid::Uuid::new_v4().simple().to_string();
+    let victim = format!("victim-{run}");
+    let constraint = format!("victim_stays_{run}");
     let parked = dbos
         .register_workflow("parked", |()| async { Ok::<u32, Error>(0) })
         .unwrap();
@@ -885,7 +885,7 @@ async fn a_permanent_failure_of_a_management_call_is_recorded_and_replayed() {
         .start_with(
             (),
             StartOptions {
-                workflow_id: Some("victim"),
+                workflow_id: Some(&victim),
                 queue: Some(QueueRequest::new("a-queue-with-no-row")),
                 ..StartOptions::default()
             },
@@ -893,17 +893,17 @@ async fn a_permanent_failure_of_a_management_call_is_recorded_and_replayed() {
         .await
         .expect("enqueue failed");
     let mut admin = db.admin_connection().await;
-    sqlx::query(sqlx::AssertSqlSafe(
-        "ALTER TABLE dbos.workflow_status ADD CONSTRAINT victim_stays CHECK \
-         (workflow_uuid <> 'victim' OR status <> 'CANCELLED') NOT VALID",
-    ))
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "ALTER TABLE dbos.workflow_status ADD CONSTRAINT {constraint} CHECK \
+         (workflow_uuid <> '{victim}' OR status <> 'CANCELLED') NOT VALID"
+    )))
     .execute(&mut admin)
     .await
     .unwrap();
 
     let refused = canceller
         .run_with(
-            "victim".to_owned(),
+            victim.clone(),
             dbos::RunOptions {
                 workflow_id: Some("the-canceller"),
                 ..dbos::RunOptions::default()
@@ -924,7 +924,7 @@ async fn a_permanent_failure_of_a_management_call_is_recorded_and_replayed() {
         "the failure is recorded: {steps:?}"
     );
 
-    let outside = dbos.cancel("victim").await;
+    let outside = dbos.cancel(&victim).await;
     assert!(
         matches!(
             &outside,
@@ -940,7 +940,7 @@ async fn a_permanent_failure_of_a_management_call_is_recorded_and_replayed() {
     // Returned, it is the workflow's outcome: no recovery could change the recorded answer.
     let returned = propagator
         .run_with(
-            "victim".to_owned(),
+            victim.clone(),
             dbos::RunOptions {
                 workflow_id: Some("the-propagator"),
                 ..dbos::RunOptions::default()
@@ -967,9 +967,9 @@ async fn a_permanent_failure_of_a_management_call_is_recorded_and_replayed() {
     assert_eq!(row.status, WorkflowStatus::Error);
 
     // With the cause gone, a replay still gives back the recorded failure and cancels nothing.
-    sqlx::query(sqlx::AssertSqlSafe(
-        "ALTER TABLE dbos.workflow_status DROP CONSTRAINT victim_stays",
-    ))
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "ALTER TABLE dbos.workflow_status DROP CONSTRAINT {constraint}"
+    )))
     .execute(&mut admin)
     .await
     .unwrap();
@@ -983,7 +983,7 @@ async fn a_permanent_failure_of_a_management_call_is_recorded_and_replayed() {
     assert_eq!(replayed, refused);
     let victim = reader(&db)
         .await
-        .get_workflow("victim")
+        .get_workflow(&victim)
         .await
         .unwrap()
         .unwrap();

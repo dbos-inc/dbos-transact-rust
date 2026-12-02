@@ -297,7 +297,9 @@ where
                     owner_xid,
                 )
                 .await
-                .map_err(Error::from_execution)?;
+                .map_err(|error| {
+                    Error::from_execution(error.in_checkpoint(workflow_id, Some(step_id)))
+                })?;
             match found {
                 None => Ok(None),
                 Some(found) => decode_tagged(
@@ -593,16 +595,17 @@ impl DbConnection {
     where
         E: DurableError,
     {
+        let at = caller.map(|at| (at.workflow_id, at.step_id));
         self.sysdb()
             .send_message(
                 message,
                 Some(encoding.name()),
-                caller.map(|at| (at.workflow_id, at.step_id)),
+                at,
                 forks == Forks::Include,
                 owner,
             )
             .await
-            .map_err(Error::from_execution)
+            .map_err(|error| Error::from_execution(in_send_checkpoint(error, at)))
     }
 
     /// The batch write, the plural of [`send_encoded`](Self::send_encoded) and encoded for the
@@ -622,16 +625,29 @@ impl DbConnection {
     where
         E: DurableError,
     {
+        let at = caller.map(|at| (at.workflow_id, at.step_id));
         self.sysdb()
             .send_messages(
                 messages,
                 Some(encoding.name()),
-                caller.map(|at| (at.workflow_id, at.step_id)),
+                at,
                 forks == Forks::Include,
                 owner,
             )
             .await
-            .map_err(Error::from_execution)
+            .map_err(|error| Error::from_execution(in_send_checkpoint(error, at)))
+    }
+}
+
+/// A send's failure as its caller sees it: from a workflow, a permanent one is the send's
+/// checkpoint failing, which leaves the workflow for recovery.
+fn in_send_checkpoint(
+    error: crate::sysdb::Error,
+    caller: Option<(&str, i32)>,
+) -> crate::sysdb::Error {
+    match caller {
+        Some((workflow_id, step_id)) => error.in_checkpoint(workflow_id, Some(step_id)),
+        None => error,
     }
 }
 

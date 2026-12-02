@@ -67,6 +67,21 @@ pub mod points {
     /// again and must find it identical rather than call it nondeterminism.
     pub const STEP_COMMIT: &str = "step_commit";
 
+    /// In `record_workflow_outcome`, **after** the outcome is written and **before** its
+    /// transaction commits. Scope: the workflow id. Failing here rolls the outcome back, so the
+    /// workflow stays `PENDING`.
+    pub const WORKFLOW_OUTCOME: &str = "workflow_outcome";
+
+    /// In `check_step` and the step runners (`run_transactional_step`,
+    /// `run_single_statement_step`), **after** the step check and **before** anything else runs.
+    /// Scope: the calling workflow's id. Failing here stands in for the check failing.
+    pub const STEP_CHECK: &str = "step_check";
+
+    /// In the step runners, **after** the transaction that holds the work and its record has
+    /// committed, and before the call returns. Scope: the calling workflow's id. Failing here
+    /// stands in for the commit failing.
+    pub const STEP_RUNNER_COMMIT: &str = "step_runner_commit";
+
     /// In `start_queued_workflows`, **after** the claim has selected and locked the rows it will
     /// start and **before** it marks them `PENDING`. Scope: the queue name.
     ///

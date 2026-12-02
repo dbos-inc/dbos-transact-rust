@@ -769,6 +769,21 @@ impl<E> Error<E> {
         }
     }
 
+    /// Whether this is code that no longer matches the workflow's history: a recovery reaching a
+    /// different step than the one recorded, or an execution recording a step twice.
+    ///
+    /// Not a control signal — a workflow that returns it ends `ERROR` — but not a call's answer
+    /// either, so nothing records it at the step, and a race does not take it as its decision.
+    pub(crate) fn is_nondeterminism(&self) -> bool {
+        matches!(
+            self,
+            Error::SystemDatabase(
+                crate::sysdb::Error::UnexpectedStep { .. }
+                    | crate::sysdb::Error::StepNondeterminism { .. }
+            )
+        )
+    }
+
     /// The control signal this failure is, if it is one.
     ///
     /// A control error is not the workflow's *outcome*: a cancelled workflow recorded as having
@@ -791,10 +806,7 @@ impl<E> Error<E> {
             // at the step, since it is not the call's answer, but the workflow's outcome: every
             // recovery under the same code would fail the same way. The workflow ends `ERROR`, as
             // `PatchNondeterminism` ends it, and a rewind or a fork runs it again.
-            Error::SystemDatabase(
-                crate::sysdb::Error::UnexpectedStep { .. }
-                | crate::sysdb::Error::StepNondeterminism { .. },
-            ) => None,
+            _ if self.is_nondeterminism() => None,
             // Every other system-database failure a step does not record: a connection loss or a
             // conflict, a checkpoint that failed, and the signals about the execution, which are
             // the workflow's cancellation and its loss of ownership. A transient blip, or a record
@@ -1106,7 +1118,7 @@ mod tests {
                 sqlstate: None,
                 kind: crate::sysdb::BackendErrorKind::Connection,
             }),
-            permanent().in_checkpoint("wf-1", 0),
+            permanent().in_checkpoint("wf-1", Some(0)),
             crate::sysdb::Error::WorkflowCancelled {
                 workflow_id: "wf-1".to_owned(),
             },

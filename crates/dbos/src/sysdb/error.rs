@@ -142,7 +142,8 @@ pub enum Error {
         /// The workflow this execution no longer owns.
         workflow_id: String,
     },
-    /// A step's checkpoint could not be checked or written, so its outcome is not recorded.
+    /// A step's checkpoint, or a workflow's outcome, could not be checked or written, so it is not
+    /// recorded.
     ///
     /// Carries the failure that a step would otherwise record as its own outcome: a permanent
     /// [`Backend`](Self::Backend) failure, or a value that could not be read or encoded. It is not
@@ -157,8 +158,8 @@ pub enum Error {
     CheckpointFailed {
         /// The workflow whose step it is.
         workflow_id: String,
-        /// The step whose checkpoint failed.
-        step_id: i32,
+        /// The step whose checkpoint failed, or `None` for the workflow's own outcome.
+        step_id: Option<i32>,
         /// What the system database said.
         error: Box<Error>,
     },
@@ -193,8 +194,9 @@ pub enum Error {
     /// A rewind found the workflow terminal, but its status changed before the rewind could
     /// re-enqueue it.
     ///
-    /// Something else — a resume, another rewind — moved the row while the rewind's transaction
-    /// was open, and the rewind rolled back. Rewinding again sees the new status.
+    /// A guard rather than a race a caller should expect: the rewind locks the row as it reads the
+    /// status, so a resume or another rewind waits for it rather than moving the row underneath.
+    /// The rewind rolls back, and rewinding again sees the new status.
     RewindInterrupted {
         /// The workflow being rewound.
         workflow_id: String,
@@ -303,11 +305,19 @@ impl std::fmt::Display for Error {
             }
             Error::CheckpointFailed {
                 workflow_id,
-                step_id,
+                step_id: Some(step_id),
                 error,
             } => write!(
                 f,
                 "workflow {workflow_id} could not checkpoint step {step_id}: {error}"
+            ),
+            Error::CheckpointFailed {
+                workflow_id,
+                step_id: None,
+                error,
+            } => write!(
+                f,
+                "workflow {workflow_id} could not record its outcome: {error}"
             ),
             Error::NoForkPoint {
                 workflow_ids,
@@ -378,9 +388,8 @@ impl std::error::Error for Error {}
 impl Error {
     /// Whether a durable step records this failure as its outcome, so a replay gives it back.
     ///
-    /// Recorded: every failure that escapes [`with_retry`](super::retry::with_retry), so a replay
-    /// takes the branch the original run took rather than running the call again and perhaps
-    /// taking another.
+    /// Recorded: every failure but a connection loss or a conflict, so a replay takes the branch
+    /// the original run took rather than running the call again and perhaps taking another.
     ///
     /// - **The typed refusals** — "already exists", "no such workflow", "nothing to fork from" —
     ///   where asking again in the same state gets the same reply.
@@ -396,7 +405,8 @@ impl Error {
     /// Never recorded:
     ///
     /// - **A connection loss or a conflict.** Accidents of the moment: the work rolled back, and
-    ///   `with_retry` runs it again.
+    ///   [`with_retry`](super::retry::with_retry) runs it again. A caller that has turned those
+    ///   retries off gets the failure back, still unrecorded.
     /// - **Signals about the calling execution** — cancelled, no longer the workflow's owner, or
     ///   replaying code that has changed — which end the run rather than answer the call.
     /// - **[`CheckpointFailed`](Error::CheckpointFailed)**, which says the record itself failed.
@@ -437,7 +447,9 @@ impl Error {
     /// loss or a conflict for [`with_retry`](super::retry::with_retry) to retry, a signal about the
     /// execution, or a typed refusal of the checkpoint, such as an invalid step name, which no
     /// recovery would change.
-    pub(crate) fn in_checkpoint(self, workflow_id: &str, step_id: i32) -> Self {
+    ///
+    /// `step_id` is the step whose checkpoint it is, or `None` for the workflow's own outcome.
+    pub(crate) fn in_checkpoint(self, workflow_id: &str, step_id: Option<i32>) -> Self {
         match self {
             Error::Backend(BackendError {
                 kind: BackendErrorKind::Permanent,
@@ -590,7 +602,7 @@ mod tests {
         );
         assert!(
             !backend(BackendErrorKind::Permanent)
-                .in_checkpoint("wf", 0)
+                .in_checkpoint("wf", Some(0))
                 .should_record()
         );
     }
@@ -601,17 +613,31 @@ mod tests {
     #[test]
     fn only_a_recordable_failure_is_a_failed_checkpoint() {
         assert_eq!(
-            backend(BackendErrorKind::Permanent).in_checkpoint("wf", 3),
+            backend(BackendErrorKind::Permanent).in_checkpoint("wf", Some(3)),
             Error::CheckpointFailed {
                 workflow_id: "wf".to_owned(),
-                step_id: 3,
+                step_id: Some(3),
                 error: Box::new(backend(BackendErrorKind::Permanent)),
             }
         );
         assert!(matches!(
-            Error::Malformed("unreadable".to_owned()).in_checkpoint("wf", 3),
+            Error::Malformed("unreadable".to_owned()).in_checkpoint("wf", Some(3)),
             Error::CheckpointFailed { .. }
         ));
+        assert!(matches!(
+            Error::UnknownSerialization {
+                name: "pickle".to_owned(),
+            }
+            .in_checkpoint("wf", Some(3)),
+            Error::CheckpointFailed { .. }
+        ));
+        // The workflow's own outcome has no step, and says so.
+        assert_eq!(
+            backend(BackendErrorKind::Permanent)
+                .in_checkpoint("wf", None)
+                .to_string(),
+            "workflow wf could not record its outcome: system database error: boom"
+        );
         for kept in [
             backend(BackendErrorKind::Connection),
             backend(BackendErrorKind::Conflict),
@@ -627,7 +653,7 @@ mod tests {
                 detail: "must not be empty".to_owned(),
             },
         ] {
-            assert_eq!(kept.clone().in_checkpoint("wf", 3), kept);
+            assert_eq!(kept.clone().in_checkpoint("wf", Some(3)), kept);
         }
     }
 }

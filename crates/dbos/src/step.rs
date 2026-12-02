@@ -979,6 +979,101 @@ mod tests {
         dbos.shutdown().await;
     }
 
+    /// **A step whose checkpoint cannot be written fails with a signal, not an outcome.** The body
+    /// ran, but nothing it can rely on says what it returned, so the workflow is left `PENDING`
+    /// for a recovery rather than ending with a failure of the database's.
+    ///
+    /// The failure is injected after the record's commit, as an ambiguous commit would arrive.
+    #[tokio::test]
+    async fn a_step_whose_checkpoint_fails_returns_a_failed_checkpoint() {
+        use crate::sysdb::{BackendError, BackendErrorKind};
+        use crate::test_hooks::{fail_once, points};
+
+        let (dbos, _db) = workflow("wf-unrecorded").await;
+        let failing = fail_once(
+            points::STEP_COMMIT,
+            "wf-unrecorded",
+            crate::sysdb::Error::Backend(BackendError {
+                message: "injected: statement completion unknown".to_owned(),
+                sqlstate: Some("40003".to_owned()),
+                kind: BackendErrorKind::Permanent,
+            }),
+        );
+
+        let failed = Ctx::scope(ctx(&dbos, "wf-unrecorded"), async {
+            step("charge", || async { Ok::<u32, crate::Error>(7) }).await
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(failing.fired(), 1);
+        assert!(
+            matches!(
+                &failed,
+                Error::SystemDatabase(crate::sysdb::Error::CheckpointFailed {
+                    workflow_id,
+                    step_id: Some(_),
+                    ..
+                }) if workflow_id == "wf-unrecorded"
+            ),
+            "{failed:?}"
+        );
+        assert!(
+            failed.control().is_some(),
+            "a failed checkpoint leaves the workflow for recovery"
+        );
+
+        dbos.shutdown().await;
+    }
+
+    /// **A step whose check fails runs nothing and fails with a signal**, as one whose record
+    /// fails does.
+    #[tokio::test]
+    async fn a_step_whose_check_fails_runs_nothing_and_returns_a_failed_checkpoint() {
+        use crate::sysdb::{BackendError, BackendErrorKind};
+        use crate::test_hooks::{fail_once, points};
+
+        let (dbos, _db) = workflow("wf-unchecked").await;
+        let failing = fail_once(
+            points::STEP_CHECK,
+            "wf-unchecked",
+            crate::sysdb::Error::Backend(BackendError {
+                message: "injected: canceling statement due to lock timeout".to_owned(),
+                sqlstate: Some("55P03".to_owned()),
+                kind: BackendErrorKind::Permanent,
+            }),
+        );
+        let ran = Arc::new(std::sync::atomic::AtomicU32::new(0));
+
+        let failed = Ctx::scope(ctx(&dbos, "wf-unchecked"), {
+            let ran = Arc::clone(&ran);
+            async move {
+                step("charge", move || {
+                    let ran = Arc::clone(&ran);
+                    async move {
+                        ran.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        Ok::<u32, crate::Error>(7)
+                    }
+                })
+                .await
+            }
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(failing.fired(), 1);
+        assert!(
+            matches!(
+                &failed,
+                Error::SystemDatabase(crate::sysdb::Error::CheckpointFailed { .. })
+            ),
+            "{failed:?}"
+        );
+        assert!(failed.control().is_some());
+        assert_eq!(ran.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert!(steps(&dbos, "wf-unchecked").await.is_empty());
+
+        dbos.shutdown().await;
+    }
+
     /// A transient database failure is not the step's result either, so nothing is checkpointed.
     ///
     /// The step did not fail; the database did. Recording a failure here would replay as

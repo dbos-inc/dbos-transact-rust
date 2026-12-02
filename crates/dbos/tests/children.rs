@@ -2780,10 +2780,10 @@ async fn a_select_step_races_a_step_against_a_childs_result() {
 }
 
 /// **A control signal winning a race is not the race's decision.** A step that ends in a
-/// cancellation, an interruption or a transient database failure records nothing, so the workflow stays
-/// pending and is recovered — and the race it won has to do the same. Recording the branch as the
-/// winner would pin every recovery to a branch that never ran its body, and never race the other
-/// again.
+/// cancellation, an interruption or a transient database failure records nothing, so the workflow
+/// stays pending and is recovered — and the race it won has to do the same. Recording the branch as
+/// the winner would pin every recovery to a branch that never ran its body, and never race the
+/// other again.
 #[tokio::test]
 async fn a_control_signal_winning_a_select_step_records_no_winner() {
     let db = test_database().await;
@@ -2847,6 +2847,173 @@ async fn a_control_signal_winning_a_select_step_records_no_winner() {
         "neither the interrupted step nor the race it won left a row"
     );
     drop(handle);
+
+    dbos.shutdown().await;
+}
+
+/// **A branch that meets an unexpected step is not the race's decision either.** The branch's
+/// position holds a step under another name, as a recovery under changed code finds it. The race
+/// records no winner and runs no arm, and the workflow ends `ERROR` with the unexpected step,
+/// rather than an arm that handles the error carrying a workflow that has diverged past the race.
+#[tokio::test]
+async fn an_unexpected_step_winning_a_select_step_records_no_winner() {
+    let db = test_database().await;
+    let dbos = DBOS::new(config("diverged-race-app", &db));
+    let id = "diverged-race";
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let arm_ran = Arc::new(AtomicU32::new(0));
+    let parent = {
+        let (gate, arm_ran) = (Arc::clone(&gate), Arc::clone(&arm_ran));
+        dbos.register_workflow("parent", move |()| {
+            let (gate, arm_ran) = (Arc::clone(&gate), Arc::clone(&arm_ran));
+            async move {
+                gate.notified().await;
+                let won: Result<u32, Error> = dbos::select_step! {
+                    quick = dbos::step("quick", || async { Ok::<u32, Error>(1) }) => {
+                        arm_ran.fetch_add(1, Ordering::SeqCst);
+                        quick
+                    }
+                    slow = dbos::step("slow", || async {
+                        std::future::pending::<()>().await;
+                        Ok::<u32, Error>(2)
+                    }) => slow,
+                }?;
+                won
+            }
+        })
+        .unwrap()
+    };
+    dbos.launch().await.expect("launch failed");
+
+    let handle = parent
+        .start_with(
+            (),
+            StartOptions {
+                workflow_id: Some(id),
+                ..StartOptions::default()
+            },
+        )
+        .await
+        .expect("the parent failed to start");
+    // The first branch's position, held by a step of another name.
+    let reader = reader(&db).await;
+    reader
+        .record_step(
+            id,
+            0,
+            "not-quick",
+            Outcome::Output(None),
+            None,
+            None,
+            &owner_token(&reader, id).await,
+        )
+        .await
+        .expect("planting the step failed");
+    gate.notify_one();
+
+    let result = tokio::time::timeout(Duration::from_secs(10), handle.result())
+        .await
+        .expect("the race did not finish");
+    assert!(
+        matches!(
+            &result,
+            Err(Error::SystemDatabase(dbos::sysdb::Error::UnexpectedStep {
+                step_id: 0,
+                ..
+            }))
+        ),
+        "{result:?}"
+    );
+    assert_eq!(arm_ran.load(Ordering::SeqCst), 0, "no arm ran");
+    let steps: Vec<_> = reader
+        .list_workflow_steps(id, false, None, None, None)
+        .await
+        .expect("read failed")
+        .iter()
+        .map(|step| (step.step_id, step.step_name.clone()))
+        .collect();
+    assert_eq!(
+        steps,
+        [(0, "not-quick".to_owned())],
+        "only the planted step: the race recorded no winner"
+    );
+    let row = reader
+        .get_workflow(id)
+        .await
+        .expect("read failed")
+        .expect("the workflow exists");
+    assert_eq!(row.status, WorkflowStatus::Error);
+
+    dbos.shutdown().await;
+}
+
+/// **A child that cannot record its outcome leaves its parent `PENDING`, not failed.** The child's
+/// outcome write fails permanently and rolls back, so the child stays `PENDING`. The parent
+/// awaiting it in the same process gets [`CheckpointFailed`](dbos::sysdb::Error::CheckpointFailed)
+/// for the child's outcome, which says nothing about either workflow's result, and is left for
+/// recovery rather than ending `ERROR` with it.
+#[tokio::test]
+async fn a_child_that_cannot_record_its_outcome_leaves_its_parent_pending() {
+    use dbos::__test_hooks::{fail_once, points};
+    use dbos::sysdb::{BackendError, BackendErrorKind};
+
+    let db = test_database().await;
+    let dbos = DBOS::new(config("unrecorded-child-app", &db));
+    let child = dbos
+        .register_workflow("child", |n: u32| async move { Ok::<u32, Error>(n + 1) })
+        .unwrap();
+    let parent = dbos
+        .register_workflow("parent", move |()| {
+            let child = child.clone();
+            async move { child.run(1).await }
+        })
+        .unwrap();
+    dbos.launch().await.expect("launch failed");
+
+    let id = format!("unrecorded-parent-{}", uuid::Uuid::new_v4());
+    let child_id = format!("{id}-0");
+    let failing = fail_once(
+        points::WORKFLOW_OUTCOME,
+        &child_id,
+        dbos::sysdb::Error::Backend(BackendError {
+            message: "injected: canceling statement due to statement timeout".to_owned(),
+            sqlstate: Some("57014".to_owned()),
+            kind: BackendErrorKind::Permanent,
+        }),
+    );
+
+    let failed = parent
+        .run_with(
+            (),
+            RunOptions {
+                workflow_id: Some(&id),
+                ..RunOptions::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(failing.fired(), 1);
+    assert!(
+        matches!(
+            &failed,
+            Error::SystemDatabase(dbos::sysdb::Error::CheckpointFailed {
+                workflow_id,
+                step_id: None,
+                ..
+            }) if *workflow_id == child_id
+        ),
+        "{failed:?}"
+    );
+
+    let reader = reader(&db).await;
+    for workflow in [&id, &child_id] {
+        let row = reader
+            .get_workflow(workflow)
+            .await
+            .expect("read failed")
+            .expect("the workflow exists");
+        assert_eq!(row.status, WorkflowStatus::Pending, "{workflow}");
+    }
 
     dbos.shutdown().await;
 }

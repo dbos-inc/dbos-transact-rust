@@ -786,7 +786,8 @@ pub trait SystemDatabase: Send + Sync {
     /// Fails with [`Error::NonExistentWorkflow`] if there is no such workflow,
     /// [`Error::WorkflowNotRewindable`] if it is `PENDING`, `ENQUEUED`, `DELAYED`, `SUSPENDED` or
     /// a status this build does not know, and [`Error::RewindInterrupted`] if its status changed
-    /// while the rewind ran. Each writes nothing: the whole rewind is one transaction.
+    /// while the rewind ran, which the lock the rewind takes on the row rules out in practice.
+    /// Each writes nothing: the whole rewind is one transaction.
     ///
     /// **`MAX_RECOVERY_ATTEMPTS_EXCEEDED` is rewindable**, because it is
     /// [terminal](types::WorkflowStatus::is_terminal). Re-running a workflow that kept dying is one

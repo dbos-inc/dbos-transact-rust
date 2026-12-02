@@ -3344,8 +3344,8 @@ impl RewindOptions<'_> {
 /// `DBOS.getResult`.
 ///
 /// **Renaming one breaks replay.** A replay compares each recorded name exactly, so a workflow
-/// recorded under the old name fails under the new one with [`Error::UnexpectedStep`] and is
-/// eventually parked: its step names must read the same in every release that may recover it.
+/// recorded under the old name fails under the new one with [`Error::UnexpectedStep`] and ends
+/// `ERROR`: its step names must read the same in every release that may recover it.
 ///
 /// **Public because a caller may legitimately need to name one** — filtering a step listing to the
 /// engine's own operations, or grouping by them — and retyping a string the engine already owns is

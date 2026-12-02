@@ -502,11 +502,13 @@ pub use wait::{join_workflows, select_workflow};
 /// cancel it. Cancel from the winning arm if abandoning the loser is the intent.
 ///
 /// **A control signal winning is not a decision.** A branch that resolves to a cancellation, an
-/// interruption, a transient database failure or a failed checkpoint has recorded nothing, as a step ending that way never does,
-/// and the race records nothing either: the error is returned, the workflow stays pending, and a
-/// recovery races every branch afresh. Recording that branch as the winner would pin every
-/// recovery to one that never ran its body. An application error is the branch's own recorded
-/// outcome, and winning with one is recorded and replayed like any other win.
+/// interruption, a transient database failure or a failed checkpoint has recorded nothing, as a
+/// step ending that way never does, and the race records nothing either: the error is returned,
+/// the workflow stays pending, and a recovery races every branch afresh. Recording that branch as
+/// the winner would pin every recovery to one that never ran its body. A branch that meets an
+/// unexpected step is returned the same way, unrecorded, and ends the workflow `ERROR`. An
+/// application error is the branch's own recorded outcome, and winning with one is recorded and
+/// replayed like any other win.
 ///
 /// **Every branch fails the same way, and is made to say so before the race.** The branches are
 /// tied to one error type when they are pushed, which is at the build — so `map_err` on an arm's

@@ -276,6 +276,18 @@ where
             {
                 Err(Error::AwaitedWorkflowCancelled { workflow_id })
             }
+            // A system-database failure is not the child's answer, and nothing recorded it at the
+            // await, so for a parent it is this await's checkpoint failing: a signal that leaves
+            // the parent for recovery rather than an outcome it ends with.
+            Err(Failure::Control(Error::SystemDatabase(error))) => {
+                Err(Error::SystemDatabase(match awaiting.placement().step_position() {
+                    Some(StepPosition {
+                        workflow_id,
+                        step_id,
+                    }) => error.in_checkpoint(workflow_id, Some(step_id)),
+                    None => error,
+                }))
+            }
             Err(Failure::Control(control)) => Err(control.lift()),
         }
     }
@@ -354,7 +366,9 @@ impl ChildResultPlacement {
             .sysdb()
             .check_child_result(workflow_id, step_id)
             .await
-            .map_err(Error::from_execution)?
+            .map_err(|error| {
+                Error::from_execution(error.in_checkpoint(workflow_id, Some(step_id)))
+            })?
         else {
             return Ok(None);
         };
@@ -388,7 +402,7 @@ impl ChildResultPlacement {
     /// - **the parent being interrupted** — shutdown aborted the task, nothing is decided, and a
     ///   recovered parent must await again, since nothing was checkpointed;
     /// - **a system-database failure**, which is a statement about the substrate rather than about
-    ///   the child;
+    ///   the child, and reaches the parent as a failed checkpoint;
     /// - **the child being parked** at `MAX_RECOVERY_ATTEMPTS_EXCEEDED`, which is the one that
     ///   needs an argument, below.
     ///
@@ -460,7 +474,7 @@ impl ChildResultPlacement {
                 owner_xid,
             )
             .await
-            .map_err(Error::from_execution)
+            .map_err(|error| Error::from_execution(error.in_checkpoint(workflow_id, Some(step_id))))
     }
 }
 

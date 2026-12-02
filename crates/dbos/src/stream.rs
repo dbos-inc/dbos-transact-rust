@@ -230,7 +230,7 @@ where
                         .await
                 }
             }
-            .map_err(Error::from_execution)
+            .map_err(|error| Error::from_execution(error.in_checkpoint(workflow_id, Some(step_id))))
             .map_err(Error::lift)
         },
     )

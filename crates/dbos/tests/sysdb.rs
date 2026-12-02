@@ -9935,8 +9935,9 @@ async fn a_rewind_refuses_an_empty_option() {
 ///
 /// The rival stands in for a second rewind of the same workflow, part-way through its
 /// transaction: it holds the row, and commits the `ENQUEUED` a rewind leaves. A rewind that read
-/// the status without the lock would pass its check on the stale `SUCCESS`, and then collide with
-/// whatever the rival wrote. Locked, it waits, reads `ENQUEUED`, and is refused for it.
+/// the status without the lock would pass its check on the stale `SUCCESS`, and its guarded
+/// re-enqueue would then match nothing: `RewindInterrupted`. Locked, it waits, reads `ENQUEUED`,
+/// and is refused for it.
 #[tokio::test]
 async fn a_rewind_waits_for_a_concurrent_one_and_is_refused() {
     let db = test_database().await;
