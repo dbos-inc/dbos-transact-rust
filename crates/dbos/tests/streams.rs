@@ -1029,9 +1029,7 @@ async fn a_waiting_workflow_read_stops_when_its_workflow_is_cancelled() {
 }
 
 /// **A stream write that fails inside a step is the step's failure**, which the step records like
-/// any other. The write took no step of its own, so it is not
-/// [`NotRecorded`](dbos::sysdb::Error::NotRecorded), which would leave the step unrecorded and the
-/// workflow `PENDING`.
+/// any other: the write took no step of its own.
 #[tokio::test]
 async fn a_failed_write_inside_a_step_is_recorded_as_the_steps_error() {
     use dbos::__test_hooks::{fail_once, points};
@@ -1074,10 +1072,7 @@ async fn a_failed_write_inside_a_step_is_recorded_as_the_steps_error() {
     .expect("the workflow never finished")
     .expect("the workflow failed");
     assert_eq!(failing.fired(), 1);
-    assert!(
-        written.contains("57014") && !written.contains("NotRecorded"),
-        "{written}"
-    );
+    assert!(written.contains("57014"), "{written}");
 
     let steps = reader(&db)
         .await

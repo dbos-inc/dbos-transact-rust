@@ -11,7 +11,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use tracing::Instrument;
 
-use crate::checkpoint::{PendingStep, StepPlacement, StepPosition};
+use crate::checkpoint::{PendingStep, StepPlacement};
 use crate::context::Ctx;
 use crate::db_connection::DbConnection;
 use crate::error::{DurableError, EncodedError, Error, Failure, Result, refusal_detail};
@@ -900,18 +900,8 @@ pub(crate) async fn init_or_join(
                     .sysdb()
                     .get_deduplication_key_holder(&queue_name, &deduplication_id)
                     .await
-                    // The holder is what the parent records at the start's step, below this call,
-                    // so a failure of the read is that step not recorded.
-                    .map_err(|error| {
-                        Error::from_sysdb(match caller {
-                            Some(caller) => StepPosition {
-                                workflow_id: caller.parent_workflow_id,
-                                step_id: caller.step_id,
-                            }
-                            .while_recording(error),
-                            None => error,
-                        })
-                    })? {
+                    .map_err(Error::from_sysdb)?
+                {
                     Some(holder) => {
                         tracing::debug!(
                             workflow_id = holder,
@@ -1572,8 +1562,7 @@ pub(crate) async fn create<R, E>(
     {
         Ok(Submitted::Created(initialized)) => initialized,
         // Returned as it is. A refusal of the start is already recorded at the parent's step, so a
-        // replay gets it too, and a failure to write the child and the parent's record of it, or
-        // to read a key's holder, already came back as `NotRecorded` at that step.
+        // replay gets it too.
         Err(error) => return Err(error),
         // **The start records the workflow that was joined**, not the id this call derived,
         // so a replay of this position resolves to the same workflow instead of trying to
@@ -2329,7 +2318,7 @@ async fn execute(
         }
         // A control signal is not the workflow's outcome, so this execution writes nothing
         // terminal. Where that leaves the row depends on the signal — PENDING for a later executor
-        // after a shutdown or a failed write — so the line reports what this
+        // after a shutdown or a lost connection — so the line reports what this
         // execution did and does not claim a status it has not read. Warned rather than
         // debug-logged, because the caller may have dropped its future: this can be the only
         // evidence.
@@ -2352,8 +2341,9 @@ async fn execute(
             error = %error,
             "could not record the workflow's outcome: the row stays PENDING"
         );
-        // A signal wherever it lands: a parent awaiting this workflow in the same process gets it
-        // too, and a permanent failure of this write says nothing about either workflow's outcome.
+        // Not this workflow's outcome, since none was written. A parent awaiting it in the same
+        // process gets the failure too, unrecorded at its await, and ends with it unless it is
+        // transient.
         Failure::Control(Error::from_sysdb(error))
     })?;
 

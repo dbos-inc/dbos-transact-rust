@@ -582,10 +582,7 @@ impl<E> Error<E> {
     ///   [`UnknownSerialization`](Self::UnknownSerialization), exactly as it is on any other
     ///   checkpoint, so a workflow that hits it fails the same way wherever the row was.
     ///
-    /// Everything else stays [`SystemDatabase`](Self::SystemDatabase), a
-    /// [`NotRecorded`](crate::sysdb::Error::NotRecorded) included, whatever it wraps. Whether a
-    /// failure is `NotRecorded` is decided below this, by the system-database method that holds
-    /// the caller's step; this only changes the type.
+    /// Everything else stays [`SystemDatabase`](Self::SystemDatabase).
     ///
     /// Not a [`From`] impl: `From<E> for Error<E>` already converts an application error, and
     /// would overlap with it when `E` is [`sysdb::Error`](crate::sysdb::Error).
@@ -829,16 +826,17 @@ impl<E> Error<E> {
             // workflow that returns it `ERROR` too.
             _ if self.is_nondeterminism() => None,
             // Every other system-database failure a step does not record: a connection loss or a
-            // conflict, a failure that could not be recorded, and the signals about the execution,
-            // which are the workflow's cancellation and its loss of ownership. A transient blip, or
-            // a record that could not be written, says nothing about what the workflow computed,
-            // and recording it as the outcome would permanently fail a workflow that had not
-            // failed. Recovery runs it again instead.
+            // conflict, and the signals about the execution, which are the workflow's cancellation
+            // and its loss of ownership. A transient blip says nothing about what the workflow
+            // computed, and recording it as the outcome would permanently fail a workflow that had
+            // not failed. Recovery runs it again instead.
             //
             // What a step records — a typed refusal, a permanent backend failure, a value this
             // build cannot read — is the opposite case: an answer the call gave, which every
-            // replay gives back. Waiting for a later recovery cannot change it, so a workflow that
-            // returns one has failed with it, as it would with any step's error.
+            // replay gives back, so a workflow that returns one has failed with it, as it would
+            // with any step's error. The same kind of failure from the record itself ends the
+            // workflow the same way: nothing recorded it at the step, but the workflow's outcome
+            // is final, so no replay will ask.
             Error::SystemDatabase(error) if !error.should_record() => {
                 Some(Error::SystemDatabase(error.clone()))
             }
@@ -1088,8 +1086,8 @@ mod tests {
     }
 
     /// What a step records is the call's answer, so a workflow returning it has failed with it,
-    /// as it has with code that no longer matches its history; a transient failure, a failure
-    /// that was not recorded or a signal about the execution leaves the workflow for recovery.
+    /// as it has with code that no longer matches its history; a transient failure or a signal
+    /// about the execution leaves the workflow for recovery.
     #[test]
     fn a_recorded_failure_is_an_outcome_and_an_unrecorded_one_a_signal() {
         let permanent = || {
@@ -1139,11 +1137,6 @@ mod tests {
                 sqlstate: None,
                 kind: crate::sysdb::BackendErrorKind::Connection,
             }),
-            crate::sysdb::Error::NotRecorded {
-                workflow_id: "wf-1".to_owned(),
-                step_id: Some(0),
-                error: Box::new(permanent()),
-            },
             crate::sysdb::Error::WorkflowCancelled {
                 workflow_id: "wf-1".to_owned(),
             },

@@ -2947,12 +2947,10 @@ async fn an_unexpected_step_winning_a_select_step_records_no_winner() {
     dbos.shutdown().await;
 }
 
-/// **A child start that fails permanently leaves the parent `PENDING`.** The child and the
-/// parent's record of starting it are one write, so a start the parent cannot confirm, here a
-/// commit whose acknowledgement was lost, is [`NotRecorded`](dbos::sysdb::Error::NotRecorded) at
-/// the parent's step rather than an outcome the parent ends `ERROR` with.
+/// **A child start that fails permanently ends the parent `ERROR`** when the parent returns the
+/// failure: here a commit whose acknowledgement was lost.
 #[tokio::test]
-async fn a_child_start_that_fails_leaves_the_parent_pending() {
+async fn a_child_start_that_fails_ends_the_parent_with_the_failure() {
     use dbos::__test_hooks::{fail_once, points};
     use dbos::sysdb::{BackendError, BackendErrorKind};
 
@@ -2995,11 +2993,8 @@ async fn a_child_start_that_fails_leaves_the_parent_pending() {
     assert!(
         matches!(
             &failed,
-            Error::SystemDatabase(dbos::sysdb::Error::NotRecorded {
-                workflow_id,
-                step_id: Some(0),
-                ..
-            }) if *workflow_id == id
+            Error::SystemDatabase(dbos::sysdb::Error::Backend(BackendError { sqlstate, .. }))
+                if sqlstate.as_deref() == Some("40003")
         ),
         "{failed:?}"
     );
@@ -3010,17 +3005,16 @@ async fn a_child_start_that_fails_leaves_the_parent_pending() {
         .await
         .expect("read failed")
         .expect("the parent exists");
-    assert_eq!(row.status, WorkflowStatus::Pending);
+    assert_eq!(row.status, WorkflowStatus::Error);
 
     dbos.shutdown().await;
 }
 
-/// **An await whose poll fails permanently leaves the parent `PENDING`.** A handle on a workflow
-/// this process is not running polls its row; a permanent failure of that poll says nothing about
-/// the awaited workflow, so the parent gets [`NotRecorded`](dbos::sysdb::Error::NotRecorded) at
-/// its await, records nothing there, and is left for recovery.
+/// **An await whose poll fails permanently records nothing at the await**, and the parent that
+/// returns the failure ends `ERROR` with it. A handle on a workflow this process is not running
+/// polls its row.
 #[tokio::test]
-async fn an_await_whose_poll_fails_leaves_the_parent_pending() {
+async fn an_await_whose_poll_fails_ends_the_parent_with_the_failure() {
     use dbos::__test_hooks::{fail_once, points};
     use dbos::sysdb::{BackendError, BackendErrorKind};
 
@@ -3068,11 +3062,8 @@ async fn an_await_whose_poll_fails_leaves_the_parent_pending() {
     assert!(
         matches!(
             &failed,
-            Error::SystemDatabase(dbos::sysdb::Error::NotRecorded {
-                workflow_id,
-                step_id: Some(0),
-                ..
-            }) if *workflow_id == id
+            Error::SystemDatabase(dbos::sysdb::Error::Backend(BackendError { sqlstate, .. }))
+                if sqlstate.as_deref() == Some("57014")
         ),
         "{failed:?}"
     );
@@ -3083,7 +3074,7 @@ async fn an_await_whose_poll_fails_leaves_the_parent_pending() {
         .await
         .expect("read failed")
         .expect("the parent exists");
-    assert_eq!(row.status, WorkflowStatus::Pending);
+    assert_eq!(row.status, WorkflowStatus::Error);
     let steps = reader
         .list_workflow_steps(&id, true, None, None, None)
         .await
@@ -3093,13 +3084,11 @@ async fn an_await_whose_poll_fails_leaves_the_parent_pending() {
     dbos.shutdown().await;
 }
 
-/// **A child that cannot record its outcome leaves its parent `PENDING`, not failed.** The child's
-/// outcome write fails permanently and rolls back, so the child stays `PENDING`. The parent
-/// awaiting it in the same process gets [`NotRecorded`](dbos::sysdb::Error::NotRecorded)
-/// for the child's outcome, which says nothing about either workflow's result, and is left for
-/// recovery rather than ending `ERROR` with it.
+/// **A child that cannot record its outcome stays `PENDING`.** The child's outcome write fails
+/// permanently and rolls back. The parent awaiting it in the same process gets the write's
+/// failure, records nothing at its await, and ends `ERROR` with it.
 #[tokio::test]
-async fn a_child_that_cannot_record_its_outcome_leaves_its_parent_pending() {
+async fn a_child_that_cannot_record_its_outcome_fails_its_parent() {
     use dbos::__test_hooks::{fail_once, points};
     use dbos::sysdb::{BackendError, BackendErrorKind};
 
@@ -3142,24 +3131,32 @@ async fn a_child_that_cannot_record_its_outcome_leaves_its_parent_pending() {
     assert!(
         matches!(
             &failed,
-            Error::SystemDatabase(dbos::sysdb::Error::NotRecorded {
-                workflow_id,
-                step_id: None,
-                ..
-            }) if *workflow_id == child_id
+            Error::SystemDatabase(dbos::sysdb::Error::Backend(BackendError { sqlstate, .. }))
+                if sqlstate.as_deref() == Some("57014")
         ),
         "{failed:?}"
     );
 
     let reader = reader(&db).await;
-    for workflow in [&id, &child_id] {
+    for (workflow, status) in [
+        (&id, WorkflowStatus::Error),
+        (&child_id, WorkflowStatus::Pending),
+    ] {
         let row = reader
             .get_workflow(workflow)
             .await
             .expect("read failed")
             .expect("the workflow exists");
-        assert_eq!(row.status, WorkflowStatus::Pending, "{workflow}");
+        assert_eq!(row.status, status, "{workflow}");
     }
+    let steps = reader
+        .list_workflow_steps(&id, true, None, None, None)
+        .await
+        .expect("read failed");
+    assert!(
+        steps.iter().all(|step| step.error.is_none()),
+        "nothing recorded the child's failed write at the await: {steps:?}"
+    );
 
     dbos.shutdown().await;
 }

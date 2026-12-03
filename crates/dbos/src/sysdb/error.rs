@@ -142,27 +142,6 @@ pub enum Error {
         /// The workflow this execution no longer owns.
         workflow_id: String,
     },
-    /// A failure that could not be recorded: checking a step's record, writing it or committing it
-    /// failed, or writing a workflow's own outcome did.
-    ///
-    /// Carries a failure that a step would otherwise record as its answer: a permanent
-    /// [`Backend`](Self::Backend) failure, or a value that could not be read or encoded. It is not
-    /// the step's answer, because nothing recorded it, and a replay would run the step again rather
-    /// than give it back. A workflow that returns it stays `PENDING`, and a recovery runs it again
-    /// from its last recorded step.
-    ///
-    /// A connection loss or a conflict while recording is retried instead, and a signal about the
-    /// execution, such as [`WorkflowConflict`](Self::WorkflowConflict), is returned as it is. A
-    /// recorded step this build cannot decode is not this: it is the replay's answer,
-    /// [`Malformed`](Self::Malformed) or [`UnknownSerialization`](Self::UnknownSerialization).
-    NotRecorded {
-        /// The workflow whose step it is.
-        workflow_id: String,
-        /// The step that could not be recorded, or `None` for the workflow's own outcome.
-        step_id: Option<i32>,
-        /// What the system database said.
-        error: Box<Error>,
-    },
     /// A workflow has no step to fork from.
     ///
     /// It exists, but nothing is recorded at the point asked for: no steps at all, or none under
@@ -303,22 +282,6 @@ impl std::fmt::Display for Error {
                     "workflow {workflow_id} is no longer owned by this execution"
                 )
             }
-            Error::NotRecorded {
-                workflow_id,
-                step_id: Some(step_id),
-                error,
-            } => write!(
-                f,
-                "workflow {workflow_id} could not record step {step_id}: {error}"
-            ),
-            Error::NotRecorded {
-                workflow_id,
-                step_id: None,
-                error,
-            } => write!(
-                f,
-                "workflow {workflow_id} could not record its outcome: {error}"
-            ),
             Error::NoForkPoint {
                 workflow_ids,
                 step_name,
@@ -409,12 +372,14 @@ impl Error {
     ///   retries off gets the failure back, still unrecorded.
     /// - **Signals about the calling execution** — cancelled, no longer the workflow's owner, or
     ///   replaying code that has changed — which end the run rather than answer the call.
-    /// - **[`NotRecorded`](Error::NotRecorded)**, which says the record itself failed.
     ///
-    /// A workflow that returns a recorded failure ends with it as its outcome. One that returns a
-    /// connection loss, a conflict, a signal or [`NotRecorded`](Error::NotRecorded) is left for
-    /// recovery; one that returns code that no longer matches its history ends `ERROR`. See
-    /// `crate::Error::control`.
+    /// A failure of the record itself — checking for it, encoding it, writing or committing it —
+    /// can't be recorded either, whatever its kind. It reaches the caller as it is.
+    ///
+    /// A workflow that returns a failure this accepts ends with it as its outcome, whether a step
+    /// recorded it or the record itself failed with it. One that returns a connection loss, a
+    /// conflict or a signal is left for recovery; one that returns code that no longer matches its
+    /// history ends `ERROR`. See `crate::Error::control`.
     ///
     /// Exhaustive, so a new variant has to be placed on one side or the other.
     pub(crate) fn should_record(&self) -> bool {
@@ -423,8 +388,7 @@ impl Error {
             Error::WorkflowCancelled { .. }
             | Error::StepNondeterminism { .. }
             | Error::WorkflowConflict { .. }
-            | Error::UnexpectedStep { .. }
-            | Error::NotRecorded { .. } => false,
+            | Error::UnexpectedStep { .. } => false,
             Error::Malformed(_)
             | Error::UnknownSerialization { .. }
             | Error::ConflictingWorkflow { .. }
@@ -439,67 +403,6 @@ impl Error {
             | Error::NotRegistered { .. }
             | Error::RegisteredByAnother { .. } => true,
         }
-    }
-
-    /// This failure, met while recording a step or a workflow's outcome, as the caller should see
-    /// it.
-    ///
-    /// A permanent backend failure or a value this build cannot read becomes
-    /// [`NotRecorded`](Error::NotRecorded): a step would record either as its answer, but this one
-    /// says the record itself failed. Anything else is returned as it is: a connection loss or a
-    /// conflict for [`with_retry`](super::retry::with_retry) to retry, a signal about the
-    /// execution, or a typed refusal of the record, such as an invalid step name, which no recovery
-    /// would change.
-    ///
-    /// `step_id` is the step being recorded, or `None` for the workflow's own outcome.
-    ///
-    /// **When to apply it.** Only where both hold:
-    ///
-    /// - the call holds a step of its own: a workflow's, not a step body's, which the enclosing
-    ///   step records, and not a call that takes no step at all;
-    /// - the failure came from checking for, encoding, writing or committing that step's record,
-    ///   or from the work the record waits on, such as a poll.
-    ///
-    /// Never to the call's answer: a recorded step read back on replay, an unreadable one
-    /// included, or a failure the call records as its outcome.
-    ///
-    /// **Private to this layer**, so it is applied where those two facts are known: in the method
-    /// that takes the caller's step, which returns its failures already wrapped. A failure no such
-    /// method meets goes through
-    /// [`StepPosition::while_recording`](crate::checkpoint::StepPosition::while_recording)
-    /// instead.
-    pub(in crate::sysdb) fn while_recording(self, workflow_id: &str, step_id: Option<i32>) -> Self {
-        match self {
-            Error::Backend(BackendError {
-                kind: BackendErrorKind::Permanent,
-                ..
-            })
-            | Error::Malformed(_)
-            | Error::UnknownSerialization { .. } => Error::NotRecorded {
-                workflow_id: workflow_id.to_owned(),
-                step_id,
-                error: Box::new(self),
-            },
-            other => other,
-        }
-    }
-}
-
-impl crate::checkpoint::StepPosition<'_> {
-    /// `error`, met by the call at this step, as the caller should see it: see
-    /// [`Error::while_recording`].
-    ///
-    /// For a failure no system-database method holding the step meets, so none could wrap it:
-    ///
-    /// - **a read whose answer the caller records afterwards**, in a call of its own: the winner of
-    ///   a first-of wait, or the holder of a deduplication key a child start joins. The read takes
-    ///   no step, since it writes none;
-    /// - **a parent's await of a child running in this process**, whose failure comes from the
-    ///   child's own execution rather than from a system-database call.
-    ///
-    /// Every other call's failures are wrapped by the system-database method that writes its step.
-    pub(crate) fn while_recording(self, error: Error) -> Error {
-        error.while_recording(self.workflow_id, Some(self.step_id))
     }
 }
 
@@ -637,59 +540,5 @@ mod tests {
             }
             .should_record()
         );
-        assert!(
-            !backend(BackendErrorKind::Permanent)
-                .while_recording("wf", Some(0))
-                .should_record()
-        );
-    }
-
-    /// Only a permanent failure or an unreadable value becomes `NotRecorded`: a transient failure
-    /// stays one for the retry, a signal stays the signal, and a typed refusal stays the refusal.
-    #[test]
-    fn only_a_recordable_failure_becomes_not_recorded() {
-        assert_eq!(
-            backend(BackendErrorKind::Permanent).while_recording("wf", Some(3)),
-            Error::NotRecorded {
-                workflow_id: "wf".to_owned(),
-                step_id: Some(3),
-                error: Box::new(backend(BackendErrorKind::Permanent)),
-            }
-        );
-        assert!(matches!(
-            Error::Malformed("unreadable".to_owned()).while_recording("wf", Some(3)),
-            Error::NotRecorded { .. }
-        ));
-        assert!(matches!(
-            Error::UnknownSerialization {
-                name: "pickle".to_owned(),
-            }
-            .while_recording("wf", Some(3)),
-            Error::NotRecorded { .. }
-        ));
-        // The workflow's own outcome has no step, and says so.
-        assert_eq!(
-            backend(BackendErrorKind::Permanent)
-                .while_recording("wf", None)
-                .to_string(),
-            "workflow wf could not record its outcome: system database error: boom"
-        );
-        for kept in [
-            backend(BackendErrorKind::Connection),
-            backend(BackendErrorKind::Conflict),
-            Error::WorkflowConflict {
-                workflow_id: "wf".to_owned(),
-            },
-            Error::StepNondeterminism {
-                workflow_id: "wf".to_owned(),
-                step_id: 3,
-            },
-            Error::InvalidInput {
-                field: "step_name".into(),
-                detail: "must not be empty".to_owned(),
-            },
-        ] {
-            assert_eq!(kept.clone().while_recording("wf", Some(3)), kept);
-        }
     }
 }

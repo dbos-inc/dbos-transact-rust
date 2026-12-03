@@ -98,9 +98,9 @@ pub struct StepOptions<E = EngineOnly> {
     /// **It is evaluated before the backoff sleep**, so declining an error costs no wait: waiting
     /// to find out whether to wait helps nobody.
     ///
-    /// **A control signal never reaches it.** Cancellation, shutdown, a transient system-database
-    /// failure — a lost connection or a conflict — and a failure that could not be recorded end the
-    /// step before the policy is consulted, so a predicate cannot elect to retry against a database
+    /// **A control signal never reaches it.** Cancellation, shutdown and a transient
+    /// system-database failure — a lost connection or a conflict — end the step before the policy
+    /// is consulted, so a predicate cannot elect to retry against a database
     /// that is down, and does not need an arm for a case it will never see. Use
     /// [`should_retry`](Self::should_retry) rather than writing the `Arc` by hand.
     pub should_retry: Option<ShouldRetry<E>>,
@@ -312,16 +312,15 @@ where
 /// sees one outcome, and the intermediate failures live only in logs and spans. That is why
 /// `operation_outputs` has no attempt column.
 ///
-/// **A control signal is never retried.** Cancellation, shutdown, a transient system-database
-/// failure — a lost connection or a conflict — and a failure that could not be recorded end the
-/// step immediately with nothing recorded, so the workflow stays `PENDING` and is recovered — a
-/// database blip is not evidence that the body is wrong, and retrying against a database that is
+/// **A control signal is never retried.** Cancellation, shutdown and a transient system-database
+/// failure — a lost connection or a conflict — end the step immediately with nothing recorded, so
+/// the workflow stays `PENDING` and is recovered — a database blip is not evidence that the body is wrong, and retrying against a database that is
 /// down would burn the whole policy before the first useful attempt. Any other system-database
 /// failure is the step's own error.
 ///
-/// **A step whose record cannot be written fails without an outcome.** When the result cannot be
-/// recorded after the body ran, the step returns [`NotRecorded`](crate::sysdb::Error::NotRecorded),
-/// a control signal, so the workflow stays `PENDING` and a recovery runs the step again.
+/// **A step whose record cannot be written fails with the record's failure.** When the result
+/// cannot be recorded after the body ran, the step returns what the system database said, and
+/// nothing is recorded at its position.
 ///
 /// The recorded `started_at` covers the **whole sequence**, from before the recorded-result check
 /// to after the final attempt, rather than the last attempt alone.
@@ -978,13 +977,12 @@ mod tests {
         dbos.shutdown().await;
     }
 
-    /// **A step whose checkpoint cannot be written fails with a signal, not an outcome.** The body
-    /// ran, but nothing it can rely on says what it returned, so the workflow is left `PENDING`
-    /// for a recovery rather than ending with a failure of the database's.
+    /// **A step whose checkpoint cannot be written fails with the database's failure.** It is an
+    /// outcome, not a signal: a workflow that returns it ends with it.
     ///
     /// The failure is injected after the record's commit, as an ambiguous commit would arrive.
     #[tokio::test]
-    async fn a_step_whose_record_fails_returns_not_recorded() {
+    async fn a_step_whose_record_fails_returns_the_failure() {
         use crate::sysdb::{BackendError, BackendErrorKind};
         use crate::test_hooks::{fail_once, points};
 
@@ -1010,26 +1008,23 @@ mod tests {
         assert!(
             matches!(
                 &failed,
-                Error::SystemDatabase(crate::sysdb::Error::NotRecorded {
-                    workflow_id,
-                    step_id: Some(_),
-                    ..
-                }) if *workflow_id == id
+                Error::SystemDatabase(crate::sysdb::Error::Backend(BackendError { sqlstate, .. }))
+                    if sqlstate.as_deref() == Some("40003")
             ),
             "{failed:?}"
         );
         assert!(
-            failed.control().is_some(),
-            "a failure that could not be recorded leaves the workflow for recovery"
+            failed.control().is_none(),
+            "a permanent failure of the record ends the workflow that returns it"
         );
 
         dbos.shutdown().await;
     }
 
-    /// **A step whose check fails runs nothing and fails with a signal**, as one whose record
-    /// fails does.
+    /// **A step whose check fails runs nothing** and fails with the check's failure, as one whose
+    /// record fails does.
     #[tokio::test]
-    async fn a_step_whose_check_fails_runs_nothing_and_returns_not_recorded() {
+    async fn a_step_whose_check_fails_runs_nothing_and_returns_the_failure() {
         use crate::sysdb::{BackendError, BackendErrorKind};
         use crate::test_hooks::{fail_once, points};
 
@@ -1066,11 +1061,12 @@ mod tests {
         assert!(
             matches!(
                 &failed,
-                Error::SystemDatabase(crate::sysdb::Error::NotRecorded { .. })
+                Error::SystemDatabase(crate::sysdb::Error::Backend(BackendError { sqlstate, .. }))
+                    if sqlstate.as_deref() == Some("55P03")
             ),
             "{failed:?}"
         );
-        assert!(failed.control().is_some());
+        assert!(failed.control().is_none());
         assert_eq!(ran.load(std::sync::atomic::Ordering::SeqCst), 0);
         assert!(steps(&dbos, &id).await.is_empty());
 

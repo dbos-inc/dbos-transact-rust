@@ -124,19 +124,6 @@ use types::{
 /// under — because there the caller is optional and a wrapped `Option` is what reads. It is named
 /// for its one method rather than for blocking in general: `recv` blocks too and takes plain
 /// parameters, because its caller is required and its two step ids are not optional together.
-///
-/// **A method that takes its caller's step writes at that step, and returns the step's failures
-/// already wrapped.** A failure to check for, encode, write or commit the step's record, or of the
-/// work the record waits on, comes back as [`Error::NotRecorded`] at that step; a connection loss,
-/// a conflict, a signal about the execution or a typed refusal comes back as it is. A recorded
-/// step read back on replay, an unreadable one included, is the call's answer and is not wrapped,
-/// nor is a failure the call records as its outcome. So a caller of such a method only maps the
-/// error into its own type, and never decides whether the step was recorded.
-///
-/// A method that takes no step writes none, even when its answer is what the caller goes on to
-/// record, as [`await_first_workflow_id`](Self::await_first_workflow_id)'s winner is. A failure
-/// of such a read comes back as it is, and a caller that records the answer afterwards treats a
-/// permanent one as its step not recorded.
 #[async_trait]
 pub trait SystemDatabase: Send + Sync {
     /// Records a workflow, or finds the row already under that id.
@@ -180,7 +167,7 @@ pub trait SystemDatabase: Send + Sync {
     /// again, which another workflow's row may since let through. Which refusals, and the one a
     /// caller that joins a key's holder keeps unrecorded, are
     /// [`InitWorkflowCaller`]'s to say. A failure to record the refusal comes back instead, as
-    /// [`Error::NotRecorded`] or a signal, as does any other failure of the start.
+    /// does any other failure of the start.
     ///
     /// This is the shape [`fork_workflows`](Self::fork_workflows) and the management calls already
     /// use — the checkpoint committing with the operation it records — reaching the one operation
@@ -913,9 +900,6 @@ pub trait SystemDatabase: Send + Sync {
     /// [`get_event`](Self::get_event)'s; what differs is that the message is consumed and recorded
     /// in one transaction, since a message taken but not recorded would be lost outright rather
     /// than merely re-read.
-    ///
-    /// A failure to look for either record, to take or to record is [`Error::NotRecorded`] at its
-    /// step. A recorded deadline this build cannot read back is not: it is that step's answer.
     async fn recv(
         &self,
         workflow_id: &str,
@@ -1122,9 +1106,6 @@ pub trait SystemDatabase: Send + Sync {
     /// itself recorded, as the step's error in the caller's codec. Whether the wake time fits
     /// depends on the clock, so neither outcome is decided again: a replay gets back the wake
     /// time or the refusal the first run recorded, whatever its own clock would say.
-    ///
-    /// A failure to look for the record or to write it is [`Error::NotRecorded`]. A recorded sleep
-    /// this build cannot read back is not: it is the call's answer, as any recorded step's is.
     async fn record_sleep(
         &self,
         caller: StepCaller<'_>,
@@ -1192,10 +1173,6 @@ pub trait SystemDatabase: Send + Sync {
     /// one [`await_workflow_result`](Self::await_workflow_result) waits under, and for the same
     /// reason. The step record is not a poll and does not run under it: it happens once, after the
     /// waiting is over.
-    ///
-    /// Inside a workflow, a failure to look for either record, to look for the value or to record
-    /// it is [`Error::NotRecorded`] at its step. A recorded deadline this build cannot read back is
-    /// not: it is that step's answer. Outside one, a failure is returned as it is.
     async fn get_event(
         &self,
         workflow_id: &str,
