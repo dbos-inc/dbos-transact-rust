@@ -827,7 +827,7 @@ pub trait SystemDatabase: Send + Sync {
         &self,
         message: &Message<'_>,
         serialization: Option<&str>,
-        caller: Option<(&str, i32)>,
+        caller: Option<StepCaller<'_>>,
         send_to_forks: bool,
         owner: Option<WorkflowOwner<'_>>,
     ) -> Result<(), Error>;
@@ -838,7 +838,8 @@ pub trait SystemDatabase: Send + Sync {
     /// included — see [`send_message`](Self::send_message) for why the name is the method rather
     /// than the count.
     ///
-    /// `caller` is the sending workflow and the step id to record against.
+    /// `caller` is the sending workflow and the step to record against, with the codec a refusal
+    /// is recorded in.
     ///
     /// **Two independent kinds of idempotency, for two different callers.** `caller` makes a
     /// whole batch idempotent for a *workflow*: a replay finds the step recorded and sends
@@ -852,12 +853,15 @@ pub trait SystemDatabase: Send + Sync {
     /// cannot be made stale by a fork created while the send is in flight.
     ///
     /// Fails with [`Error::NonExistentWorkflow`] if a destination does not exist — the foreign
-    /// key catches it, so a message can never be left addressed to nothing.
+    /// key catches it, so a message can never be left addressed to nothing. **That refusal is the
+    /// send's answer**: with a `caller`, it is recorded at the caller's step, in a write of its own
+    /// after the refused insert rolls back, so a replay returns it rather than sending again to a
+    /// destination that may exist by then. A failure to record it comes back instead.
     async fn send_messages(
         &self,
         messages: &[Message<'_>],
         serialization: Option<&str>,
-        caller: Option<(&str, i32)>,
+        caller: Option<StepCaller<'_>>,
         send_to_forks: bool,
         owner: Option<WorkflowOwner<'_>>,
     ) -> Result<(), Error>;

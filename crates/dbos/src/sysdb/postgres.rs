@@ -3667,8 +3667,9 @@ impl PostgresSystemDatabase {
 }
 
 impl PostgresSystemDatabase {
-    /// Records `error` as the outcome of `caller`'s step, encoded by its codec: a refused child
-    /// start's record, which goes in on its own since the insert that was refused wrote nothing.
+    /// Records `error` as the outcome of `caller`'s step, encoded by its codec: the record of a
+    /// refused child start or a send to a missing workflow, which goes in on its own since the
+    /// insert that was refused wrote nothing.
     ///
     /// Through [`record_step`](SystemDatabase::record_step), so the write is retried, holds the
     /// owner check, and recognises its own earlier attempt by `timing`'s completion. A failure to
@@ -5851,7 +5852,7 @@ impl SystemDatabase for PostgresSystemDatabase {
         &self,
         message: &Message<'_>,
         serialization: Option<&str>,
-        caller: Option<(&str, i32)>,
+        caller: Option<StepCaller<'_>>,
         send_to_forks: bool,
         owner: Option<WorkflowOwner<'_>>,
     ) -> Result<(), Error> {
@@ -5871,7 +5872,7 @@ impl SystemDatabase for PostgresSystemDatabase {
         &self,
         messages: &[Message<'_>],
         serialization: Option<&str>,
-        caller: Option<(&str, i32)>,
+        caller: Option<StepCaller<'_>>,
         send_to_forks: bool,
         owner: Option<WorkflowOwner<'_>>,
     ) -> Result<(), Error> {
@@ -9265,7 +9266,7 @@ impl PostgresSystemDatabase {
         &self,
         messages: &[Message<'_>],
         serialization: Option<&str>,
-        caller: Option<(&str, i32)>,
+        caller: Option<StepCaller<'_>>,
         step_name: &'static str,
         send_to_forks: bool,
         owner: Option<WorkflowOwner<'_>>,
@@ -9325,7 +9326,9 @@ impl PostgresSystemDatabase {
         let pool = &self.pool;
         let fallback_ids = &fallback_ids;
 
-        with_retry(&self.retry, "send_messages", move || async move {
+        // `Ok` is the send's answer: delivered, or a replay's, which may be a recorded refusal. `Err`
+        // is a failure of this attempt.
+        let failed = match with_retry(&self.retry, "send_messages", move || async move {
             let mut tx = pool.begin().await?;
             // The sending execution, from a workflow or from inside one of its steps, must still
             // own its workflow; a refusal rolls the delivery back.
@@ -9333,20 +9336,25 @@ impl PostgresSystemDatabase {
                 self.check_owner_on(&mut tx, owner).await?;
             }
 
-            // A replay must not send again — and must not be told it failed either.
-            if let Some((workflow_id, step_id)) = caller
-                && self
-                    .check_step_on(&mut tx, workflow_id, step_id, step_name)
+            // A replay must not send again. A recorded refusal is returned again; anything else
+            // recorded is the send having happened.
+            if let Some(caller) = caller
+                && let Some(step) = self
+                    .check_step_on(&mut tx, caller.workflow_id, caller.step_id, step_name)
                     .await?
-                    .is_some()
             {
                 tracing::debug!(
-                    workflow_id,
-                    step_id,
+                    workflow_id = caller.workflow_id,
+                    step_id = caller.step_id,
                     count = messages.len(),
                     "replaying send"
                 );
-                return Ok(());
+                return Ok(match step.error.as_deref() {
+                    Some(recorded) => Err(decode_step_value(
+                        &step, recorded, caller, step_name, "an error",
+                    )?),
+                    None => Ok(()),
+                });
             }
 
             // Inside the transaction, so the recipient set cannot go stale before the insert.
@@ -9441,11 +9449,11 @@ impl PostgresSystemDatabase {
 
             // Recorded last and in the same transaction: a step committed without its messages
             // would make a replay skip a send that never happened.
-            if let Some((workflow_id, step_id)) = caller {
+            if let Some(caller) = caller {
                 self.record_step_on(
                     &mut tx,
-                    workflow_id,
-                    step_id,
+                    caller.workflow_id,
+                    caller.step_id,
                     step_name,
                     Outcome::Output(None),
                     None,
@@ -9456,9 +9464,35 @@ impl PostgresSystemDatabase {
             }
 
             tx.commit().await?;
-            Ok(())
+            Ok(Ok(()))
         })
         .await
+        {
+            Ok(answer) => return answer,
+            Err(failed) => failed,
+        };
+
+        // **A destination that does not exist is the send's answer**, recorded at the caller's
+        // step so a replay gets it too. The insert that found it rolled back, so the record goes
+        // in on its own.
+        let (Some(caller), refused @ Error::NonExistentWorkflow { .. }) = (caller, &failed) else {
+            return Err(failed);
+        };
+        // Read once, outside the retry inside the record, so a retried write carries the same
+        // completion time and is recognised as this call's own.
+        let timing = StepTiming {
+            started_at: timing.started_at,
+            completed_at: Timestamp::now(),
+        };
+        self.record_step_error(caller, step_name, refused, timing)
+            .await?;
+        tracing::debug!(
+            workflow_id = caller.workflow_id,
+            step_id = caller.step_id,
+            %refused,
+            "the send was refused; the replay returns the same refusal"
+        );
+        Err(failed)
     }
 }
 

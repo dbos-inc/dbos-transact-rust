@@ -8,8 +8,8 @@ use dbos::sysdb::types::{
     InitWorkflowCaller, Message, NewQueue, NewSchedule, NewWorkflow, OnExistingQueue, Outcome,
     OutcomeWrite, PollingConcurrency, QualifiedWorkflowName, QueueRecord, QueueUpdate, RateLimit,
     RenameBatching, RenameFrom, RewindOptions, ScheduleFilter, ScheduleStatus, ScheduleUpdate,
-    StepCodec, StepTiming, Timestamp, WorkflowDelay, WorkflowFilter, WorkflowIdReusePolicy,
-    WorkflowRecord, WorkflowStatus, WrittenBy,
+    StepCaller, StepCodec, StepTiming, Timestamp, WorkflowDelay, WorkflowFilter,
+    WorkflowIdReusePolicy, WorkflowRecord, WorkflowStatus, WrittenBy,
 };
 use dbos::sysdb::{
     BackendError, BackendErrorKind, DEFAULT_SCHEMA, Error, INTERNAL_QUEUE,
@@ -27,6 +27,18 @@ fn workflow(id: &str) -> NewWorkflow<'_> {
         executor_id: Some("local"),
         application_version: Some("v1"),
         ..NewWorkflow::new(id)
+    }
+}
+
+/// A send's caller at `step_id` of `workflow_id`. The send checks ownership against the `owner` it
+/// is given; only the record of a refusal presents this token, so the tests that need one build
+/// the caller themselves.
+fn sender(workflow_id: &str, step_id: i32) -> StepCaller<'_> {
+    StepCaller {
+        workflow_id,
+        step_id,
+        codec: &support::TestCodec,
+        owner_xid: "",
     }
 }
 
@@ -9068,7 +9080,7 @@ async fn a_replayed_send_does_not_send_again() {
             .unwrap();
     }
 
-    let caller = ("wf-sender", 0);
+    let caller = sender("wf-sender", 0);
     let message = Message {
         destination_id: "wf-receiver",
         topic: None,
@@ -9144,6 +9156,78 @@ async fn sending_to_a_missing_workflow_is_refused() {
             .unwrap()
             .is_empty(),
         "the deliverable message must not have been delivered either"
+    );
+}
+
+/// **A send from a workflow to a missing workflow records the refusal at its step**, so a replay
+/// returns it rather than sending again, even once the destination exists.
+#[tokio::test]
+async fn a_refused_send_is_recorded_and_replayed() {
+    let (sys, _db) = sysdb().await;
+    sys.init_workflow(
+        &workflow("wf-sender"),
+        None,
+        WorkflowIdReusePolicy::ReturnExisting,
+    )
+    .await
+    .unwrap();
+    let owner = owner_token(&sys, "wf-sender").await;
+    let caller = StepCaller {
+        workflow_id: "wf-sender",
+        step_id: 0,
+        codec: &support::TestCodec,
+        owner_xid: &owner,
+    };
+    let message = Message {
+        destination_id: "wf-later",
+        topic: None,
+        message: "\"hello\"",
+        idempotency_key: None,
+    };
+
+    let refused = sys
+        .send_message(&message, None, Some(caller), false, None)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&refused, Error::NonExistentWorkflow { workflow_ids } if workflow_ids == &["wf-later"]),
+        "{refused:?}"
+    );
+    let step = sys
+        .check_step("wf-sender", 0, "DBOS.send")
+        .await
+        .unwrap()
+        .expect("the refusal is recorded at the sender's step");
+    let recorded: Error = serde_json::from_value(
+        support::TestCodec
+            .decode(
+                step.error.as_deref().expect("an error is recorded"),
+                step.serialization.as_deref(),
+            )
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(recorded, refused, "the record reads back as the refusal");
+
+    // The destination exists now, but the replay returns the recorded refusal and sends nothing.
+    sys.init_workflow(
+        &workflow("wf-later"),
+        None,
+        WorkflowIdReusePolicy::ReturnExisting,
+    )
+    .await
+    .unwrap();
+    let replayed = sys
+        .send_message(&message, None, Some(caller), false, None)
+        .await
+        .unwrap_err();
+    assert_eq!(replayed, refused);
+    assert!(
+        sys.get_all_notifications("wf-later")
+            .await
+            .unwrap()
+            .is_empty(),
+        "the replay sent nothing"
     );
 }
 
@@ -9260,7 +9344,7 @@ async fn sending_no_messages_still_records_the_step() {
     .await
     .unwrap();
 
-    sys.send_messages(&[], None, Some(("wf-empty", 0)), false, None)
+    sys.send_messages(&[], None, Some(sender("wf-empty", 0)), false, None)
         .await
         .unwrap();
 
@@ -9274,7 +9358,7 @@ async fn sending_no_messages_still_records_the_step() {
     assert_eq!(steps[0].step_name, "DBOS.sendBulk");
 
     // And it replays: a second call finds the step and does not record a second one.
-    sys.send_messages(&[], None, Some(("wf-empty", 0)), false, None)
+    sys.send_messages(&[], None, Some(sender("wf-empty", 0)), false, None)
         .await
         .unwrap();
     assert_eq!(
@@ -9317,17 +9401,23 @@ async fn the_recorded_step_name_follows_the_surface_not_the_size() {
         idempotency_key: None,
     };
 
-    sys.send_message(&to("wf-a"), None, Some(("wf-namer", 0)), false, None)
+    sys.send_message(&to("wf-a"), None, Some(sender("wf-namer", 0)), false, None)
         .await
         .unwrap();
     // One message, but reached through the batch API.
-    sys.send_messages(&[to("wf-b")], None, Some(("wf-namer", 1)), false, None)
-        .await
-        .unwrap();
+    sys.send_messages(
+        &[to("wf-b")],
+        None,
+        Some(sender("wf-namer", 1)),
+        false,
+        None,
+    )
+    .await
+    .unwrap();
     sys.send_messages(
         &[to("wf-a"), to("wf-b")],
         None,
-        Some(("wf-namer", 2)),
+        Some(sender("wf-namer", 2)),
         false,
         None,
     )
@@ -9413,16 +9503,22 @@ async fn a_replay_that_changed_its_send_surface_is_refused() {
     };
 
     // The original run sends one message, recording `DBOS.send`.
-    sys.send_message(&to("wf-x"), None, Some(("wf-varying", 0)), false, None)
-        .await
-        .unwrap();
+    sys.send_message(
+        &to("wf-x"),
+        None,
+        Some(sender("wf-varying", 0)),
+        false,
+        None,
+    )
+    .await
+    .unwrap();
 
     // The replay sends two, which would record `DBOS.sendBulk` at the same step id.
     let result = sys
         .send_messages(
             &[to("wf-x"), to("wf-y")],
             None,
-            Some(("wf-varying", 0)),
+            Some(sender("wf-varying", 0)),
             false,
             None,
         )
@@ -17068,7 +17164,7 @@ async fn a_stale_execution_writes_nothing() {
         sys.send_message(
             &message,
             Some(PORTABLE_JSON),
-            Some((id, 4)),
+            Some(sender(id, 4)),
             false,
             stale_owner
         )
@@ -17671,7 +17767,7 @@ async fn a_send_from_a_workflow_wakes_once() {
     .unwrap();
     suspend(&sys, &db, "wf-waiting", "approvals", LATER).await;
 
-    let caller = Some(("wf-sender", 1));
+    let caller = Some(sender("wf-sender", 1));
     sys.send_message(
         &approval("wf-waiting"),
         Some(PORTABLE_JSON),
