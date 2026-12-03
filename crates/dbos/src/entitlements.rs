@@ -30,6 +30,8 @@ pub(crate) struct Feature {
 
 /// The entitlement route, beside the Conductor's websocket route.
 const ENTITLEMENTS_PATH: &str = "/v2/entitlements";
+/// How long the whole exchange may take, body included.
+const TIMEOUT: Duration = Duration::from_secs(10);
 /// The hosted Conductor's entitlement route, which identifies it however its URL is written.
 const HOSTED_ROUTE: &str = "https://cloud.dbos.dev/conductor/v2/entitlements";
 const KEY_HINT: &str = "Set `transact_enterprise_key` or `conductor_key` in the Config.";
@@ -109,6 +111,27 @@ async fn check(
              character other than printable ASCII."
         )));
     }
+    let mut headers = vec![
+        RequestHeader {
+            name: "User-Agent",
+            value: format!("dbos-transact-rust/{}", env!("CARGO_PKG_VERSION")),
+        },
+        RequestHeader {
+            name: "Accept",
+            value: "application/json".to_owned(),
+        },
+    ];
+    if let Some(key) = key {
+        headers.push(RequestHeader {
+            name: "Authorization",
+            value: format!("Bearer {key}"),
+        });
+    }
+    let request = EntitlementRequest {
+        url: url.clone(),
+        headers,
+        timeout: TIMEOUT,
+    };
 
 /// The entitlement route of the Conductor at `conductor_url`, over HTTP(S), or why the URL cannot
 /// be used, in words that never quote it.
@@ -786,5 +809,27 @@ mod tests {
             enabled_features(&Config::new("app", "postgres://localhost/app")),
             Vec::<Feature>::new()
         );
+    }
+
+    #[tokio::test]
+    async fn the_request_names_the_sdk() {
+        let http = Fake::entitled();
+        self_hosted(Some("enterprise-key"), &http).await.unwrap();
+        let [request] = http.asked().try_into().expect("one request");
+        assert_eq!(
+            header(&request, "User-Agent"),
+            Some(format!("dbos-transact-rust/{}", env!("CARGO_PKG_VERSION")))
+        );
+        assert_eq!(
+            header(&request, "Accept").as_deref(),
+            Some("application/json")
+        );
+        assert_eq!(
+            header(&request, "Authorization").as_deref(),
+            Some("Bearer enterprise-key")
+        );
+        assert_eq!(request.headers.len(), 3, "{request:?}");
+        // One deadline over the whole exchange.
+        assert_eq!(request.timeout, Duration::from_secs(10));
     }
 }
