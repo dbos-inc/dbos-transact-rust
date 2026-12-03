@@ -464,8 +464,8 @@ impl Error {
     /// included, or a failure the call records as its outcome.
     ///
     /// **Private to this layer**, so it is applied where those two facts are known: in the method
-    /// that takes the caller's step, which returns its failures already wrapped. The one step
-    /// whose failure no method meets, a parent's await of a child in this process, goes through
+    /// that takes the caller's step, which returns its failures already wrapped. A failure no such
+    /// method meets goes through
     /// [`StepPosition::while_recording`](crate::checkpoint::StepPosition::while_recording)
     /// instead.
     pub(in crate::sysdb) fn while_recording(self, workflow_id: &str, step_id: Option<i32>) -> Self {
@@ -489,11 +489,15 @@ impl crate::checkpoint::StepPosition<'_> {
     /// `error`, met by the call at this step, as the caller should see it: see
     /// [`Error::while_recording`].
     ///
-    /// For the one step whose failure no system-database method meets, so none could wrap it: a
-    /// parent's await of a child running in this process, whose failure comes from the child's
-    /// own execution rather than from a call holding the parent's step.
+    /// For a failure no system-database method holding the step meets, so none could wrap it:
     ///
-    /// Every other call's failures are wrapped by the system-database method that holds its step.
+    /// - **a read whose answer the caller records afterwards**, in a call of its own: the winner of
+    ///   a first-of wait, or the holder of a deduplication key a child start joins. The read takes
+    ///   no step, since it writes none;
+    /// - **a parent's await of a child running in this process**, whose failure comes from the
+    ///   child's own execution rather than from a system-database call.
+    ///
+    /// Every other call's failures are wrapped by the system-database method that writes its step.
     pub(crate) fn while_recording(self, error: Error) -> Error {
         error.while_recording(self.workflow_id, Some(self.step_id))
     }

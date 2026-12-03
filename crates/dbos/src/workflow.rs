@@ -11,7 +11,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use tracing::Instrument;
 
-use crate::checkpoint::{PendingStep, StepPlacement};
+use crate::checkpoint::{PendingStep, StepPlacement, StepPosition};
 use crate::context::Ctx;
 use crate::db_connection::DbConnection;
 use crate::error::{DurableError, EncodedError, Error, Failure, Result, refusal_detail};
@@ -898,14 +898,20 @@ pub(crate) async fn init_or_join(
             }) if policy == DuplicationPolicy::ReturnExisting => {
                 match db_conn
                     .sysdb()
-                    .get_deduplication_key_holder(
-                        &queue_name,
-                        &deduplication_id,
-                        caller.map(|caller| (caller.parent_workflow_id, caller.step_id)),
-                    )
+                    .get_deduplication_key_holder(&queue_name, &deduplication_id)
                     .await
-                    .map_err(Error::from_sysdb)?
-                {
+                    // The holder is what the parent records at the start's step, below this call,
+                    // so a failure of the read is that step not recorded.
+                    .map_err(|error| {
+                        Error::from_sysdb(match caller {
+                            Some(caller) => StepPosition {
+                                workflow_id: caller.parent_workflow_id,
+                                step_id: caller.step_id,
+                            }
+                            .while_recording(error),
+                            None => error,
+                        })
+                    })? {
                     Some(holder) => {
                         tracing::debug!(
                             workflow_id = holder,
@@ -1574,8 +1580,8 @@ pub(crate) async fn create<R, E>(
             });
         }
         // Anything else is returned as it is. A failure to write the child and the parent's record
-        // of it, or to read a key's holder, already came back from the system database as
-        // `NotRecorded` at the parent's step.
+        // of it, or to read a key's holder, already came back from `init_or_join` as `NotRecorded`
+        // at the parent's step.
         Err(error) => return Err(error),
         // **The start records the workflow that was joined**, not the id this call derived,
         // so a replay of this position resolves to the same workflow instead of trying to

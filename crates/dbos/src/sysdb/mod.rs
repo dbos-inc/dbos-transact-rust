@@ -125,13 +125,18 @@ use types::{
 /// for its one method rather than for blocking in general: `recv` blocks too and takes plain
 /// parameters, because its caller is required and its two step ids are not optional together.
 ///
-/// **A method that takes its caller's step returns that step's failures already wrapped.** A
-/// failure to check for, encode, write or commit the step's record, or of the work the record
-/// waits on, comes back as [`Error::NotRecorded`] at that step; a connection loss, a conflict, a
-/// signal about the execution or a typed refusal comes back as it is. A recorded step read back on
-/// replay, an unreadable one included, is the call's answer and is not wrapped, nor is a failure
-/// the call records as its outcome. So a caller above this layer only maps the error into its own
-/// type, and never decides whether the step was recorded.
+/// **A method that takes its caller's step writes at that step, and returns the step's failures
+/// already wrapped.** A failure to check for, encode, write or commit the step's record, or of the
+/// work the record waits on, comes back as [`Error::NotRecorded`] at that step; a connection loss,
+/// a conflict, a signal about the execution or a typed refusal comes back as it is. A recorded
+/// step read back on replay, an unreadable one included, is the call's answer and is not wrapped,
+/// nor is a failure the call records as its outcome. So a caller of such a method only maps the
+/// error into its own type, and never decides whether the step was recorded.
+///
+/// A method that takes no step writes none, even when its answer is what the caller goes on to
+/// record, as [`await_first_workflow_id`](Self::await_first_workflow_id)'s winner is. A failure
+/// of such a read comes back as it is, and a caller that records the answer afterwards treats a
+/// permanent one as its step not recorded.
 #[async_trait]
 pub trait SystemDatabase: Send + Sync {
     /// Records a workflow, or finds the row already under that id.
@@ -374,14 +379,10 @@ pub trait SystemDatabase: Send + Sync {
     /// — a fan-out waiting on N workflows through N separate result waits is N queries per
     /// interval, where this is one whatever N is. That is the efficiency the call exists for as
     /// much as the semantics.
-    ///
-    /// `caller` is the workflow waiting and the step the wait is recorded at, if it is one: a
-    /// failure of the wait is then [`Error::NotRecorded`] at that step.
     async fn await_first_workflow_id(
         &self,
         workflow_ids: &[&str],
         poll_interval: Duration,
-        caller: Option<(&str, i32)>,
     ) -> Result<String, Error>;
 
     /// Waits until every one of these workflows is terminal.
@@ -1664,14 +1665,10 @@ pub trait SystemDatabase: Send + Sync {
     /// partial index makes `(queue_name, deduplication_id)` unique wherever the key is set, so at
     /// most one row can match. That the index is global rather than per-application is the same
     /// shared-database question queue names raise; it is not this method's to answer.
-    ///
-    /// `caller` is the workflow starting a child under the key and the step the start is recorded
-    /// at, if it is one: a failure of the read is then [`Error::NotRecorded`] at that step.
     async fn get_deduplication_key_holder(
         &self,
         queue_name: &str,
         deduplication_id: &str,
-        caller: Option<(&str, i32)>,
     ) -> Result<Option<String>, Error>;
 
     /// Removes a queue from the registry.

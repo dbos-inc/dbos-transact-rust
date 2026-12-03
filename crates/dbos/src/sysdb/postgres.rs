@@ -4842,7 +4842,6 @@ impl SystemDatabase for PostgresSystemDatabase {
         &self,
         workflow_ids: &[&str],
         poll_interval: Duration,
-        caller: Option<(&str, i32)>,
     ) -> Result<String, Error> {
         // Refused rather than parked forever: `= ANY('{}')` matches nothing, so an empty wait would
         // be a wait with no possible end.
@@ -4866,11 +4865,6 @@ impl SystemDatabase for PostgresSystemDatabase {
         let select = &select;
         let ids: Vec<String> = workflow_ids.iter().map(|id| (*id).to_owned()).collect();
         let ids = &ids;
-        // A failure of the wait, as a workflow caller sees it: its step not recorded.
-        let while_recording = |error: Error| match caller {
-            Some((workflow_id, step_id)) => error.while_recording(workflow_id, Some(step_id)),
-            None => error,
-        };
 
         loop {
             // Inside the loop, so a transient failure is retried by the policy and a lasting one
@@ -4889,13 +4883,10 @@ impl SystemDatabase for PostgresSystemDatabase {
                     .fetch_optional(pool)
                     .await?)
             })
-            .await
-            .map_err(while_recording)?;
+            .await?;
 
             if let Some(row) = row {
-                let winner: String = row
-                    .try_get("workflow_uuid")
-                    .map_err(|e| while_recording(e.into()))?;
+                let winner: String = row.try_get("workflow_uuid")?;
                 tracing::debug!(workflow_id = winner, "the first of the awaited set settled");
                 return Ok(winner);
             }
@@ -8388,7 +8379,6 @@ impl SystemDatabase for PostgresSystemDatabase {
         &self,
         queue_name: &str,
         deduplication_id: &str,
-        caller: Option<(&str, i32)>,
     ) -> Result<Option<String>, Error> {
         let workflow_table = self.tables.workflow_status.as_str();
         let pool = &self.pool;
@@ -8417,12 +8407,6 @@ impl SystemDatabase for PostgresSystemDatabase {
             },
         )
         .await
-        // The read decides what the parent records at the start's step, so a failure of it is
-        // that step not recorded.
-        .map_err(|error| match caller {
-            Some((workflow_id, step_id)) => error.while_recording(workflow_id, Some(step_id)),
-            None => error,
-        })
     }
 
     async fn get_queue(&self, name: &str) -> Result<Option<QueueRecord>, Error> {
