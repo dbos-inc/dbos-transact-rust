@@ -388,8 +388,8 @@ impl std::error::Error for Error {}
 impl Error {
     /// Whether a durable step records this failure as its outcome, so a replay gives it back.
     ///
-    /// Recorded: every failure but a connection loss or a conflict, so a replay takes the branch
-    /// the original run took rather than running the call again and perhaps taking another.
+    /// Recorded: every failure that is the call's answer, so a replay takes the branch the original
+    /// run took rather than running the call again and perhaps taking another.
     ///
     /// - **The typed refusals** — "already exists", "no such workflow", "nothing to fork from" —
     ///   where asking again in the same state gets the same reply.
@@ -411,8 +411,10 @@ impl Error {
     ///   replaying code that has changed — which end the run rather than answer the call.
     /// - **[`NotRecorded`](Error::NotRecorded)**, which says the record itself failed.
     ///
-    /// A workflow that returns a recorded failure ends with it as its outcome, and one that returns
-    /// an unrecorded one is left for recovery: see [`Error::control`](crate::Error).
+    /// A workflow that returns a recorded failure ends with it as its outcome. One that returns a
+    /// connection loss, a conflict, a signal or [`NotRecorded`](Error::NotRecorded) is left for
+    /// recovery; one that returns code that no longer matches its history ends `ERROR`. See
+    /// `crate::Error::control`.
     ///
     /// Exhaustive, so a new variant has to be placed on one side or the other.
     pub(crate) fn should_record(&self) -> bool {

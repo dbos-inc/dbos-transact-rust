@@ -489,6 +489,74 @@ async fn an_empty_first_wait_records_its_refusal() {
     dbos.shutdown().await;
 }
 
+/// **A first-wait whose poll fails permanently records nothing and leaves the workflow `PENDING`.**
+/// The failure says nothing about the awaited set, so it is
+/// [`NotRecorded`](dbos::sysdb::Error::NotRecorded) at the wait's step rather than an outcome the
+/// workflow ends `ERROR` with, and a recovery waits again.
+#[tokio::test]
+async fn a_first_wait_whose_poll_fails_leaves_the_workflow_pending() {
+    use dbos::__test_hooks::{fail_once, points};
+    use dbos::sysdb::{BackendError, BackendErrorKind};
+
+    let db = test_database().await;
+    let dbos = DBOS::new(config("wait-unrecorded-app", &db));
+    // Never started, so only the injected failure ends the wait.
+    let awaited = format!("never-started-{}", uuid::Uuid::new_v4());
+    let wf = dbos
+        .register_workflow("wf", {
+            let awaited = awaited.clone();
+            move |()| {
+                let awaited = awaited.clone();
+                async move { dbos::select_workflow::<Error>(&[awaited.as_str()]).await }
+            }
+        })
+        .expect("registration failed");
+    dbos.launch().await.expect("launch failed");
+    let failing = fail_once(
+        points::AWAIT_FIRST_WORKFLOW,
+        &awaited,
+        dbos::sysdb::Error::Backend(BackendError {
+            message: "injected: canceling statement due to statement timeout".to_owned(),
+            sqlstate: Some("57014".to_owned()),
+            kind: BackendErrorKind::Permanent,
+        }),
+    );
+
+    let handle = wf.start(()).await.expect("start failed");
+    let id = handle.workflow_id().to_owned();
+    let failed = tokio::time::timeout(DEADLINE, handle.result())
+        .await
+        .expect("the workflow never answered")
+        .unwrap_err();
+    assert_eq!(failing.fired(), 1);
+    assert!(
+        matches!(
+            &failed,
+            Error::SystemDatabase(dbos::sysdb::Error::NotRecorded {
+                workflow_id,
+                step_id: Some(0),
+                ..
+            }) if *workflow_id == id
+        ),
+        "{failed:?}"
+    );
+
+    let reader = reader(&db).await;
+    let row = reader
+        .get_workflow(&id)
+        .await
+        .expect("read failed")
+        .expect("the workflow exists");
+    assert_eq!(row.status, WorkflowStatus::Pending);
+    let steps = reader
+        .list_workflow_steps(&id, true, None, None, None)
+        .await
+        .expect("read failed");
+    assert!(steps.is_empty(), "{steps:?}");
+
+    dbos.shutdown().await;
+}
+
 /// A repeated id is accepted by both waits, and answers with the id it names.
 ///
 /// Refusing it would only make sense for a wait that returned the winning *handle* and keyed a map

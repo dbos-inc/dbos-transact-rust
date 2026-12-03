@@ -769,19 +769,26 @@ impl<E> Error<E> {
         }
     }
 
-    /// Whether this is code that no longer matches the workflow's history: a recovery reaching a
+    /// Whether this is code that no longer matches a workflow's history: a recovery reaching a
     /// different step than the one recorded, or an execution recording a step twice.
     ///
     /// Not a control signal — a workflow that returns it ends `ERROR` — but not a call's answer
-    /// either, so nothing records it at the step, and a race does not take it as its decision.
+    /// either, so the step it arose at does not record it. Another workflow's, read back from its
+    /// recorded outcome, is that workflow's outcome, and the caller's answer like any other.
     pub(crate) fn is_nondeterminism(&self) -> bool {
-        matches!(
-            self,
+        self.nondeterministic_workflow().is_some()
+    }
+
+    /// The workflow whose code no longer matches its history, if that is what this is: see
+    /// [`is_nondeterminism`](Self::is_nondeterminism).
+    pub(crate) fn nondeterministic_workflow(&self) -> Option<&str> {
+        match self {
             Error::SystemDatabase(
-                crate::sysdb::Error::UnexpectedStep { .. }
-                    | crate::sysdb::Error::StepNondeterminism { .. }
-            )
-        )
+                crate::sysdb::Error::UnexpectedStep { workflow_id, .. }
+                | crate::sysdb::Error::StepNondeterminism { workflow_id, .. },
+            ) => Some(workflow_id),
+            _ => None,
+        }
     }
 
     /// The control signal this failure is, if it is one.
@@ -803,9 +810,11 @@ impl<E> Error<E> {
             }),
             // Code that no longer matches the workflow's history: a recovery reached a different
             // step than the one recorded, or this execution recorded a step twice. Never recorded
-            // at the step, since it is not the call's answer, but the workflow's outcome: every
-            // recovery under the same code would fail the same way. The workflow ends `ERROR`, as
-            // `PatchNondeterminism` ends it, and a rewind or a fork runs it again.
+            // at the step it arose at, since it is not that call's answer, but the workflow's
+            // outcome: every recovery under the same code would fail the same way. The workflow
+            // ends `ERROR`, as `PatchNondeterminism` ends it, and a rewind or a fork runs it
+            // again. A child's, read back from its outcome, is a recorded answer and ends the
+            // workflow that returns it `ERROR` too.
             _ if self.is_nondeterminism() => None,
             // Every other system-database failure a step does not record: a connection loss or a
             // conflict, a failure that could not be recorded, and the signals about the execution,
@@ -1067,8 +1076,8 @@ mod tests {
     }
 
     /// What a step records is the call's answer, so a workflow returning it has failed with it,
-    /// as it has with code that no longer matches its history; a transient failure, a failed
-    /// checkpoint or a signal about the execution leaves the workflow for recovery.
+    /// as it has with code that no longer matches its history; a transient failure, a failure
+    /// that was not recorded or a signal about the execution leaves the workflow for recovery.
     #[test]
     fn a_recorded_failure_is_an_outcome_and_an_unrecorded_one_a_signal() {
         let permanent = || {

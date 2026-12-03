@@ -3207,6 +3207,10 @@ impl PostgresSystemDatabase {
     /// checkpoint — same step name, same recorded wake time, same replay — differing in the
     /// `completed_at` it is stamped with, and [`SleepKind`] says why that is a distinction worth
     /// making.
+    ///
+    /// A failure to check for the record or to write it comes back as
+    /// [`NotRecorded`](Error::NotRecorded). A recorded sleep this build cannot read back does not:
+    /// it is the call's answer, as any recorded step's is.
     async fn checkpoint_sleep(
         &self,
         workflow_id: &str,
@@ -3270,7 +3274,7 @@ impl PostgresSystemDatabase {
                 .await?
             {
                 tracing::debug!(workflow_id, step_id, "replaying sleep");
-                return replayed_sleep(&step, kind, workflow_id, step_id, owner_xid).map(answer);
+                return Ok(replayed_sleep(&step, kind, workflow_id, step_id, owner_xid).map(answer));
             }
             tracing::debug!(
                 workflow_id,
@@ -3308,11 +3312,11 @@ impl PostgresSystemDatabase {
                 }
                 (Err(refusal), SleepKind::Durable(codec)) => {
                     // A custom serializer may fail to encode the refusal. Then nothing is
-                    // recorded and the encoding failure is what the caller sees, as a failed
-                    // checkpoint, so the position is decided afresh next time rather than answered
-                    // by a refusal nothing recorded.
-                    encoded = encode_step_value(refusal, codec, "an error")
-                        .inspect_err(|encode_error| {
+                    // recorded and the encoding failure is what the caller sees, as
+                    // `NotRecorded`, so the position is decided afresh next time rather than
+                    // answered by a refusal nothing recorded.
+                    encoded = encode_step_value(refusal, codec, "an error").inspect_err(
+                        |encode_error| {
                             tracing::warn!(
                                 workflow_id,
                                 step_id,
@@ -3321,14 +3325,12 @@ impl PostgresSystemDatabase {
                                 "the sleep was refused, but the refusal could not be encoded to \
                                  record it"
                             );
-                        })
-                        .map_err(|encode_error| {
-                            encode_error.not_recorded(workflow_id, Some(step_id))
-                        })?;
+                        },
+                    )?;
                     (Outcome::Error(&encoded.value), started_at)
                 }
                 // A deadline too far out is held at the largest instant above, never refused.
-                (Err(refusal), SleepKind::Deadline) => return Err(refusal.clone()),
+                (Err(refusal), SleepKind::Deadline) => return Ok(Err(refusal.clone())),
             };
             match self
                 .record_step_on(
@@ -3348,7 +3350,7 @@ impl PostgresSystemDatabase {
             {
                 Ok(()) => {
                     conn.commit().await?;
-                    wake_at.clone().map(answer)
+                    Ok(wake_at.clone().map(answer))
                 }
                 // The sleep was recorded between our check and our write. Its answer is the one
                 // every replay must agree on, so adopt it rather than returning ours.
@@ -3361,12 +3363,16 @@ impl PostgresSystemDatabase {
                                 "sleep reported as recorded but cannot be read back".to_owned(),
                             )
                         })?;
-                    replayed_sleep(&step, kind, workflow_id, step_id, owner_xid).map(answer)
+                    Ok(replayed_sleep(&step, kind, workflow_id, step_id, owner_xid).map(answer))
                 }
                 Err(e) => Err(e),
             }
         })
         .await
+        // The checkpoint's own failures, outside: the answer inside is a replay's or a refusal's,
+        // and a recorded sleep this build cannot read back is the call's answer, not a failure to
+        // record it.
+        .map_err(|error| error.not_recorded(workflow_id, Some(step_id)))?
     }
 }
 
@@ -4726,6 +4732,10 @@ impl SystemDatabase for PostgresSystemDatabase {
             // Inside the loop, so a transient failure is retried by the policy and a lasting one
             // reaches the caller rather than being swallowed by the wait.
             let row = with_retry(&self.retry, "await_workflow_result", move || async move {
+                test_hook!(
+                    crate::test_hooks::points::AWAIT_WORKFLOW_RESULT,
+                    workflow_id
+                )?;
                 // Inside the retried region, so a poll that is backing off is not holding a permit
                 // for the length of its backoff. Released before the sleep below too, so a waiter
                 // parked between polls holds nothing: the cap bounds concurrent *queries*, and one
@@ -4828,6 +4838,9 @@ impl SystemDatabase for PostgresSystemDatabase {
             // reaches the caller rather than being swallowed by the wait — as in
             // `await_workflow_result`, and the permit is taken and dropped on the same terms.
             let row = with_retry(&self.retry, "await_first_workflow_id", move || async move {
+                for id in ids {
+                    test_hook!(crate::test_hooks::points::AWAIT_FIRST_WORKFLOW, id)?;
+                }
                 let _permit = polling
                     .acquire()
                     .await
@@ -5636,9 +5649,12 @@ impl SystemDatabase for PostgresSystemDatabase {
                     // second then reads the status the first left, `ENQUEUED`, and is refused
                     // for it. Unlocked, both would pass the check below, and the second's event
                     // restore would collide with the first's: an integrity violation, recorded
-                    // as a calling workflow's answer.
+                    // as a calling workflow's answer. `FOR NO KEY UPDATE`, as the owner check
+                    // takes it, so inserts that reference the row, such as a message sent to the
+                    // workflow, don't wait on the rewind.
                     let status: Option<String> = sqlx::query_scalar(AssertSqlSafe(format!(
-                        "SELECT status FROM {workflow_table} WHERE workflow_uuid = $1 FOR UPDATE"
+                        "SELECT status FROM {workflow_table} WHERE workflow_uuid = $1 \
+                         FOR NO KEY UPDATE"
                     )))
                     .bind(workflow_id)
                     .fetch_optional(&mut *tx)
@@ -5877,6 +5893,10 @@ impl SystemDatabase for PostgresSystemDatabase {
              RETURNING message, serialization"
         );
         let (probe, consume) = (&probe, &consume);
+        // A failure of the receive, as its caller sees it: the receive not recorded at its step.
+        // Not applied to the deadline below, which answers a replay it cannot read back with that
+        // failure as the step's answer, nor to the step check, which applies it itself.
+        let not_recorded = |error: Error| error.not_recorded(workflow_id, Some(step_id));
 
         // A replay returns the message the first run took and does not take another. Including the
         // `None` a timeout produced — taking a message on replay would deliver, to one workflow,
@@ -5958,7 +5978,8 @@ impl SystemDatabase for PostgresSystemDatabase {
                     .await?
                     .is_some())
             })
-            .await?;
+            .await
+            .map_err(not_recorded)?;
 
             // Past the deadline and exactly on it are the same answer — no time left — and
             // `saturating_duration_since` reports both as zero. Leaving the zero case to the wait
@@ -6087,7 +6108,8 @@ impl SystemDatabase for PostgresSystemDatabase {
                     );
                     Ok(Take::Answered(message))
                 })
-                .await?;
+                .await
+                .map_err(not_recorded)?;
                 if let Take::Answered(answer) = take {
                     return Ok(answer);
                 }
@@ -6156,6 +6178,7 @@ impl SystemDatabase for PostgresSystemDatabase {
                     },
                 )
                 .await?;
+                test_hook!(crate::test_hooks::points::WRITE_STREAM, workflow_id)?;
 
                 // A replay must not append a second entry. Only a workflow-level write records a
                 // step to find: one made inside a step is replayed by its step being replayed.
@@ -6598,6 +6621,13 @@ impl SystemDatabase for PostgresSystemDatabase {
             "SELECT value, serialization FROM {events_table} WHERE workflow_uuid = $1 AND key = $2"
         );
         let select = &select;
+        // A failure of this read, as a workflow caller sees it: the read not recorded at its step.
+        // Not applied to the deadline below, which answers a replay it cannot read back with that
+        // failure as the step's answer, nor to the step check, which applies it itself.
+        let not_recorded = |error: Error| match caller {
+            Some(caller) => error.not_recorded(caller.workflow_id, Some(caller.step_id)),
+            None => error,
+        };
 
         // A replay returns what the first run saw and does not wait again. Including the `None` a
         // timeout produced: that is a result, and re-running the wait would let a value that
@@ -6672,11 +6702,14 @@ impl SystemDatabase for PostgresSystemDatabase {
                     .fetch_optional(pool)
                     .await?)
             })
-            .await?;
+            .await
+            .map_err(not_recorded)?;
             if let Some(row) = row {
                 break Some(EncodedValue {
-                    value: row.try_get("value")?,
-                    serialization: row.try_get("serialization")?,
+                    value: row.try_get("value").map_err(|e| not_recorded(e.into()))?,
+                    serialization: row
+                        .try_get("serialization")
+                        .map_err(|e| not_recorded(e.into()))?,
                 });
             }
 
@@ -6789,6 +6822,7 @@ impl SystemDatabase for PostgresSystemDatabase {
             Ok(found.cloned())
         })
         .await
+        .map_err(not_recorded)
     }
 
     async fn get_all_notifications(
@@ -10225,6 +10259,61 @@ mod tests {
             })
         );
         assert_eq!(ran.load(Ordering::SeqCst), 0, "the replay runs no work");
+    }
+
+    /// **A recorded sleep or deadline this build cannot read back is the call's answer**, not a
+    /// failure to record it: a sleep, and the deadline a `get_event` or a `recv` waits under, all
+    /// return the `Malformed` as it is rather than `NotRecorded`.
+    #[tokio::test]
+    async fn an_unreadable_recorded_sleep_is_the_answer_not_a_failure_to_record() {
+        let (sys, _db) = caller().await;
+        sys.record_step(
+            "wf-caller",
+            0,
+            crate::sysdb::step_names::SLEEP,
+            Outcome::Output(Some("not epoch milliseconds")),
+            Some(crate::serialization::PORTABLE_JSON),
+            None,
+            crate::context::TEST_OWNER,
+        )
+        .await
+        .unwrap();
+        let malformed = |error: &Error| matches!(error, Error::Malformed(_));
+
+        let slept = sys
+            .record_sleep(unit_caller().unwrap(), std::time::Duration::from_secs(1))
+            .await
+            .unwrap_err();
+        assert!(malformed(&slept), "{slept:?}");
+
+        let read = sys
+            .get_event(
+                "wf-caller",
+                "key",
+                std::time::Duration::from_secs(1),
+                Some(crate::sysdb::GetEventCaller {
+                    workflow_id: "wf-caller",
+                    step_id: 1,
+                    timeout_step_id: 0,
+                    owner_xid: crate::context::TEST_OWNER,
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert!(malformed(&read), "{read:?}");
+
+        let received = sys
+            .recv(
+                "wf-caller",
+                2,
+                0,
+                None,
+                std::time::Duration::from_secs(1),
+                crate::context::TEST_OWNER,
+            )
+            .await
+            .unwrap_err();
+        assert!(malformed(&received), "{received:?}");
     }
 
     /// **The timeout sweep reaches its rows through the deadline index**, and scans nothing.

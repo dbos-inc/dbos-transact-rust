@@ -341,17 +341,12 @@ impl DbConnection {
         timeout: Duration,
         caller: Option<GetEventCaller<'_>>,
     ) -> Result<Option<T>, E> {
-        let at = caller.map(|caller| (caller.workflow_id, caller.step_id));
         match self
             .sysdb()
             .get_event(workflow_id, key, timeout, caller)
             .await
-            .map_err(|error| {
-                Error::from_execution(match at {
-                    Some((workflow_id, step_id)) => error.not_recorded(workflow_id, Some(step_id)),
-                    None => error,
-                })
-            })? {
+            .map_err(Error::from_execution)?
+        {
             None => Ok(None),
             Some(found) => decode_tagged(
                 Some(&found.value),

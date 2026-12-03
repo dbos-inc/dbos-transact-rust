@@ -2947,6 +2947,152 @@ async fn an_unexpected_step_winning_a_select_step_records_no_winner() {
     dbos.shutdown().await;
 }
 
+/// **A child start that fails permanently leaves the parent `PENDING`.** The child and the
+/// parent's record of starting it are one write, so a start the parent cannot confirm, here a
+/// commit whose acknowledgement was lost, is [`NotRecorded`](dbos::sysdb::Error::NotRecorded) at
+/// the parent's step rather than an outcome the parent ends `ERROR` with.
+#[tokio::test]
+async fn a_child_start_that_fails_leaves_the_parent_pending() {
+    use dbos::__test_hooks::{fail_once, points};
+    use dbos::sysdb::{BackendError, BackendErrorKind};
+
+    let db = test_database().await;
+    let dbos = DBOS::new(config("unstarted-child-app", &db));
+    let child = dbos
+        .register_workflow("child", |n: u32| async move { Ok::<u32, Error>(n + 1) })
+        .unwrap();
+    let parent = dbos
+        .register_workflow("parent", move |()| {
+            let child = child.clone();
+            async move { child.run(1).await }
+        })
+        .unwrap();
+    dbos.launch().await.expect("launch failed");
+
+    let id = format!("unstarted-parent-{}", uuid::Uuid::new_v4());
+    let child_id = format!("{id}-0");
+    let failing = fail_once(
+        points::INIT_WORKFLOW_COMMIT,
+        &child_id,
+        dbos::sysdb::Error::Backend(BackendError {
+            message: "injected: statement completion unknown".to_owned(),
+            sqlstate: Some("40003".to_owned()),
+            kind: BackendErrorKind::Permanent,
+        }),
+    );
+
+    let failed = parent
+        .run_with(
+            (),
+            RunOptions {
+                workflow_id: Some(&id),
+                ..RunOptions::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(failing.fired(), 1);
+    assert!(
+        matches!(
+            &failed,
+            Error::SystemDatabase(dbos::sysdb::Error::NotRecorded {
+                workflow_id,
+                step_id: Some(0),
+                ..
+            }) if *workflow_id == id
+        ),
+        "{failed:?}"
+    );
+
+    let row = reader(&db)
+        .await
+        .get_workflow(&id)
+        .await
+        .expect("read failed")
+        .expect("the parent exists");
+    assert_eq!(row.status, WorkflowStatus::Pending);
+
+    dbos.shutdown().await;
+}
+
+/// **An await whose poll fails permanently leaves the parent `PENDING`.** A handle on a workflow
+/// this process is not running polls its row; a permanent failure of that poll says nothing about
+/// the awaited workflow, so the parent gets [`NotRecorded`](dbos::sysdb::Error::NotRecorded) at
+/// its await, records nothing there, and is left for recovery.
+#[tokio::test]
+async fn an_await_whose_poll_fails_leaves_the_parent_pending() {
+    use dbos::__test_hooks::{fail_once, points};
+    use dbos::sysdb::{BackendError, BackendErrorKind};
+
+    let db = test_database().await;
+    let dbos = DBOS::new(config("unpolled-await-app", &db));
+    // Never started, so only the injected failure ends the wait.
+    let awaited = format!("never-started-{}", uuid::Uuid::new_v4());
+    let parent = dbos
+        .register_workflow("parent", {
+            let awaited = awaited.clone();
+            move |()| {
+                let awaited = awaited.clone();
+                async move {
+                    dbos::retrieve_workflow::<u32, Error>(&awaited)?
+                        .result()
+                        .await
+                }
+            }
+        })
+        .unwrap();
+    dbos.launch().await.expect("launch failed");
+
+    let id = format!("unpolled-parent-{}", uuid::Uuid::new_v4());
+    let failing = fail_once(
+        points::AWAIT_WORKFLOW_RESULT,
+        &awaited,
+        dbos::sysdb::Error::Backend(BackendError {
+            message: "injected: canceling statement due to statement timeout".to_owned(),
+            sqlstate: Some("57014".to_owned()),
+            kind: BackendErrorKind::Permanent,
+        }),
+    );
+
+    let failed = parent
+        .run_with(
+            (),
+            RunOptions {
+                workflow_id: Some(&id),
+                ..RunOptions::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(failing.fired(), 1);
+    assert!(
+        matches!(
+            &failed,
+            Error::SystemDatabase(dbos::sysdb::Error::NotRecorded {
+                workflow_id,
+                step_id: Some(0),
+                ..
+            }) if *workflow_id == id
+        ),
+        "{failed:?}"
+    );
+
+    let reader = reader(&db).await;
+    let row = reader
+        .get_workflow(&id)
+        .await
+        .expect("read failed")
+        .expect("the parent exists");
+    assert_eq!(row.status, WorkflowStatus::Pending);
+    let steps = reader
+        .list_workflow_steps(&id, true, None, None, None)
+        .await
+        .expect("read failed");
+    assert!(steps.is_empty(), "{steps:?}");
+
+    dbos.shutdown().await;
+}
+
 /// **A child that cannot record its outcome leaves its parent `PENDING`, not failed.** The child's
 /// outcome write fails permanently and rolls back, so the child stays `PENDING`. The parent
 /// awaiting it in the same process gets [`NotRecorded`](dbos::sysdb::Error::NotRecorded)

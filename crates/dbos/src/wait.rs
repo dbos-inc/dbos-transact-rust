@@ -789,11 +789,21 @@ impl DbConnection {
                 .await?;
             return Err(refused);
         }
+        // A failure of the wait is not recorded at this call's step, so inside a workflow it is
+        // `NotRecorded` there: a signal that leaves the workflow for recovery, which waits again.
         let winner = self
             .sysdb()
             .await_first_workflow_id(workflow_ids, self.outcome_poll_interval())
             .await
-            .map_err(Error::SystemDatabase)?;
+            .map_err(|error| {
+                Error::SystemDatabase(match placement.step_position() {
+                    Some(StepPosition {
+                        workflow_id,
+                        step_id,
+                    }) => error.not_recorded(workflow_id, Some(step_id)),
+                    None => error,
+                })
+            })?;
 
         let encoded = encode(
             &winner,

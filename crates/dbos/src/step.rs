@@ -988,10 +988,12 @@ mod tests {
         use crate::sysdb::{BackendError, BackendErrorKind};
         use crate::test_hooks::{fail_once, points};
 
-        let (dbos, _db) = workflow("wf-unrecorded").await;
+        // Unique, because hooks are process-wide and tests run side by side.
+        let id = format!("wf-unrecorded-{}", uuid::Uuid::new_v4());
+        let (dbos, _db) = workflow(&id).await;
         let failing = fail_once(
             points::STEP_COMMIT,
-            "wf-unrecorded",
+            &id,
             crate::sysdb::Error::Backend(BackendError {
                 message: "injected: statement completion unknown".to_owned(),
                 sqlstate: Some("40003".to_owned()),
@@ -999,7 +1001,7 @@ mod tests {
             }),
         );
 
-        let failed = Ctx::scope(ctx(&dbos, "wf-unrecorded"), async {
+        let failed = Ctx::scope(ctx(&dbos, &id), async {
             step("charge", || async { Ok::<u32, crate::Error>(7) }).await
         })
         .await
@@ -1012,7 +1014,7 @@ mod tests {
                     workflow_id,
                     step_id: Some(_),
                     ..
-                }) if workflow_id == "wf-unrecorded"
+                }) if *workflow_id == id
             ),
             "{failed:?}"
         );
@@ -1031,10 +1033,12 @@ mod tests {
         use crate::sysdb::{BackendError, BackendErrorKind};
         use crate::test_hooks::{fail_once, points};
 
-        let (dbos, _db) = workflow("wf-unchecked").await;
+        // Unique, because hooks are process-wide and tests run side by side.
+        let id = format!("wf-unchecked-{}", uuid::Uuid::new_v4());
+        let (dbos, _db) = workflow(&id).await;
         let failing = fail_once(
             points::STEP_CHECK,
-            "wf-unchecked",
+            &id,
             crate::sysdb::Error::Backend(BackendError {
                 message: "injected: canceling statement due to lock timeout".to_owned(),
                 sqlstate: Some("55P03".to_owned()),
@@ -1043,7 +1047,7 @@ mod tests {
         );
         let ran = Arc::new(std::sync::atomic::AtomicU32::new(0));
 
-        let failed = Ctx::scope(ctx(&dbos, "wf-unchecked"), {
+        let failed = Ctx::scope(ctx(&dbos, &id), {
             let ran = Arc::clone(&ran);
             async move {
                 step("charge", move || {
@@ -1068,7 +1072,7 @@ mod tests {
         );
         assert!(failed.control().is_some());
         assert_eq!(ran.load(std::sync::atomic::Ordering::SeqCst), 0);
-        assert!(steps(&dbos, "wf-unchecked").await.is_empty());
+        assert!(steps(&dbos, &id).await.is_empty());
 
         dbos.shutdown().await;
     }
@@ -1102,7 +1106,7 @@ mod tests {
         let steps = steps(&dbos, "wf-blip").await;
         assert!(
             steps.is_empty(),
-            "a database failure must not be checkpointed as the step's outcome: {steps:?}"
+            "a transient database failure must not be recorded as the step's outcome: {steps:?}"
         );
 
         dbos.shutdown().await;

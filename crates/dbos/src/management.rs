@@ -101,10 +101,10 @@
 //! call, which is what an operator's tool does; the free form, with no handle and no context to
 //! take a connection from, is [`Error::NotInWorkflow`] there. Inside a *step* it is also plain, by
 //! the leaf rule every other id-allocating call in this crate follows: the step's own checkpoint
-//! stands for everything its body did. And a **failure is recorded only when the database decided
-//! it**: "already exists" or "no such workflow" is replayed as the same error, so the replay takes
-//! the branch the original run took, while a database that was unreachable records nothing and
-//! the replay makes the call again.
+//! stands for everything its body did. And **every failure but a transient one is recorded**:
+//! "already exists", "no such workflow", a statement timeout or a constraint the write breaks is
+//! replayed as the same error, so the replay takes the branch the original run took, while a
+//! dropped connection or a conflict records nothing and the replay makes the call again.
 //!
 //! [`retrieve_workflow`](DBOS::retrieve_workflow) is the one member of the `DBOS` surface with no
 //! step, because it is the one that does no I/O: there is no call to replay.

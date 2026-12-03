@@ -277,8 +277,10 @@ where
                 Err(Error::AwaitedWorkflowCancelled { workflow_id })
             }
             // A system-database failure is not the child's answer, and nothing recorded it at the
-            // await, so for a parent it is `NotRecorded` at the await: a signal that leaves the
-            // parent for recovery rather than an outcome it ends with.
+            // await. A permanent one, or a value that could not be read, is `NotRecorded` at the
+            // await for a parent: a signal that leaves the parent for recovery rather than an
+            // outcome it ends with. A connection loss, a conflict, the parent's loss of ownership
+            // and a `NotRecorded` already are signals, and pass through as they are.
             Err(Failure::Control(Error::SystemDatabase(error))) => {
                 Err(Error::SystemDatabase(match awaiting.placement().step_position() {
                     Some(StepPosition {
@@ -402,7 +404,9 @@ impl ChildResultPlacement {
     /// - **the parent being interrupted** — shutdown aborted the task, nothing is decided, and a
     ///   recovered parent must await again, since nothing was checkpointed;
     /// - **a system-database failure**, which is a statement about the substrate rather than about
-    ///   the child, and reaches the parent as [`NotRecorded`](crate::sysdb::Error::NotRecorded);
+    ///   the child: a permanent one reaches the parent as
+    ///   [`NotRecorded`](crate::sysdb::Error::NotRecorded), and a transient one, a loss of
+    ///   ownership or a `NotRecorded` already reaches it as it is;
     /// - **the child being parked** at `MAX_RECOVERY_ATTEMPTS_EXCEEDED`, which is the one that
     ///   needs an argument, below.
     ///

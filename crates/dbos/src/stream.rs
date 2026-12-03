@@ -230,7 +230,15 @@ where
                         .await
                 }
             }
-            .map_err(|error| Error::from_execution(error.not_recorded(workflow_id, Some(step_id))))
+            // From the body, a write that failed is `NotRecorded` at its own step: a signal that
+            // leaves the workflow for recovery, which writes again. From inside a step it is the
+            // body's failure, which the enclosing step records or retries like any other, so it is
+            // returned as it is: that step has recorded nothing yet.
+            .map_err(|error| match written_by {
+                WrittenBy::Workflow => error.not_recorded(workflow_id, Some(step_id)),
+                WrittenBy::Step => error,
+            })
+            .map_err(Error::from_execution)
             .map_err(Error::lift)
         },
     )
@@ -821,10 +829,11 @@ impl ReadOf {
     /// A workflow's read also watches its own workflow, and stops if that is cancelled: the wait
     /// takes no step of its own, so nothing else would notice until the stream moved.
     ///
-    /// **A refusal that is an answer is recorded** as the step's error — a stream whose workflow
-    /// does not exist — so a workflow that catches it replays the same branch, rather than reading
-    /// live once the workflow has been created. A failure of the database is not: the read ran into
-    /// it rather than learning anything, and a replay reads again.
+    /// **A failure that is an answer is recorded** as the step's error — a stream whose workflow
+    /// does not exist, a permanent failure of the database, a value this build cannot read — so a
+    /// workflow that catches it replays the same branch, rather than reading live once the workflow
+    /// has been created or the database has been fixed. A connection loss or a conflict is not: the
+    /// read ran into it rather than learning anything, and a replay reads again.
     async fn await_values(
         &self,
         db_conn: &DbConnection,

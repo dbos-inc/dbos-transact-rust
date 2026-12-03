@@ -893,6 +893,9 @@ pub trait SystemDatabase: Send + Sync {
     /// [`get_event`](Self::get_event)'s; what differs is that the message is consumed and recorded
     /// in one transaction, since a message taken but not recorded would be lost outright rather
     /// than merely re-read.
+    ///
+    /// A failure to look for either record, to take or to record is [`Error::NotRecorded`] at its
+    /// step. A recorded deadline this build cannot read back is not: it is that step's answer.
     async fn recv(
         &self,
         workflow_id: &str,
@@ -1099,6 +1102,9 @@ pub trait SystemDatabase: Send + Sync {
     /// itself recorded, as the step's error in the caller's codec. Whether the wake time fits
     /// depends on the clock, so neither outcome is decided again: a replay gets back the wake
     /// time or the refusal the first run recorded, whatever its own clock would say.
+    ///
+    /// A failure to look for the record or to write it is [`Error::NotRecorded`]. A recorded sleep
+    /// this build cannot read back is not: it is the call's answer, as any recorded step's is.
     async fn record_sleep(
         &self,
         caller: StepCaller<'_>,
@@ -1166,6 +1172,10 @@ pub trait SystemDatabase: Send + Sync {
     /// one [`await_workflow_result`](Self::await_workflow_result) waits under, and for the same
     /// reason. The step record is not a poll and does not run under it: it happens once, after the
     /// waiting is over.
+    ///
+    /// Inside a workflow, a failure to look for either record, to look for the value or to record
+    /// it is [`Error::NotRecorded`] at its step. A recorded deadline this build cannot read back is
+    /// not: it is that step's answer. Outside one, a failure is returned as it is.
     async fn get_event(
         &self,
         workflow_id: &str,

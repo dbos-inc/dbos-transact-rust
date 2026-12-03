@@ -297,9 +297,7 @@ where
                     owner_xid,
                 )
                 .await
-                .map_err(|error| {
-                    Error::from_execution(error.not_recorded(workflow_id, Some(step_id)))
-                })?;
+                .map_err(Error::from_execution)?;
             match found {
                 None => Ok(None),
                 Some(found) => decode_tagged(

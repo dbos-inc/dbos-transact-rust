@@ -79,8 +79,21 @@ pub mod points {
 
     /// In the step runners, **after** the transaction that holds the work and its record has
     /// committed, and before the call returns. Scope: the calling workflow's id. Failing here
-    /// stands in for the commit failing.
+    /// stands in for a lost or ambiguous commit acknowledgement: the work and its record are in,
+    /// but the caller hears a failure.
     pub const STEP_RUNNER_COMMIT: &str = "step_runner_commit";
+
+    /// In `await_first_workflow_id`, **before** each poll of the awaited set. Scope: each workflow
+    /// id awaited. Failing here stands in for the poll failing.
+    pub const AWAIT_FIRST_WORKFLOW: &str = "await_first_workflow";
+
+    /// In `write_stream`, inside its transaction, **after** the owner check and **before** the
+    /// write. Scope: the writing workflow's id. Failing here rolls the write back.
+    pub const WRITE_STREAM: &str = "write_stream";
+
+    /// In `await_workflow_result`, **before** each poll of the awaited workflow's row. Scope: the
+    /// awaited workflow's id. Failing here stands in for the poll failing.
+    pub const AWAIT_WORKFLOW_RESULT: &str = "await_workflow_result";
 
     /// In `start_queued_workflows`, **after** the claim has selected and locked the rows it will
     /// start and **before** it marks them `PENDING`. Scope: the queue name.

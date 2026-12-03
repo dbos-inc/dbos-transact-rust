@@ -406,7 +406,7 @@ async fn a_foreign_error_is_converted_at_the_boundary() {
     dbos.shutdown().await;
 }
 
-/// A database failure leaves the workflow `PENDING` instead of recording it as failed.
+/// A transient database failure leaves the workflow `PENDING` instead of recording it as failed.
 ///
 /// The blip case: a connection drops while the engine checkpoints, the error propagates out
 /// through the workflow body, and the workflow had not failed — the database had. Recording ERROR

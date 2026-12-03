@@ -106,9 +106,7 @@ where
                     duration,
                 )
                 .await
-                .map_err(|error| {
-                    Error::refused_argument("sleep", error.not_recorded(workflow_id, Some(step_id)))
-                })?;
+                .map_err(|error| Error::refused_argument("sleep", error))?;
 
             // From the recorded wake time, not from now: on a replay `record_sleep` gives back the
             // instant the first run chose, and the remaining wait is whatever is left of it. A
