@@ -152,7 +152,8 @@ pub struct Config {
 
     /// Conductor's websocket URL. `None` is the hosted Conductor,
     /// `wss://cloud.dbos.dev/conductor/v1alpha1`, on `DBOS_DOMAIN` if that is set. A blank URL is
-    /// no URL.
+    /// no URL. Printed with `Debug`, credentials in it are masked: everything between the scheme
+    /// and the last `@` becomes `***`.
     pub conductor_url: Option<String>,
 
     /// What this executor reports about itself to Conductor, shown beside it in the Console.
@@ -167,7 +168,8 @@ pub struct Config {
     pub enterprise: Option<crate::Enterprise>,
 }
 
-/// Hand-written so that no password or Conductor key is printed.
+/// Hand-written so that no password, Conductor key, or credentials in the Conductor URL are
+/// printed.
 impl std::fmt::Debug for Config {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let Self {
@@ -212,7 +214,12 @@ impl std::fmt::Debug for Config {
                 "conductor_key",
                 &crate::identity::redacted(conductor_key.as_deref()),
             )
-            .field("conductor_url", conductor_url)
+            .field(
+                "conductor_url",
+                &conductor_url
+                    .as_deref()
+                    .map(crate::identity::without_credentials),
+            )
             .field("conductor_executor_metadata", conductor_executor_metadata)
             .field("conductor_metadata_only_mode", conductor_metadata_only_mode)
             .field("enterprise", enterprise)
@@ -404,6 +411,53 @@ mod tests {
         assert!(!printed.contains("conductor-secret"), "{printed}");
         // Where the connection goes is kept: it is what a log reader needs.
         assert!(printed.contains("postgres://user:***@host/db"), "{printed}");
+    }
+
+    #[test]
+    fn debug_masks_credentials_in_the_conductor_url() {
+        let printed = |url: &str| {
+            format!(
+                "{:?}",
+                Config {
+                    conductor_url: Some(url.to_owned()),
+                    ..Config::new("app", "postgres://localhost/db")
+                }
+            )
+        };
+        let text = printed("wss://user:secret@conductor.example.com/conductor/v1alpha1");
+        assert!(!text.contains("secret"), "{text}");
+        assert!(!text.contains("user"), "{text}");
+        assert!(
+            text.contains(
+                r#"conductor_url: Some("wss://***@conductor.example.com/conductor/v1alpha1")"#
+            ),
+            "{text}"
+        );
+        // Even with a raw `@` or `/` in the password.
+        for url in [
+            "wss://user:p@secret@host/conductor/v1alpha1",
+            "ws://user:pa/secret@host/x",
+        ] {
+            let text = printed(url);
+            assert!(!text.contains("secret"), "{text}");
+            assert!(!text.contains("user"), "{text}");
+        }
+        assert!(
+            printed("ws://user:p@secret@host/x")
+                .contains(r#"conductor_url: Some("ws://***@host/x")"#)
+        );
+        // With no scheme, everything up to the last `@` is masked.
+        let text = printed("user:secret@host:8090");
+        assert!(
+            text.contains(r#"conductor_url: Some("***@host:8090")"#),
+            "{text}"
+        );
+        // With no credentials, the URL is printed as written.
+        let text = printed("ws://localhost:8090");
+        assert!(
+            text.contains(r#"conductor_url: Some("ws://localhost:8090")"#),
+            "{text}"
+        );
     }
 
     #[test]
