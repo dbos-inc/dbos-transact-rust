@@ -175,6 +175,13 @@ pub trait SystemDatabase: Send + Sync {
     /// Passing the caller closes both: the two rows commit together or neither does. `None` is a
     /// root start, which has no parent to record against.
     ///
+    /// **A refused start is recorded at the caller's step too**, in a write of its own after the
+    /// refused insert rolls back, and returned: a replay reads it back rather than trying the start
+    /// again, which another workflow's row may since let through. Which refusals, and the one a
+    /// caller that joins a key's holder keeps unrecorded, are
+    /// [`InitWorkflowCaller`]'s to say. A failure to record the refusal comes back instead, as
+    /// [`Error::NotRecorded`] or a signal, as does any other failure of the start.
+    ///
     /// This is the shape [`fork_workflows`](Self::fork_workflows) and the management calls already
     /// use — the checkpoint committing with the operation it records — reaching the one operation
     /// that creates a workflow.
@@ -1060,20 +1067,6 @@ pub trait SystemDatabase: Send + Sync {
         serialization: Option<&str>,
         timing: Option<StepTiming>,
         owner_xid: &str,
-    ) -> Result<(), Error>;
-
-    /// Records `error` as the step's outcome, encoded by `caller`'s codec, as a step runner records
-    /// a failure of its work.
-    ///
-    /// For a call that meets the failure itself rather than through a step runner, such as a child
-    /// start the database refused. A failure to encode the error, or to record it, is
-    /// [`Error::NotRecorded`] at the step, as [`record_step`](Self::record_step)'s is.
-    async fn record_step_error(
-        &self,
-        caller: StepCaller<'_>,
-        step_name: &str,
-        error: &Error,
-        timing: StepTiming,
     ) -> Result<(), Error>;
 
     /// Reads a workflow's steps in execution order.

@@ -8,8 +8,8 @@ use dbos::sysdb::types::{
     InitWorkflowCaller, Message, NewQueue, NewSchedule, NewWorkflow, OnExistingQueue, Outcome,
     OutcomeWrite, PollingConcurrency, QualifiedWorkflowName, QueueRecord, QueueUpdate, RateLimit,
     RenameBatching, RenameFrom, RewindOptions, ScheduleFilter, ScheduleStatus, ScheduleUpdate,
-    StepTiming, Timestamp, WorkflowDelay, WorkflowFilter, WorkflowIdReusePolicy, WorkflowRecord,
-    WorkflowStatus, WrittenBy,
+    StepCodec, StepTiming, Timestamp, WorkflowDelay, WorkflowFilter, WorkflowIdReusePolicy,
+    WorkflowRecord, WorkflowStatus, WrittenBy,
 };
 use dbos::sysdb::{
     BackendError, BackendErrorKind, DEFAULT_SCHEMA, Error, INTERNAL_QUEUE,
@@ -727,6 +727,8 @@ async fn every_settable_field_round_trips() {
                 step_name: "checkout",
                 started_at: Timestamp::now(),
                 owner_xid: &owner_token(&sys, "wf-parent").await,
+                codec: &support::TestCodec,
+                deduplication_joins: false,
             }),
             WorkflowIdReusePolicy::ReturnExisting,
         )
@@ -1513,6 +1515,8 @@ async fn seeded() -> (PostgresSystemDatabase, support::TestDatabase) {
                 step_name: wf.name.unwrap_or_default(),
                 started_at: Timestamp::now(),
                 owner_xid,
+                codec: &support::TestCodec,
+                deduplication_joins: false,
             });
         sys.init_workflow(wf, caller, WorkflowIdReusePolicy::ReturnExisting)
             .await
@@ -2169,6 +2173,8 @@ async fn cancelling_children_descends_the_whole_tree() {
                 step_name: "spawn",
                 started_at: Timestamp::now(),
                 owner_xid,
+                codec: &support::TestCodec,
+                deduplication_joins: false,
             });
         // The last generation is queued, to see the cascade leave it there. The others cannot
         // be: a generation's owner token is what the next one is seeded under.
@@ -2221,6 +2227,8 @@ async fn cancelling_children_descends_the_whole_tree() {
             step_name: "spawn",
             started_at: Timestamp::now(),
             owner_xid: &owner_token(&sys, "wf-root2").await,
+            codec: &support::TestCodec,
+            deduplication_joins: false,
         }),
         WorkflowIdReusePolicy::ReturnExisting,
     )
@@ -3120,6 +3128,101 @@ async fn steps_are_listed_in_execution_order() {
     assert_eq!(page[0].step_id, 1);
 }
 
+/// A refused child start is recorded at the parent's step, so a replay returns the refusal rather
+/// than trying the start again; a deduplication refusal a joining caller answers is not.
+///
+/// The refused insert rolls back, so the record is a write of its own. Its error is encoded by the
+/// caller's codec and reads back as the refusal it was.
+#[tokio::test]
+async fn a_refused_child_start_is_recorded_unless_the_caller_joins() {
+    let (sys, _db) = sysdb().await;
+    for id in ["wf-parent", "wf-taken"] {
+        sys.init_workflow(&workflow(id), None, WorkflowIdReusePolicy::ReturnExisting)
+            .await
+            .unwrap();
+    }
+    let holder = NewWorkflow {
+        queue_name: Some("orders"),
+        deduplication_id: Some("cart-1"),
+        ..workflow("wf-holder")
+    };
+    sys.init_workflow(&holder, None, WorkflowIdReusePolicy::ReturnExisting)
+        .await
+        .unwrap();
+    let owner = owner_token(&sys, "wf-parent").await;
+    let at = |step_id, deduplication_joins| InitWorkflowCaller {
+        parent_workflow_id: "wf-parent",
+        step_id,
+        step_name: "checkout",
+        started_at: Timestamp::now(),
+        owner_xid: &owner,
+        codec: &support::TestCodec,
+        deduplication_joins,
+    };
+
+    // A taken id under `Reject`: refused, and the refusal is the step's recorded outcome.
+    let refused = sys
+        .init_workflow(
+            &workflow("wf-taken"),
+            Some(at(0, false)),
+            WorkflowIdReusePolicy::Reject,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&refused, Error::WorkflowIdInUse { workflow_id, .. } if workflow_id == "wf-taken"),
+        "{refused:?}"
+    );
+    let step = sys
+        .check_step("wf-parent", 0, "checkout")
+        .await
+        .unwrap()
+        .expect("the refusal is recorded at the parent's step");
+    assert_eq!(step.child_workflow_id, None);
+    let recorded: Error = serde_json::from_value(
+        support::TestCodec
+            .decode(
+                step.error.as_deref().expect("an error is recorded"),
+                step.serialization.as_deref(),
+            )
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(recorded, refused, "the record reads back as the refusal");
+
+    // A held key, for a caller that joins its holder: refused, and nothing recorded, since the
+    // caller records the holder it joins instead.
+    let kid = NewWorkflow {
+        queue_name: Some("orders"),
+        deduplication_id: Some("cart-1"),
+        ..workflow("wf-kid")
+    };
+    let deduplicated = sys
+        .init_workflow(&kid, Some(at(1, true)), WorkflowIdReusePolicy::Reject)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(deduplicated, Error::QueueDeduplicated { .. }),
+        "{deduplicated:?}"
+    );
+    assert_eq!(
+        sys.check_step("wf-parent", 1, "checkout").await.unwrap(),
+        None
+    );
+
+    // The same key for a caller that does not join: the refusal is its answer, and recorded.
+    sys.init_workflow(&kid, Some(at(2, false)), WorkflowIdReusePolicy::Reject)
+        .await
+        .unwrap_err();
+    assert!(
+        sys.check_step("wf-parent", 2, "checkout")
+            .await
+            .unwrap()
+            .is_some_and(|step| step.error.is_some()),
+        "the deduplication refusal is recorded"
+    );
+}
+
 /// A child's row and the parent's record of starting it are written together, or not at all.
 ///
 /// **The pair is one durable act.** Written as two statements there would be a window between
@@ -3144,6 +3247,8 @@ async fn a_child_and_its_start_record_are_one_write() {
         step_name: "checkout",
         started_at: Timestamp::now(),
         owner_xid: &owner_token(&sys, "wf-parent").await,
+        codec: &support::TestCodec,
+        deduplication_joins: false,
     };
     sys.init_workflow(
         &workflow("wf-kid"),
@@ -3181,6 +3286,8 @@ async fn a_child_and_its_start_record_are_one_write() {
         step_name: "checkout",
         started_at: Timestamp::now(),
         owner_xid: &owner_token(&sys, "wf-parent").await,
+        codec: &support::TestCodec,
+        deduplication_joins: false,
     };
     match sys
         .init_workflow(
@@ -3636,6 +3743,8 @@ async fn workflow_children_reach_the_whole_tree() {
                 step_name: "spawn",
                 started_at: Timestamp::now(),
                 owner_xid,
+                codec: &support::TestCodec,
+                deduplication_joins: false,
             });
         sys.init_workflow(
             &NewWorkflow::new(id),
@@ -3676,6 +3785,8 @@ async fn deleting_a_workflow_cascades_to_its_rows() {
                 step_name: "spawn",
                 started_at: Timestamp::now(),
                 owner_xid,
+                codec: &support::TestCodec,
+                deduplication_joins: false,
             });
         sys.init_workflow(
             &NewWorkflow::new(id),
@@ -3738,6 +3849,8 @@ async fn deleting_a_workflow_cascades_to_its_rows() {
                 step_name: "spawn",
                 started_at: Timestamp::now(),
                 owner_xid,
+                codec: &support::TestCodec,
+                deduplication_joins: false,
             });
         sys.init_workflow(
             &NewWorkflow::new(id),
@@ -7557,6 +7670,8 @@ async fn from_workflow_refuses_only_the_callers_own_line() {
                         step_name: "spawn",
                         started_at: Timestamp::now(),
                         owner_xid,
+                        codec: &support::TestCodec,
+                        deduplication_joins: false,
                     },
                 );
         sys.init_workflow(
@@ -16931,6 +17046,8 @@ async fn a_stale_execution_writes_nothing() {
                 step_name: "child",
                 started_at: Timestamp::now(),
                 owner_xid: stale,
+                codec: &support::TestCodec,
+                deduplication_joins: false,
             }),
             WorkflowIdReusePolicy::ReturnExisting,
         )

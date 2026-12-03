@@ -3000,7 +3000,15 @@ pub struct GetEventCaller<'a> {
 /// with nothing pointing at it. The alternative — the caller writing the record itself, on the
 /// next round trip — leaves a window in which a crash, or merely a dropped future, produces
 /// exactly that: a workflow nothing started.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+///
+/// **A refused start is recorded too**, at the same step, so a replay gets the same refusal rather
+/// than trying the start again, which another workflow's row may since let through. The refusals
+/// are [`QueueDeduplicated`](Error::QueueDeduplicated) (unless
+/// [`deduplication_joins`](Self::deduplication_joins)), [`ConflictingWorkflow`](Error::ConflictingWorkflow),
+/// [`WorkflowIdInUse`](Error::WorkflowIdInUse) and [`InvalidInput`](Error::InvalidInput). That
+/// record goes in on its own, since the insert that was refused wrote nothing, and its error is
+/// encoded by [`codec`](Self::codec).
+#[derive(Debug, Clone, Copy)]
 pub struct InitWorkflowCaller<'a> {
     /// The workflow doing the starting: the record is written against it, and the child's row
     /// points back at it.
@@ -3017,6 +3025,71 @@ pub struct InitWorkflowCaller<'a> {
     /// The token the parent's execution owns it by. The child is created, and the start
     /// recorded, only while the parent is still that execution's: a stale parent starts nothing.
     pub owner_xid: &'a str,
+    /// Encodes a refused start's error for the parent's record, as a step's error is encoded.
+    pub codec: &'a dyn StepCodec,
+    /// Whether the caller answers [`QueueDeduplicated`](Error::QueueDeduplicated) by joining the
+    /// key's holder, so the refusal is not the start's answer and is not recorded. The caller
+    /// records the holder it joined instead.
+    pub deduplication_joins: bool,
+}
+
+impl InitWorkflowCaller<'_> {
+    /// Whether `error`, which the start returned, is recorded at the parent's step as the start's
+    /// answer.
+    pub(crate) fn records(&self, error: &Error) -> bool {
+        is_start_refusal(error)
+            && !(self.deduplication_joins && matches!(error, Error::QueueDeduplicated { .. }))
+    }
+
+    /// The parent's step, as a [`StepCaller`] for the record of a refused start.
+    pub(crate) fn step_caller(&self) -> StepCaller<'_> {
+        StepCaller {
+            workflow_id: self.parent_workflow_id,
+            step_id: self.step_id,
+            codec: self.codec,
+            owner_xid: self.owner_xid,
+        }
+    }
+}
+
+/// Whether `error` is a child start's refusal, which [`init_workflow`](crate::sysdb::SystemDatabase::init_workflow)
+/// records at the parent's step, so a replay gets the same error rather than trying the start
+/// again.
+///
+/// Each of these depends on another workflow's row, which can be gone by the time of a replay:
+///
+/// - [`QueueDeduplicated`](Error::QueueDeduplicated): the key is held only while its
+///   holder waits, so once the holder finishes the same start would go ahead.
+/// - [`ConflictingWorkflow`](Error::ConflictingWorkflow): the chosen child id names a
+///   workflow of another function, class or config, and once that row is deleted the same start
+///   would go ahead.
+/// - [`WorkflowIdInUse`](Error::WorkflowIdInUse): the start refused an id that was
+///   taken, and once that row is deleted the same start would go ahead.
+///
+/// One more is recorded although it depends only on the start's arguments:
+///
+/// - [`InvalidInput`](Error::InvalidInput): a value of the row the insert refuses.
+///   The replay would refuse it the same way, so recording it changes nothing, and it stays in
+///   the list so a record an earlier version wrote still reads back as a start error. A delay
+///   that once could be refused by the clock no longer can: the insert resolves it on the
+///   database clock and saturates.
+///
+/// Without the record, the replay would start the child and the parent would take the other branch
+/// from the one it took after the error. Every other error a start can return is one of:
+///
+/// - an error that depends only on the start's own arguments, and so replays the same without a
+///   record;
+/// - database trouble, which a replay should meet afresh;
+/// - a signal about this execution (cancelled, superseded, replaying changed code), which ends the
+///   run rather than answering the start.
+pub(crate) fn is_start_refusal(error: &Error) -> bool {
+    matches!(
+        error,
+        Error::QueueDeduplicated { .. }
+            | Error::ConflictingWorkflow { .. }
+            | Error::WorkflowIdInUse { .. }
+            | Error::InvalidInput { .. }
+    )
 }
 
 /// An encoded payload and the format it is encoded in.

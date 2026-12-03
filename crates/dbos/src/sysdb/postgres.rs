@@ -3694,6 +3694,39 @@ impl PostgresSystemDatabase {
 }
 
 impl PostgresSystemDatabase {
+    /// Records `error` as the outcome of `caller`'s step, encoded by its codec: a refused child
+    /// start's record, which goes in on its own since the insert that was refused wrote nothing.
+    ///
+    /// Through [`record_step`](SystemDatabase::record_step), so the write is retried, holds the
+    /// owner check, and recognises its own earlier attempt by `timing`'s completion. A failure to
+    /// encode the error, or to record it, is [`Error::NotRecorded`] at the step, as
+    /// `record_step`'s is.
+    async fn record_step_error(
+        &self,
+        caller: StepCaller<'_>,
+        step_name: &str,
+        error: &Error,
+        timing: StepTiming,
+    ) -> Result<(), Error> {
+        let StepCaller {
+            workflow_id,
+            step_id,
+            codec,
+            owner_xid,
+        } = caller;
+        let recorded = encode_step_error(workflow_id, step_id, step_name, codec, error)?;
+        self.record_step(
+            workflow_id,
+            step_id,
+            step_name,
+            Outcome::Error(&recorded.value),
+            recorded.serialization.as_deref(),
+            Some(timing),
+            owner_xid,
+        )
+        .await
+    }
+
     /// Whether the row `init_workflow` met is a child `caller`'s parent started at a step it no
     /// longer records: one a rewind left behind, which the replayed parent adopts.
     ///
@@ -4319,16 +4352,35 @@ impl SystemDatabase for PostgresSystemDatabase {
         // row, which would report `should_execute: false` for a workflow this caller does in fact
         // own.
         let creator_xid = uuid::Uuid::new_v4().to_string();
-        self.init_workflow_as(workflow, caller, reuse_policy, &creator_xid)
-            .await
-            // The child and the parent's record of starting it are one write, so a failure of it
-            // is the parent's step not recorded.
-            .map_err(|error| match caller {
-                Some(caller) => {
-                    error.while_recording(caller.parent_workflow_id, Some(caller.step_id))
-                }
-                None => error,
-            })
+        let started = self
+            .init_workflow_as(workflow, caller, reuse_policy, &creator_xid)
+            .await;
+        let (Some(caller), Err(error)) = (caller, &started) else {
+            return started;
+        };
+        // **A refusal is the start's answer**, and recorded at the parent's step so a replay gets
+        // it too. Anything else is not: the child and the parent's record of starting it are one
+        // write, so a failure of it is the parent's step not recorded.
+        if !caller.records(error) {
+            return Err(error
+                .clone()
+                .while_recording(caller.parent_workflow_id, Some(caller.step_id)));
+        }
+        // Read once, outside the retry inside the record, so a retried write carries the same
+        // completion time and is recognised as this call's own.
+        let timing = StepTiming {
+            started_at: caller.started_at,
+            completed_at: Timestamp::now(),
+        };
+        self.record_step_error(caller.step_caller(), caller.step_name, error, timing)
+            .await?;
+        tracing::debug!(
+            parent_workflow_id = caller.parent_workflow_id,
+            step_id = caller.step_id,
+            %error,
+            "the child workflow start was refused; the replay returns the same refusal"
+        );
+        started
     }
 
     async fn enqueue_workflows(&self, workflows: &[NewWorkflow<'_>]) -> Result<Vec<String>, Error> {
@@ -6473,32 +6525,6 @@ impl SystemDatabase for PostgresSystemDatabase {
         })
         .await
         .map_err(|error| error.while_recording(workflow_id, Some(step_id)))
-    }
-
-    async fn record_step_error(
-        &self,
-        caller: StepCaller<'_>,
-        step_name: &str,
-        error: &Error,
-        timing: StepTiming,
-    ) -> Result<(), Error> {
-        let StepCaller {
-            workflow_id,
-            step_id,
-            codec,
-            owner_xid,
-        } = caller;
-        let recorded = encode_step_error(workflow_id, step_id, step_name, codec, error)?;
-        self.record_step(
-            workflow_id,
-            step_id,
-            step_name,
-            Outcome::Error(&recorded.value),
-            recorded.serialization.as_deref(),
-            Some(timing),
-            owner_xid,
-        )
-        .await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -11096,6 +11122,8 @@ mod tests {
                 step_id,
                 step_name: "child",
                 started_at: Timestamp::now(),
+                codec: &UnitCodec,
+                deduplication_joins: false,
             })
         };
         let in_use = |result: Result<WorkflowInitResult, Error>| {
