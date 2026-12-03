@@ -634,12 +634,9 @@ fn start_refusal(queue: Option<&str>, detail: String) -> Error {
 ///
 /// Every value of the row the caller supplied and the insert refuses — an empty `workflow_id`,
 /// `deduplication_id` or `partition_key`, a duration too long to store — named as the start's API
-/// spells it, which is not always the column's name. A child start records such a refusal at its
-/// parent's step as the system database's error, so a replay reads it back in the same form and
-/// this maps it the same way. **The refusal is what replays; its wording is not recorded.** The
-/// operation and the queue in the detail come from the call making it, so a replay fails as the
-/// first run did, with the same variant, field and reason, and names its own queue if its options
-/// name a different one.
+/// spells it, which is not always the column's name. Nothing records it: it depends only on the
+/// start's own arguments, so a replay refuses them the same way. The operation and the queue in
+/// the detail come from the call making it.
 pub(crate) fn refused_start(queue: Option<&str>, error: Error) -> Error {
     match error {
         Error::SystemDatabase(crate::sysdb::Error::InvalidInput { field, detail }) => {
@@ -1898,11 +1895,10 @@ impl StartPlacement {
 /// name, so [`check_child`](Parent::check_child) can tell a recorded start error from a plain
 /// step's error by that key, before reading it as the type. A unit test keeps this list and the
 /// predicate in step.
-const RECORDED_START_ERRORS: [&str; 4] = [
+const RECORDED_START_ERRORS: [&str; 3] = [
     "QueueDeduplicated",
     "ConflictingWorkflow",
     "WorkflowIdInUse",
-    "InvalidInput",
 ];
 
 /// Whether `value`, a recorded step error, has the shape of a recorded start error.

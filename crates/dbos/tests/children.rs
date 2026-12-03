@@ -700,36 +700,30 @@ async fn a_deduplicated_child_start_replays_its_error_after_the_key_is_freed() {
     dbos.shutdown().await;
 }
 
-/// **A child start the insert refuses for its arguments is recorded too**, and replays the same.
+/// **A child start refused for its arguments records nothing**: no child, and no record at the
+/// parent's step. The refusal depends only on the start's arguments, so a replay of the same code
+/// refuses them the same way without one.
 ///
-/// An empty queue name passes the start's own checks and is refused by the insert, as
-/// `InvalidInput`. The name is shared with the test and made valid before the replay, standing in
-/// for a refusal the replay would not reach (or a record an earlier version wrote): a fork that
-/// copies the start's checkpoint still takes the refused branch and creates no child, and a fork
-/// that runs the start again, as a control, starts the child.
+/// An empty queue name passes the start's own checks and is refused by the system database, as
+/// `InvalidInput`, before anything is written.
 #[tokio::test]
-async fn a_child_start_refused_by_the_insert_replays_its_error_when_the_start_would_succeed() {
-    use std::sync::Mutex;
-
+async fn a_child_start_refused_for_its_arguments_records_nothing() {
     let db = test_database().await;
     let dbos = DBOS::new(config("child-insert-error-app", &db));
     let child = dbos
         .register_workflow("child", |()| async move { Ok::<u32, Error>(9) })
         .unwrap();
-    let key = Arc::new(Mutex::new(String::new()));
     let parent = dbos
         .register_workflow("parent", {
             let child = child.clone();
-            let key = Arc::clone(&key);
             move |()| {
                 let child = child.clone();
-                let key = key.lock().unwrap().clone();
                 async move {
                     let started = child
                         .start_with(
                             (),
                             StartOptions {
-                                queue: Some(QueueRequest::new(&key)),
+                                queue: Some(QueueRequest::new("")),
                                 ..StartOptions::default()
                             },
                         )
@@ -757,7 +751,8 @@ async fn a_child_start_refused_by_the_insert_replays_its_error_when_the_start_wo
         .await
         .expect("the parent failed");
     assert!(
-        first.starts_with("refused: invalid argument to enqueue a workflow: queue ``: `name`"),
+        first.starts_with("refused: invalid argument to enqueue a workflow: queue ``: `name`")
+            && first.ends_with("`name` must be absent rather than empty"),
         "{first}"
     );
 
@@ -766,51 +761,14 @@ async fn a_child_start_refused_by_the_insert_replays_its_error_when_the_start_wo
         .list_workflow_steps(id, true, None, None, None)
         .await
         .expect("read failed");
-    assert_eq!(steps.len(), 1, "{steps:?}");
-    assert_eq!(steps[0].step_name, "child");
-    assert!(
-        steps[0].error.is_some() && steps[0].child_workflow_id.is_none(),
-        "the refusal is recorded as the start's, with no child: {:?}",
-        steps[0]
-    );
-
-    *key.lock().unwrap() = "insert-error-queue".to_owned();
-
-    // A fork from step 1 copies the start's checkpoint, so the start replays and must return the
-    // first run's refusal again rather than start the child on a queue name that is now valid.
-    let replayed = dbos
-        .fork::<String, Error>(id, 1)
-        .await
-        .expect("fork failed");
-    let replayed_id = replayed.workflow_id().to_owned();
-    // The same refusal, read back from the record. Its message names the queue the caller passes
-    // now, which this test has changed, so only the recorded part is compared.
-    let replayed = replayed.result().await.expect("the replay failed");
-    let refusal = "`name` must be absent rather than empty";
-    assert!(
-        first.ends_with(refusal)
-            && replayed.starts_with("refused: ")
-            && replayed.ends_with(refusal),
-        "the replay took a different branch from the run it replayed: {replayed}"
-    );
+    assert!(steps.is_empty(), "nothing is recorded: {steps:?}");
     assert!(
         reader
-            .get_workflow(&format!("{replayed_id}-0"))
+            .get_workflow(&format!("{id}-0"))
             .await
             .expect("read failed")
             .is_none(),
-        "the replay started the child"
-    );
-
-    // A fork from step 0 runs the start again, and with a valid queue name it goes ahead.
-    let rerun = dbos
-        .fork::<String, Error>(id, 0)
-        .await
-        .expect("fork failed");
-    let rerun_id = rerun.workflow_id().to_owned();
-    assert_eq!(
-        rerun.result().await.expect("the rerun failed"),
-        format!("started {rerun_id}-0")
+        "no child was created"
     );
 
     dbos.shutdown().await;

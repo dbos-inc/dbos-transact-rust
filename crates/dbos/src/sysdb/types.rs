@@ -3004,9 +3004,8 @@ pub struct GetEventCaller<'a> {
 /// **A refused start is recorded too**, at the same step, so a replay gets the same refusal rather
 /// than trying the start again, which another workflow's row may since let through. The refusals
 /// are [`QueueDeduplicated`](Error::QueueDeduplicated) (unless
-/// [`deduplication_joins`](Self::deduplication_joins)), [`ConflictingWorkflow`](Error::ConflictingWorkflow),
-/// [`WorkflowIdInUse`](Error::WorkflowIdInUse) and [`InvalidInput`](Error::InvalidInput). That
-/// record goes in on its own, since the insert that was refused wrote nothing, and its error is
+/// [`deduplication_joins`](Self::deduplication_joins)), [`ConflictingWorkflow`](Error::ConflictingWorkflow)
+/// and [`WorkflowIdInUse`](Error::WorkflowIdInUse). That record goes in on its own, since the insert that was refused wrote nothing, and its error is
 /// encoded by [`codec`](Self::codec).
 #[derive(Debug, Clone, Copy)]
 pub struct InitWorkflowCaller<'a> {
@@ -3066,19 +3065,13 @@ impl InitWorkflowCaller<'_> {
 /// - [`WorkflowIdInUse`](Error::WorkflowIdInUse): the start refused an id that was
 ///   taken, and once that row is deleted the same start would go ahead.
 ///
-/// One more is recorded although it depends only on the start's arguments:
-///
-/// - [`InvalidInput`](Error::InvalidInput): a value of the row the insert refuses.
-///   The replay would refuse it the same way, so recording it changes nothing, and it stays in
-///   the list so a record an earlier version wrote still reads back as a start error. A delay
-///   that once could be refused by the clock no longer can: the insert resolves it on the
-///   database clock and saturates.
-///
 /// Without the record, the replay would start the child and the parent would take the other branch
 /// from the one it took after the error. Every other error a start can return is one of:
 ///
 /// - an error that depends only on the start's own arguments, and so replays the same without a
-///   record;
+///   record: [`InvalidInput`](Error::InvalidInput), a value of the row the start refuses before
+///   anything is written. A delay is not one: the insert resolves it on the database clock and
+///   saturates, so no clock can refuse it;
 /// - database trouble, which a replay should meet afresh;
 /// - a signal about this execution (cancelled, superseded, replaying changed code), which ends the
 ///   run rather than answering the start.
@@ -3088,7 +3081,6 @@ pub(crate) fn is_start_refusal(error: &Error) -> bool {
         Error::QueueDeduplicated { .. }
             | Error::ConflictingWorkflow { .. }
             | Error::WorkflowIdInUse { .. }
-            | Error::InvalidInput { .. }
     )
 }
 
