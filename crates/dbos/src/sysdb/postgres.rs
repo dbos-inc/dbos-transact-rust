@@ -1171,9 +1171,7 @@ impl PostgresSystemDatabase {
         .await
         .map_err(checkpoint)?;
         if let Some(step) = recorded {
-            tx.commit()
-                .await
-                .map_err(|error| checkpoint(error.into()))?;
+            end_replayed_read(tx, caller).await;
             return replayed_output(&step, caller, step_name);
         }
 
@@ -1458,6 +1456,10 @@ impl PostgresSystemDatabase {
         .await
         .map_err(checkpoint)?;
         if let Some(step) = recorded {
+            // Unreachable otherwise: this arm of the function built a `Transactional` above.
+            if let StepConn::Transactional(tx) = conn {
+                end_replayed_read(*tx, caller).await;
+            }
             return replayed_output(&step, caller, step_name);
         }
 
@@ -2699,6 +2701,28 @@ fn decode_wake_time(
                 "workflow {workflow_id} step {step_id} wake time {recorded:?} is not epoch milliseconds: {e}"
             ))
         })
+}
+
+/// Ends the transaction a step runner checked a recorded step in, once the record has been found.
+///
+/// **Rolled back, not committed:** the transaction has only read, the owner check and the step,
+/// so there is nothing to commit. Awaited rather than left to the drop, whose rollback runs in
+/// the background as the connection goes back to the pool: the workflow's next call takes the
+/// same row lock in its owner check, and would otherwise wait on its own read.
+///
+/// **A failure is logged and dropped.** The replay's answer is already in hand, and a rollback
+/// that fails has almost always lost its connection, which ends the transaction on the server
+/// anyway. Failing the step for it would leave the workflow for a recovery that reads the same
+/// row.
+async fn end_replayed_read(tx: sqlx::Transaction<'static, sqlx::Postgres>, caller: StepCaller<'_>) {
+    if let Err(error) = tx.rollback().await {
+        tracing::debug!(
+            workflow_id = caller.workflow_id,
+            step_id = caller.step_id,
+            %error,
+            "ending a replayed step's read failed; the replay goes on"
+        );
+    }
 }
 
 /// What a recorded sleep answers a replay with: its wake time, or the refusal a first run recorded
@@ -6067,8 +6091,9 @@ impl SystemDatabase for PostgresSystemDatabase {
                     if message.is_none() {
                         let time_left = until > crate::rt::now();
                         if time_left {
-                            // Explicit, so the owner check's row lock goes now rather than whenever
-                            // the connection is next used.
+                            // Awaited, so the owner check's row lock is gone before the wait
+                            // goes on, rather than left to the rollback a drop runs in the
+                            // background as the connection goes back to the pool.
                             tx.rollback().await?;
                             tracing::debug!(
                                 workflow_id,
