@@ -800,7 +800,7 @@ impl DbConnection {
                     Some(StepPosition {
                         workflow_id,
                         step_id,
-                    }) => error.not_recorded(workflow_id, Some(step_id)),
+                    }) => error.while_recording(workflow_id, Some(step_id)),
                     None => error,
                 })
             })?;

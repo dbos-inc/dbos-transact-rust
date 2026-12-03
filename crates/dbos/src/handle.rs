@@ -286,7 +286,7 @@ where
                     Some(StepPosition {
                         workflow_id,
                         step_id,
-                    }) => error.not_recorded(workflow_id, Some(step_id)),
+                    }) => error.while_recording(workflow_id, Some(step_id)),
                     None => error,
                 }))
             }
@@ -369,7 +369,7 @@ impl ChildResultPlacement {
             .check_child_result(workflow_id, step_id)
             .await
             .map_err(|error| {
-                Error::from_execution(error.not_recorded(workflow_id, Some(step_id)))
+                Error::from_execution(error.while_recording(workflow_id, Some(step_id)))
             })?
         else {
             return Ok(None);
@@ -478,7 +478,9 @@ impl ChildResultPlacement {
                 owner_xid,
             )
             .await
-            .map_err(|error| Error::from_execution(error.not_recorded(workflow_id, Some(step_id))))
+            .map_err(|error| {
+                Error::from_execution(error.while_recording(workflow_id, Some(step_id)))
+            })
     }
 }
 

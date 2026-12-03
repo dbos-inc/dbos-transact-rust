@@ -1116,7 +1116,7 @@ impl PostgresSystemDatabase {
     ///   [`record_step_failure`](Self::record_step_failure).
     /// - **The record fails** — checking the step, recording the result or committing it —
     ///   permanently: [`Error::NotRecorded`], which is not the call's answer. See
-    ///   [`Error::not_recorded`].
+    ///   [`Error::while_recording`].
     ///
     /// Without a `caller` this is just the work on its own transaction: no step is checked and
     /// none is written.
@@ -1155,7 +1155,7 @@ impl PostgresSystemDatabase {
             return Ok(value);
         };
         let checkpoint =
-            |error: Error| error.not_recorded(caller.workflow_id, Some(caller.step_id));
+            |error: Error| error.while_recording(caller.workflow_id, Some(caller.step_id));
 
         // Check, then work: the owner check comes first, so a refusal rolls the work back with
         // it, and the work and its record commit together under the lock the check took.
@@ -1325,7 +1325,7 @@ impl PostgresSystemDatabase {
     ///   [`with_retry`], which runs the whole step again.
     /// - **Recorded** — the failure itself is returned, and a replay raises it again.
     /// - **The record fails** — that failure is returned instead, through
-    ///   [`Error::not_recorded`], and the step stays unrecorded. A connection loss or a conflict
+    ///   [`Error::while_recording`], and the step stays unrecorded. A connection loss or a conflict
     ///   has `with_retry` run the step again from the check; anything else is
     ///   [`Error::NotRecorded`], which leaves the workflow for recovery, since a failure
     ///   nothing recorded is not the call's answer.
@@ -1372,7 +1372,7 @@ impl PostgresSystemDatabase {
                     encode_error = %encode_error,
                     "the step failed, but its error could not be encoded to record it"
                 );
-                return encode_error.not_recorded(workflow_id, Some(step_id));
+                return encode_error.while_recording(workflow_id, Some(step_id));
             }
         };
         let record = async {
@@ -1406,7 +1406,7 @@ impl PostgresSystemDatabase {
                 );
                 error
             }
-            Err(record_error) => record_error.not_recorded(workflow_id, Some(step_id)),
+            Err(record_error) => record_error.while_recording(workflow_id, Some(step_id)),
         }
     }
 
@@ -1444,7 +1444,7 @@ impl PostgresSystemDatabase {
             return Ok(value);
         };
         let checkpoint =
-            |error: Error| error.not_recorded(caller.workflow_id, Some(caller.step_id));
+            |error: Error| error.while_recording(caller.workflow_id, Some(caller.step_id));
 
         let (conn, recorded) = async {
             let mut conn = StepConn::Transactional(Box::new(self.pool.begin().await?));
@@ -3372,7 +3372,7 @@ impl PostgresSystemDatabase {
         // The checkpoint's own failures, outside: the answer inside is a replay's or a refusal's,
         // and a recorded sleep this build cannot read back is the call's answer, not a failure to
         // record it.
-        .map_err(|error| error.not_recorded(workflow_id, Some(step_id)))?
+        .map_err(|error| error.while_recording(workflow_id, Some(step_id)))?
     }
 }
 
@@ -5896,7 +5896,7 @@ impl SystemDatabase for PostgresSystemDatabase {
         // A failure of the receive, as its caller sees it: the receive not recorded at its step.
         // Not applied to the deadline below, which answers a replay it cannot read back with that
         // failure as the step's answer, nor to the step check, which applies it itself.
-        let not_recorded = |error: Error| error.not_recorded(workflow_id, Some(step_id));
+        let while_recording = |error: Error| error.while_recording(workflow_id, Some(step_id));
 
         // A replay returns the message the first run took and does not take another. Including the
         // `None` a timeout produced — taking a message on replay would deliver, to one workflow,
@@ -5979,7 +5979,7 @@ impl SystemDatabase for PostgresSystemDatabase {
                     .is_some())
             })
             .await
-            .map_err(not_recorded)?;
+            .map_err(while_recording)?;
 
             // Past the deadline and exactly on it are the same answer — no time left — and
             // `saturating_duration_since` reports both as zero. Leaving the zero case to the wait
@@ -6109,7 +6109,7 @@ impl SystemDatabase for PostgresSystemDatabase {
                     Ok(Take::Answered(message))
                 })
                 .await
-                .map_err(not_recorded)?;
+                .map_err(while_recording)?;
                 if let Take::Answered(answer) = take {
                     return Ok(answer);
                 }
@@ -6331,7 +6331,7 @@ impl SystemDatabase for PostgresSystemDatabase {
             Ok(found)
         })
         .await
-        .map_err(|error| error.not_recorded(workflow_id, Some(step_id)))
+        .map_err(|error| error.while_recording(workflow_id, Some(step_id)))
     }
 
     async fn check_step_at_or_after(
@@ -6424,7 +6424,7 @@ impl SystemDatabase for PostgresSystemDatabase {
             Ok(())
         })
         .await
-        .map_err(|error| error.not_recorded(workflow_id, Some(step_id)))
+        .map_err(|error| error.while_recording(workflow_id, Some(step_id)))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -6624,8 +6624,8 @@ impl SystemDatabase for PostgresSystemDatabase {
         // A failure of this read, as a workflow caller sees it: the read not recorded at its step.
         // Not applied to the deadline below, which answers a replay it cannot read back with that
         // failure as the step's answer, nor to the step check, which applies it itself.
-        let not_recorded = |error: Error| match caller {
-            Some(caller) => error.not_recorded(caller.workflow_id, Some(caller.step_id)),
+        let while_recording = |error: Error| match caller {
+            Some(caller) => error.while_recording(caller.workflow_id, Some(caller.step_id)),
             None => error,
         };
 
@@ -6703,13 +6703,15 @@ impl SystemDatabase for PostgresSystemDatabase {
                     .await?)
             })
             .await
-            .map_err(not_recorded)?;
+            .map_err(while_recording)?;
             if let Some(row) = row {
                 break Some(EncodedValue {
-                    value: row.try_get("value").map_err(|e| not_recorded(e.into()))?,
+                    value: row
+                        .try_get("value")
+                        .map_err(|e| while_recording(e.into()))?,
                     serialization: row
                         .try_get("serialization")
-                        .map_err(|e| not_recorded(e.into()))?,
+                        .map_err(|e| while_recording(e.into()))?,
                 });
             }
 
@@ -6822,7 +6824,7 @@ impl SystemDatabase for PostgresSystemDatabase {
             Ok(found.cloned())
         })
         .await
-        .map_err(not_recorded)
+        .map_err(while_recording)
     }
 
     async fn get_all_notifications(

@@ -110,7 +110,7 @@ where
                 )
                 .await
                 .map_err(|error| {
-                    Error::from_execution(error.not_recorded(workflow_id, Some(step_id)))
+                    Error::from_execution(error.while_recording(workflow_id, Some(step_id)))
                 })?;
             Ok(())
         },

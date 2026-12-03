@@ -441,7 +441,8 @@ impl Error {
         }
     }
 
-    /// This failure of recording a step, or a workflow's outcome, as the caller should see it.
+    /// This failure, met while recording a step or a workflow's outcome, as the caller should see
+    /// it.
     ///
     /// A permanent backend failure or a value this build cannot read becomes
     /// [`NotRecorded`](Error::NotRecorded): a step would record either as its answer, but this one
@@ -451,7 +452,7 @@ impl Error {
     /// would change.
     ///
     /// `step_id` is the step being recorded, or `None` for the workflow's own outcome.
-    pub(crate) fn not_recorded(self, workflow_id: &str, step_id: Option<i32>) -> Self {
+    pub(crate) fn while_recording(self, workflow_id: &str, step_id: Option<i32>) -> Self {
         match self {
             Error::Backend(BackendError {
                 kind: BackendErrorKind::Permanent,
@@ -604,7 +605,7 @@ mod tests {
         );
         assert!(
             !backend(BackendErrorKind::Permanent)
-                .not_recorded("wf", Some(0))
+                .while_recording("wf", Some(0))
                 .should_record()
         );
     }
@@ -614,7 +615,7 @@ mod tests {
     #[test]
     fn only_a_recordable_failure_becomes_not_recorded() {
         assert_eq!(
-            backend(BackendErrorKind::Permanent).not_recorded("wf", Some(3)),
+            backend(BackendErrorKind::Permanent).while_recording("wf", Some(3)),
             Error::NotRecorded {
                 workflow_id: "wf".to_owned(),
                 step_id: Some(3),
@@ -622,20 +623,20 @@ mod tests {
             }
         );
         assert!(matches!(
-            Error::Malformed("unreadable".to_owned()).not_recorded("wf", Some(3)),
+            Error::Malformed("unreadable".to_owned()).while_recording("wf", Some(3)),
             Error::NotRecorded { .. }
         ));
         assert!(matches!(
             Error::UnknownSerialization {
                 name: "pickle".to_owned(),
             }
-            .not_recorded("wf", Some(3)),
+            .while_recording("wf", Some(3)),
             Error::NotRecorded { .. }
         ));
         // The workflow's own outcome has no step, and says so.
         assert_eq!(
             backend(BackendErrorKind::Permanent)
-                .not_recorded("wf", None)
+                .while_recording("wf", None)
                 .to_string(),
             "workflow wf could not record its outcome: system database error: boom"
         );
@@ -654,7 +655,7 @@ mod tests {
                 detail: "must not be empty".to_owned(),
             },
         ] {
-            assert_eq!(kept.clone().not_recorded("wf", Some(3)), kept);
+            assert_eq!(kept.clone().while_recording("wf", Some(3)), kept);
         }
     }
 }

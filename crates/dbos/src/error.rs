@@ -776,18 +776,30 @@ impl<E> Error<E> {
     /// either, so the step it arose at does not record it. Another workflow's, read back from its
     /// recorded outcome, is that workflow's outcome, and the caller's answer like any other.
     pub(crate) fn is_nondeterminism(&self) -> bool {
-        self.nondeterministic_workflow().is_some()
+        matches!(
+            self,
+            Error::SystemDatabase(
+                crate::sysdb::Error::UnexpectedStep { .. }
+                    | crate::sysdb::Error::StepNondeterminism { .. }
+            )
+        )
     }
 
-    /// The workflow whose code no longer matches its history, if that is what this is: see
-    /// [`is_nondeterminism`](Self::is_nondeterminism).
-    pub(crate) fn nondeterministic_workflow(&self) -> Option<&str> {
+    /// Whether this is [nondeterminism](Self::is_nondeterminism) in `workflow_id`'s own code,
+    /// rather than another workflow's read back from its recorded outcome.
+    pub(crate) fn is_nondeterminism_of(&self, workflow_id: &str) -> bool {
         match self {
             Error::SystemDatabase(
-                crate::sysdb::Error::UnexpectedStep { workflow_id, .. }
-                | crate::sysdb::Error::StepNondeterminism { workflow_id, .. },
-            ) => Some(workflow_id),
-            _ => None,
+                crate::sysdb::Error::UnexpectedStep {
+                    workflow_id: diverged,
+                    ..
+                }
+                | crate::sysdb::Error::StepNondeterminism {
+                    workflow_id: diverged,
+                    ..
+                },
+            ) => diverged == workflow_id,
+            _ => false,
         }
     }
 
@@ -1127,7 +1139,7 @@ mod tests {
                 sqlstate: None,
                 kind: crate::sysdb::BackendErrorKind::Connection,
             }),
-            permanent().not_recorded("wf-1", Some(0)),
+            permanent().while_recording("wf-1", Some(0)),
             crate::sysdb::Error::WorkflowCancelled {
                 workflow_id: "wf-1".to_owned(),
             },

@@ -235,7 +235,7 @@ where
             // body's failure, which the enclosing step records or retries like any other, so it is
             // returned as it is: that step has recorded nothing yet.
             .map_err(|error| match written_by {
-                WrittenBy::Workflow => error.not_recorded(workflow_id, Some(step_id)),
+                WrittenBy::Workflow => error.while_recording(workflow_id, Some(step_id)),
                 WrittenBy::Step => error,
             })
             .map_err(Error::from_execution)

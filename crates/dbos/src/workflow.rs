@@ -1573,7 +1573,7 @@ pub(crate) async fn create<R, E>(
         // the child and its record there are one write.
         Err(Error::SystemDatabase(error)) => {
             return Err(Error::SystemDatabase(match &parent {
-                Some(parent) => error.not_recorded(parent.workflow_id(), Some(parent.step_id)),
+                Some(parent) => error.while_recording(parent.workflow_id(), Some(parent.step_id)),
                 None => error,
             }));
         }
@@ -2101,7 +2101,7 @@ impl Parent<'_> {
                      to record it"
                 );
                 return Error::SystemDatabase(
-                    encode_error.not_recorded(self.workflow_id(), Some(self.step_id)),
+                    encode_error.while_recording(self.workflow_id(), Some(self.step_id)),
                 );
             }
         };
@@ -2166,7 +2166,7 @@ impl Parent<'_> {
             )
             .await
             .map_err(|error| {
-                Error::from_execution(error.not_recorded(self.workflow_id(), Some(self.step_id)))
+                Error::from_execution(error.while_recording(self.workflow_id(), Some(self.step_id)))
             })
     }
 }
@@ -2464,7 +2464,9 @@ async fn execute(
         );
         // A signal wherever it lands: a parent awaiting this workflow in the same process gets it
         // too, and a permanent failure of this write says nothing about either workflow's outcome.
-        Failure::Control(Error::SystemDatabase(error.not_recorded(workflow_id, None)))
+        Failure::Control(Error::SystemDatabase(
+            error.while_recording(workflow_id, None),
+        ))
     })?;
 
     match write {
