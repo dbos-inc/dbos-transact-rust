@@ -106,7 +106,8 @@ pub(crate) struct Environment {
 }
 
 impl std::fmt::Debug for Environment {
-    /// Hand-written so that DBOS Cloud's Conductor key is never printed.
+    /// Hand-written so that DBOS Cloud's Conductor key, and credentials in its Conductor URL or in
+    /// `DBOS_DOMAIN`, are never printed.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let Self {
             cloud,
@@ -127,8 +128,14 @@ impl std::fmt::Debug for Environment {
             .field("executor_id", executor_id)
             .field("conductor_app_name", conductor_app_name)
             .field("conductor_key", &redacted(conductor_key.as_deref()))
-            .field("conductor_url", conductor_url)
-            .field("dbos_domain", dbos_domain)
+            .field(
+                "conductor_url",
+                &conductor_url.as_deref().map(without_credentials),
+            )
+            .field(
+                "dbos_domain",
+                &dbos_domain.as_deref().map(without_credentials),
+            )
             .finish()
     }
 }
@@ -684,6 +691,55 @@ mod tests {
         let printed = format!("{:?}", cloud_with_conductor());
         assert!(!printed.contains("cloud-key"), "{printed}");
         assert!(printed.contains("<redacted>"), "{printed}");
+    }
+
+    #[test]
+    fn the_environment_masks_credentials_in_the_cloud_conductor_url() {
+        let printed = |url: &str| {
+            format!(
+                "{:?}",
+                Environment {
+                    conductor_url: Some(url.to_owned()),
+                    ..cloud_with_conductor()
+                }
+            )
+        };
+        let text = printed("wss://user:secret@conductor.example/v1alpha1");
+        assert!(!text.contains("secret"), "{text}");
+        assert!(!text.contains("user"), "{text}");
+        assert!(
+            text.contains(r#"conductor_url: Some("wss://***@conductor.example/v1alpha1")"#),
+            "{text}"
+        );
+        let text = printed("wss://user:p@ss/word@conductor.example/v1alpha1");
+        assert!(!text.contains("user"), "{text}");
+        assert!(!text.contains("p@ss"), "{text}");
+        assert!(!text.contains("word"), "{text}");
+        let text = printed("user:secret@conductor.example");
+        assert!(
+            text.contains(r#"conductor_url: Some("***@conductor.example")"#),
+            "{text}"
+        );
+        let text = format!("{:?}", cloud_with_conductor());
+        assert!(
+            text.contains(r#"conductor_url: Some("wss://conductor.example/v1alpha1")"#),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn the_environment_masks_credentials_in_dbos_domain() {
+        let env = Environment {
+            dbos_domain: Some("user:pass@conductor.example".to_owned()),
+            ..deployed()
+        };
+        let printed = format!("{env:?}");
+        assert!(!printed.contains("user"), "{printed}");
+        assert!(!printed.contains("pass"), "{printed}");
+        assert!(
+            printed.contains(r#"dbos_domain: Some("***@conductor.example")"#),
+            "{printed}"
+        );
     }
 
     #[test]
