@@ -107,7 +107,7 @@ pub struct ConductorOptions {
 }
 
 impl std::fmt::Debug for ConductorOptions {
-    /// Hand-written so that the key is never printed.
+    /// Hand-written so that the key, and credentials in the URL, are never printed.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let Self {
             url,
@@ -117,7 +117,7 @@ impl std::fmt::Debug for ConductorOptions {
             metadata_only_mode,
         } = self;
         f.debug_struct("ConductorOptions")
-            .field("url", url)
+            .field("url", &crate::identity::without_credentials(url))
             .field("key", &crate::identity::redacted(Some(key)))
             .field("app_name", app_name)
             .field("executor_metadata", executor_metadata)
@@ -363,5 +363,26 @@ mod tests {
         let printed = format!("{options:?}");
         assert!(!printed.contains("s3cret-key"), "{printed}");
         assert!(printed.contains("<redacted>"), "{printed}");
+    }
+
+    #[test]
+    fn conductor_options_mask_credentials_in_the_url() {
+        let options = ConductorOptions {
+            url: "wss://user:p@ss/word@conductor.example/conductor/v1alpha1".to_owned(),
+            key: "s3cret-key".to_owned(),
+            app_name: "app".to_owned(),
+            executor_metadata: None,
+            metadata_only_mode: false,
+        };
+        let printed = format!("{options:?}");
+        assert!(!printed.contains("user"), "{printed}");
+        assert!(!printed.contains("p@ss"), "{printed}");
+        assert!(!printed.contains("word"), "{printed}");
+        assert!(
+            printed.contains(r#"url: "wss://***@conductor.example/conductor/v1alpha1""#),
+            "{printed}"
+        );
+        assert!(!printed.contains("s3cret-key"), "{printed}");
+        assert!(printed.contains(r#"key: "<redacted>""#), "{printed}");
     }
 }
