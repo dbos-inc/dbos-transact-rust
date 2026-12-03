@@ -1014,6 +1014,33 @@ impl std::ops::DerefMut for StepConn {
     }
 }
 
+/// `error`, encoded by `codec` to record as the outcome of `step_name` at `step_id`, or the
+/// failure to encode it as [`Error::NotRecorded`] at that step.
+///
+/// A custom serializer may fail to encode an error. Then nothing is recorded, and the encoding
+/// failure is what the caller sees, as `NotRecorded`, so the step is decided afresh on recovery
+/// rather than answered by an error nothing recorded. The error itself is logged, since the one
+/// returned no longer carries it.
+fn encode_step_error(
+    workflow_id: &str,
+    step_id: i32,
+    step_name: &str,
+    codec: &dyn StepCodec,
+    error: &Error,
+) -> Result<EncodedValue, Error> {
+    encode_step_value(error, codec, "an error").map_err(|encode_error| {
+        tracing::warn!(
+            workflow_id,
+            step_id,
+            step_name,
+            %error,
+            %encode_error,
+            "the step failed, but its error could not be encoded to record it"
+        );
+        encode_error.while_recording(workflow_id, Some(step_id))
+    })
+}
+
 /// What a replayed step hands back, decoded from the row that recorded it.
 ///
 /// A recorded failure comes back as the error it was, so the replay takes the branch the original
@@ -1355,23 +1382,9 @@ impl PostgresSystemDatabase {
             codec,
             ..
         } = caller;
-        // A custom serializer may fail to encode the error. Then the error stays unrecorded and the
-        // encoding failure is what the caller sees, as `NotRecorded`: the step runs again on
-        // recovery rather than the workflow failing with a reply nothing recorded. The error itself
-        // is logged, since the one returned no longer carries it.
-        let recorded = match encode_step_value(&error, codec, "an error") {
+        let recorded = match encode_step_error(workflow_id, step_id, step_name, codec, &error) {
             Ok(recorded) => recorded,
-            Err(encode_error) => {
-                tracing::warn!(
-                    workflow_id,
-                    step_id,
-                    step_name,
-                    error = %error,
-                    encode_error = %encode_error,
-                    "the step failed, but its error could not be encoded to record it"
-                );
-                return encode_error.while_recording(workflow_id, Some(step_id));
-            }
+            Err(not_recorded) => return not_recorded,
         };
         let record = async {
             let mut tx = self.pool.begin().await?;
@@ -3335,22 +3348,8 @@ impl PostgresSystemDatabase {
                     (Outcome::Output(Some(&encoded.value)), completed_at)
                 }
                 (Err(refusal), SleepKind::Durable(codec)) => {
-                    // A custom serializer may fail to encode the refusal. Then nothing is
-                    // recorded and the encoding failure is what the caller sees, as
-                    // `NotRecorded`, so the position is decided afresh next time rather than
-                    // answered by a refusal nothing recorded.
-                    encoded = encode_step_value(refusal, codec, "an error").inspect_err(
-                        |encode_error| {
-                            tracing::warn!(
-                                workflow_id,
-                                step_id,
-                                error = %refusal,
-                                encode_error = %encode_error,
-                                "the sleep was refused, but the refusal could not be encoded to \
-                                 record it"
-                            );
-                        },
-                    )?;
+                    encoded =
+                        encode_step_error(workflow_id, step_id, step_names::SLEEP, codec, refusal)?;
                     (Outcome::Error(&encoded.value), started_at)
                 }
                 // A deadline too far out is held at the largest instant above, never refused.
@@ -6489,21 +6488,7 @@ impl SystemDatabase for PostgresSystemDatabase {
             codec,
             owner_xid,
         } = caller;
-        // A custom serializer may fail to encode the error. Then nothing is recorded and the
-        // encoding failure is what the caller sees, as `NotRecorded`, so the step is decided
-        // afresh on recovery. The error itself is logged, since the one returned no longer
-        // carries it.
-        let recorded = encode_step_value(error, codec, "an error").map_err(|encode_error| {
-            tracing::warn!(
-                workflow_id,
-                step_id,
-                step_name,
-                %error,
-                %encode_error,
-                "the step failed, but its error could not be encoded to record it"
-            );
-            encode_error.while_recording(workflow_id, Some(step_id))
-        })?;
+        let recorded = encode_step_error(workflow_id, step_id, step_name, codec, error)?;
         self.record_step(
             workflow_id,
             step_id,
@@ -9531,7 +9516,7 @@ mod tests {
         split_database, status_list_sql, step_listing_query, timed_out_sweep_sql, with_retry,
     };
     use crate::sysdb::types::{
-        EncodedValue, NewWorkflow, Outcome, StepCaller, StepCodec, Timestamp,
+        EncodedValue, NewWorkflow, Outcome, StepCaller, StepCodec, StepTiming, Timestamp,
         WorkflowIdReusePolicy, WorkflowStatus,
     };
     use crate::sysdb::{BackendError, BackendErrorKind, Error, SystemDatabase};
@@ -10159,6 +10144,50 @@ mod tests {
             "nothing is recorded"
         );
         assert_eq!(name_of_caller(sys).await.as_deref(), Some("checkout"));
+    }
+
+    /// **An error that can't be encoded is `NotRecorded`** when a caller records it as a step's
+    /// outcome itself, as a refused child start is: nothing is written, and the encoding failure
+    /// carries the step.
+    #[tokio::test]
+    async fn an_error_its_codec_cannot_encode_is_not_recorded() {
+        let (sys, _db) = caller().await;
+        let broken = StepCaller {
+            codec: &BrokenCodec,
+            ..unit_caller().unwrap()
+        };
+        let refused = Error::InvalidInput {
+            field: "queue".into(),
+            detail: "is not registered".to_owned(),
+        };
+        let started_at = Timestamp::now();
+
+        let outcome = sys
+            .record_step_error(
+                broken,
+                STEP,
+                &refused,
+                StepTiming {
+                    started_at,
+                    completed_at: started_at,
+                },
+            )
+            .await
+            .unwrap_err();
+
+        assert!(
+            matches!(
+                &outcome,
+                Error::NotRecorded { workflow_id, step_id: Some(0), error }
+                    if workflow_id == "wf-caller" && matches!(**error, Error::Malformed(_))
+            ),
+            "{outcome:?}"
+        );
+        assert_eq!(
+            sys.check_step("wf-caller", 0, STEP).await.unwrap(),
+            None,
+            "nothing is recorded"
+        );
     }
 
     /// **A check or a commit that fails is `NotRecorded` too**, in either runner: a permanent
