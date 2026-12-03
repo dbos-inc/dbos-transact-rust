@@ -464,9 +464,9 @@ impl Error {
     /// included, or a failure the call records as its outcome.
     ///
     /// **Private to this layer**, so it is applied where those two facts are known: in the method
-    /// that takes the caller's step, which returns its failures already wrapped. A step whose
-    /// failure no one method meets, such as a child start or a parent's await of a child, goes
-    /// through [`StepPosition::while_recording`](crate::checkpoint::StepPosition::while_recording)
+    /// that takes the caller's step, which returns its failures already wrapped. The one step
+    /// whose failure no method meets, a parent's await of a child in this process, goes through
+    /// [`StepPosition::while_recording`](crate::checkpoint::StepPosition::while_recording)
     /// instead.
     pub(in crate::sysdb) fn while_recording(self, workflow_id: &str, step_id: Option<i32>) -> Self {
         match self {
@@ -489,12 +489,9 @@ impl crate::checkpoint::StepPosition<'_> {
     /// `error`, met by the call at this step, as the caller should see it: see
     /// [`Error::while_recording`].
     ///
-    /// For the steps whose failure no one system-database method meets, so none could wrap it:
-    ///
-    /// - **a child start**, which may also look up a deduplication key's holder before the parent
-    ///   records the child it joined;
-    /// - **a parent's await of a child**, whose failure may come from the child's own execution
-    ///   rather than from a call holding the parent's step.
+    /// For the one step whose failure no system-database method meets, so none could wrap it: a
+    /// parent's await of a child running in this process, whose failure comes from the child's
+    /// own execution rather than from a call holding the parent's step.
     ///
     /// Every other call's failures are wrapped by the system-database method that holds its step.
     pub(crate) fn while_recording(self, error: Error) -> Error {

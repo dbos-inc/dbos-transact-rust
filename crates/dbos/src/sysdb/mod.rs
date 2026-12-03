@@ -1664,10 +1664,14 @@ pub trait SystemDatabase: Send + Sync {
     /// partial index makes `(queue_name, deduplication_id)` unique wherever the key is set, so at
     /// most one row can match. That the index is global rather than per-application is the same
     /// shared-database question queue names raise; it is not this method's to answer.
+    ///
+    /// `caller` is the workflow starting a child under the key and the step the start is recorded
+    /// at, if it is one: a failure of the read is then [`Error::NotRecorded`] at that step.
     async fn get_deduplication_key_holder(
         &self,
         queue_name: &str,
         deduplication_id: &str,
+        caller: Option<(&str, i32)>,
     ) -> Result<Option<String>, Error>;
 
     /// Removes a queue from the registry.

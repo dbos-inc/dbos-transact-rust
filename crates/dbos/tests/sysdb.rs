@@ -13922,7 +13922,7 @@ async fn the_deduplication_key_holder_is_read_by_queue_and_key() {
         .unwrap();
 
     assert_eq!(
-        sys.get_deduplication_key_holder("orders", "cart-1")
+        sys.get_deduplication_key_holder("orders", "cart-1", None)
             .await
             .unwrap()
             .as_deref(),
@@ -13932,13 +13932,13 @@ async fn the_deduplication_key_holder_is_read_by_queue_and_key() {
     // The key is scoped to its queue, and an unheld key is `None` rather than an error — the
     // caller retries its insert instead of reporting a conflict it can no longer see.
     assert_eq!(
-        sys.get_deduplication_key_holder("shipping", "cart-1")
+        sys.get_deduplication_key_holder("shipping", "cart-1", None)
             .await
             .unwrap(),
         None
     );
     assert_eq!(
-        sys.get_deduplication_key_holder("orders", "cart-2")
+        sys.get_deduplication_key_holder("orders", "cart-2", None)
             .await
             .unwrap(),
         None
@@ -13993,7 +13993,7 @@ async fn finishing_releases_the_deduplication_key() {
     );
 
     assert_eq!(
-        sys.get_deduplication_key_holder("orders", "cart-1")
+        sys.get_deduplication_key_holder("orders", "cart-1", None)
             .await
             .unwrap(),
         None,
@@ -14012,7 +14012,7 @@ async fn finishing_releases_the_deduplication_key() {
         .await
         .unwrap();
     assert_eq!(
-        sys.get_deduplication_key_holder("orders", "cart-1")
+        sys.get_deduplication_key_holder("orders", "cart-1", None)
             .await
             .unwrap()
             .as_deref(),

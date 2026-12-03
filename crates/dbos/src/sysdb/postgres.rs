@@ -8388,6 +8388,7 @@ impl SystemDatabase for PostgresSystemDatabase {
         &self,
         queue_name: &str,
         deduplication_id: &str,
+        caller: Option<(&str, i32)>,
     ) -> Result<Option<String>, Error> {
         let workflow_table = self.tables.workflow_status.as_str();
         let pool = &self.pool;
@@ -8416,6 +8417,12 @@ impl SystemDatabase for PostgresSystemDatabase {
             },
         )
         .await
+        // The read decides what the parent records at the start's step, so a failure of it is
+        // that step not recorded.
+        .map_err(|error| match caller {
+            Some((workflow_id, step_id)) => error.while_recording(workflow_id, Some(step_id)),
+            None => error,
+        })
     }
 
     async fn get_queue(&self, name: &str) -> Result<Option<QueueRecord>, Error> {
