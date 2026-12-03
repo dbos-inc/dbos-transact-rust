@@ -628,7 +628,9 @@ pub mod __enterprise {
     pub use crate::alert::AlertHandler;
     pub use crate::enterprise::{
         ConductorConnection, ConductorOptions, EnterpriseEngine, EnterpriseProvider,
+        EntitlementAnswer, EntitlementFailure, EntitlementRequest, RequestHeader,
     };
-    // `ConductorConnection` is declared with this macro, so implementations need it too.
+    // `ConductorConnection` and `EnterpriseProvider` are declared with this macro, so
+    // implementations need it too.
     pub use async_trait::async_trait;
 }

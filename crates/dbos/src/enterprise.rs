@@ -9,7 +9,7 @@
 //! crate pins `dbos = "=0.7.N"`.
 
 use std::sync::Arc;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use crate::alert::AlertHandler;
 use crate::config::Config;
@@ -64,7 +64,9 @@ impl std::fmt::Debug for Enterprise {
     }
 }
 
-/// What an enterprise crate provides, one factory per feature. Only Conductor so far.
+/// What an enterprise crate provides, one factory per feature, and the transport of the
+/// entitlement check.
+#[async_trait::async_trait]
 pub trait EnterpriseProvider: Send + Sync + 'static {
     /// Builds the Conductor client without connecting or spawning, which is
     /// [`ConductorConnection::start`]'s job. Called during launch, after the system database is
@@ -74,6 +76,96 @@ pub trait EnterpriseProvider: Send + Sync + 'static {
         engine: EnterpriseEngine,
         options: ConductorOptions,
     ) -> Result<Box<dyn ConductorConnection>>;
+
+    /// Sends the entitlement check's one request: a `GET` of [`url`](EntitlementRequest::url)
+    /// carrying exactly [`headers`](EntitlementRequest::headers), and returns Conductor's answer,
+    /// whatever its status. Called during launch, before the system database is connected, when
+    /// the configuration turns on an enterprise feature.
+    ///
+    /// - **One deadline** of [`timeout`](EntitlementRequest::timeout) bounds the whole exchange,
+    ///   connecting and the body included. Past it the exchange is dropped and fails
+    ///   [`InFlight`](EntitlementFailure::InFlight) with the reason `no answer within <ms> ms`.
+    /// - **Never follows a redirect**: that would carry the key to whatever host it names. A 3xx
+    ///   is returned as an answer like any other.
+    /// - **Fails [`NotSent`](EntitlementFailure::NotSent)** for a request it refuses before
+    ///   sending anything, such as a header value it cannot write. The check never fails open on
+    ///   that, so nothing that refuses to send can stand in for an outage.
+    /// - **Fails [`InFlight`](EntitlementFailure::InFlight)** for anything after that: a refused
+    ///   connection, a TLS failure, the deadline, an answer it cannot read (a malformed status line
+    ///   or `Content-Length`). The check counts these as Conductor being unreachable.
+    ///
+    /// The default sends nothing and fails `NotSent`, so a provider without a transport fails the
+    /// check closed.
+    async fn request_entitlements(
+        &self,
+        request: EntitlementRequest,
+    ) -> std::result::Result<EntitlementAnswer, EntitlementFailure> {
+        let _ = request;
+        Err(EntitlementFailure::NotSent)
+    }
+}
+
+/// The entitlement check's request to Conductor, for
+/// [`EnterpriseProvider::request_entitlements`] to send.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EntitlementRequest {
+    /// The route to `GET`, an `http://` or `https://` URL without credentials, query or fragment.
+    pub url: String,
+    /// The request's headers, each to be sent as given.
+    pub headers: Vec<RequestHeader>,
+    /// How long the whole exchange may take, body included.
+    pub timeout: Duration,
+}
+
+/// One header of an [`EntitlementRequest`].
+#[derive(Clone, PartialEq, Eq)]
+pub struct RequestHeader {
+    /// The header's name, such as `Authorization`.
+    pub name: &'static str,
+    /// Its value, which for `Authorization` carries the key.
+    pub value: String,
+}
+
+impl std::fmt::Debug for RequestHeader {
+    /// Hand-written so that the key in `Authorization` is never printed.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self { name, value } = self;
+        let value: &dyn std::fmt::Debug = if name.eq_ignore_ascii_case("authorization") {
+            &"<redacted>"
+        } else {
+            value
+        };
+        f.debug_struct("RequestHeader")
+            .field("name", name)
+            .field("value", value)
+            .finish()
+    }
+}
+
+/// Conductor's answer to an [`EntitlementRequest`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EntitlementAnswer {
+    /// The HTTP status.
+    pub status: u16,
+    /// The `X-DBOS-Error` header, Conductor's machine-readable error code, if the answer has one.
+    pub error_code: Option<String>,
+    /// The body, decoded as UTF-8, whatever the status.
+    pub body: String,
+}
+
+/// Why an [`EntitlementRequest`] got no answer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EntitlementFailure {
+    /// The request was refused before anything was sent. Never an outage, so the check fails
+    /// closed even against DBOS's hosted Conductor.
+    NotSent,
+    /// The exchange failed once under way: Conductor could not be reached, or its answer could not
+    /// be read, in time. An outage.
+    InFlight {
+        /// What went wrong, in words the check quotes in its error or warning. The check masks
+        /// the key wherever it appears here.
+        reason: String,
+    },
 }
 
 /// The Conductor client, as launch and shutdown drive it.
@@ -349,6 +441,43 @@ mod tests {
         assert_eq!(options.app_name, "app");
         assert_eq!(options.executor_metadata, Some(metadata));
         assert!(options.metadata_only_mode);
+    }
+
+    /// A provider that never overrode the request fails the check closed, as a request that
+    /// could not be sent rather than an outage.
+    #[tokio::test]
+    async fn without_a_transport_the_request_is_never_sent() {
+        let request = EntitlementRequest {
+            url: "https://cloud.dbos.dev/conductor/v2/entitlements".to_owned(),
+            headers: Vec::new(),
+            timeout: Duration::from_secs(10),
+        };
+        assert_eq!(
+            Nothing.request_entitlements(request).await,
+            Err(EntitlementFailure::NotSent)
+        );
+    }
+
+    #[test]
+    fn an_entitlement_request_never_prints_the_key() {
+        let request = EntitlementRequest {
+            url: "https://cloud.dbos.dev/conductor/v2/entitlements".to_owned(),
+            headers: vec![
+                RequestHeader {
+                    name: "Accept",
+                    value: "application/json".to_owned(),
+                },
+                RequestHeader {
+                    name: "Authorization",
+                    value: "Bearer s3cret-key".to_owned(),
+                },
+            ],
+            timeout: Duration::from_secs(10),
+        };
+        let printed = format!("{request:?}");
+        assert!(!printed.contains("s3cret-key"), "{printed}");
+        assert!(printed.contains("<redacted>"), "{printed}");
+        assert!(printed.contains("application/json"), "{printed}");
     }
 
     #[test]
