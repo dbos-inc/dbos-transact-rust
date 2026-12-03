@@ -314,6 +314,8 @@ mod handle;
 mod identity;
 #[cfg(feature = "engine")]
 mod instance;
+#[cfg(all(test, feature = "engine"))]
+mod log_capture;
 #[cfg(feature = "engine")]
 mod management;
 #[cfg(feature = "engine")]
