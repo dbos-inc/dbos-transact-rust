@@ -303,6 +303,8 @@ mod enqueue;
 #[cfg(feature = "engine")]
 mod enterprise;
 #[cfg(feature = "engine")]
+mod entitlements;
+#[cfg(feature = "engine")]
 mod error;
 #[cfg(feature = "engine")]
 mod event;

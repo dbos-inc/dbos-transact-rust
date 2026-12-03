@@ -355,11 +355,7 @@ pub(crate) fn resolve_conductor(
         return Ok(None);
     };
     let Some(enterprise) = &config.enterprise else {
-        return Err(Error::Config(format!(
-            "connecting to DBOS Conductor needs the {ENTERPRISE_CRATE} crate: add it to \
-             Cargo.toml and register it with `enterprise: Some({}::enterprise())` in the Config",
-            ENTERPRISE_CRATE.replace('-', "_"),
-        )));
+        return Err(missing_crate("connecting to DBOS Conductor"));
     };
     Ok(Some((
         enterprise.clone(),
@@ -371,6 +367,15 @@ pub(crate) fn resolve_conductor(
             metadata_only_mode: config.conductor_metadata_only_mode,
         },
     )))
+}
+
+/// The launch error for `what`, which needs the enterprise crate when none is registered.
+pub(crate) fn missing_crate(what: &str) -> Error {
+    Error::Config(format!(
+        "{what} needs the {ENTERPRISE_CRATE} crate: add it to Cargo.toml and register it with \
+         `enterprise: Some({}::enterprise())` in the Config",
+        ENTERPRISE_CRATE.replace('-', "_"),
+    ))
 }
 
 #[cfg(test)]
