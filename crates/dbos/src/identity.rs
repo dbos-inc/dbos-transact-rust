@@ -18,6 +18,8 @@
 //! Nothing computes a version when none is supplied; a missing version is an error — see
 //! [`Config::app_version`].
 
+use std::borrow::Cow;
+
 use crate::config::Config;
 use crate::{Error, Result};
 
@@ -204,6 +206,39 @@ pub(crate) fn redacted(secret: Option<&str>) -> &'static str {
         "<redacted>"
     } else {
         "<unset>"
+    }
+}
+
+/// How a `Debug` impl prints a Conductor URL: everything between the scheme and the URL's last
+/// `@` becomes `***`, so `wss://user:pass@host/path` prints as `wss://***@host/path`. Not parsed,
+/// so a raw `@` or `/` in the password is masked too. A URL with no `@` prints as written. The
+/// cost: an `@` in the path or query of a URL with no credentials masks too, so
+/// `ws://host/p?x=a@b` prints as `ws://***@b`.
+pub(crate) fn without_credentials(url: &str) -> Cow<'_, str> {
+    let Some(at) = url.rfind('@') else {
+        return Cow::Borrowed(url);
+    };
+    // Neither whitespace nor a scheme holds an `@`, so the prefix ends before `at`.
+    let prefix = scheme_end(url);
+    Cow::Owned(format!("{}***{}", &url[..prefix], &url[at..]))
+}
+
+/// Where `url`'s leading `scheme://` ends, after any leading whitespace (the URL is used
+/// trimmed), or 0 if it has none.
+fn scheme_end(url: &str) -> usize {
+    let start = url.len() - url.trim_start().len();
+    let bytes = &url.as_bytes()[start..];
+    if !bytes.first().is_some_and(u8::is_ascii_alphabetic) {
+        return 0;
+    }
+    let name = bytes
+        .iter()
+        .position(|b| !(b.is_ascii_alphanumeric() || matches!(b, b'+' | b'.' | b'-')))
+        .unwrap_or(bytes.len());
+    if bytes[name..].starts_with(b"://") {
+        start + name + 3
+    } else {
+        0
     }
 }
 
@@ -649,6 +684,30 @@ mod tests {
         let printed = format!("{:?}", cloud_with_conductor());
         assert!(!printed.contains("cloud-key"), "{printed}");
         assert!(printed.contains("<redacted>"), "{printed}");
+    }
+
+    #[test]
+    fn without_credentials_masks_up_to_the_last_at_sign() {
+        for (url, masked) in [
+            ("wss://user:pass@host/path", "wss://***@host/path"),
+            ("wss://user:p@ss@host/path", "wss://***@host/path"),
+            ("ws://user:pa/ss@host/x", "ws://***@host/x"),
+            ("wss://@host", "wss://***@host"),
+            ("svc+ws.x-1://u@h", "svc+ws.x-1://***@h"),
+            ("user:pass@host", "***@host"),
+            ("@host", "***@host"),
+            ("1ws://user@host", "***@host"),
+            ("wss://line\nbreak@host", "wss://***@host"),
+            ("wss://host/path", "wss://host/path"),
+            ("ws://localhost:8090", "ws://localhost:8090"),
+            (" wss://user:p@host", " wss://***@host"),
+            ("\t\nwss://user:p@host ", "\t\nwss://***@host "),
+            (" user:p@host", "***@host"),
+            ("ws://host/p?x=a@b", "ws://***@b"),
+            ("", ""),
+        ] {
+            assert_eq!(without_credentials(url), masked, "{url}");
+        }
     }
 
     #[test]
