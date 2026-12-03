@@ -41,7 +41,7 @@ pub(crate) async fn reenqueue(
     let recovered = sysdb
         .reenqueue_for_recovery(executor_ids, app_version, INTERNAL_QUEUE)
         .await
-        .map_err(Error::SystemDatabase)?;
+        .map_err(Error::from_sysdb)?;
     if recovered.is_empty() {
         tracing::debug!("no workflows to recover");
     } else {

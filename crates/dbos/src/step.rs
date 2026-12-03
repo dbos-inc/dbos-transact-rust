@@ -397,7 +397,7 @@ where
         .sysdb()
         .check_step(workflow_id, step_id, name)
         .await
-        .map_err(Error::from_execution)?;
+        .map_err(Error::from_sysdb)?;
     if let Some(recorded) = recorded {
         tracing::debug!(
             step_id,
@@ -572,7 +572,7 @@ where
             ctx.owner_xid(),
         )
         .await
-        .map_err(Error::from_execution)?;
+        .map_err(Error::from_sysdb)?;
     if failed {
         tracing::debug!(
             step_id,

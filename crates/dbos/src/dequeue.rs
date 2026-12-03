@@ -797,7 +797,7 @@ async fn dispatch(
                     "the workflow exceeded its recovery attempts and is parked"
                 ),
                 Ok(_) => {}
-                Err(error) => return Err(Error::SystemDatabase(error)),
+                Err(error) => return Err(Error::from_sysdb(error)),
             }
             return Ok(());
         }

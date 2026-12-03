@@ -112,7 +112,7 @@ impl<R, E> WorkflowHandle<R, E> {
             .sysdb()
             .get_workflow(&self.workflow_id)
             .await
-            .map_err(Error::SystemDatabase)?
+            .map_err(Error::from_sysdb)?
             .ok_or_else(|| Error::WorkflowNotFound {
                 workflow_id: self.workflow_id.clone(),
             })?;
@@ -365,7 +365,7 @@ impl ChildResultPlacement {
             .sysdb()
             .check_child_result(workflow_id, step_id)
             .await
-            .map_err(Error::from_execution)?
+            .map_err(Error::from_sysdb)?
         else {
             return Ok(None);
         };
@@ -473,7 +473,7 @@ impl ChildResultPlacement {
                 owner_xid,
             )
             .await
-            .map_err(Error::from_execution)
+            .map_err(Error::from_sysdb)
     }
 }
 

@@ -230,7 +230,7 @@ where
                         .await
                 }
             }
-            .map_err(Error::from_execution)
+            .map_err(Error::from_sysdb)
             .map_err(Error::lift)
         },
     )
@@ -862,7 +862,7 @@ impl ReadOf {
         };
         match awaited {
             Err(refused) if refused.should_record() => {
-                let refused = Error::SystemDatabase(refused);
+                let refused = Error::from_sysdb(refused);
                 let encoding = db_conn.serializer().encoding();
                 let encoded = encode(&refused, &encoding, "stream read refusal")?;
                 record(
@@ -876,7 +876,7 @@ impl ReadOf {
                 .await?;
                 Err(refused)
             }
-            awaited => awaited.map_err(Error::from_execution),
+            awaited => awaited.map_err(Error::from_sysdb),
         }
     }
 
@@ -1038,5 +1038,5 @@ async fn record(
             owner_xid,
         )
         .await
-        .map_err(Error::from_execution)
+        .map_err(Error::from_sysdb)
 }

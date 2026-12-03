@@ -297,7 +297,7 @@ where
                     owner_xid,
                 )
                 .await
-                .map_err(Error::from_execution)?;
+                .map_err(Error::from_sysdb)?;
             match found {
                 None => Ok(None),
                 Some(found) => decode_tagged(
@@ -603,7 +603,7 @@ impl DbConnection {
                 owner,
             )
             .await
-            .map_err(Error::from_execution)
+            .map_err(Error::from_sysdb)
     }
 
     /// The batch write, the plural of [`send_encoded`](Self::send_encoded) and encoded for the
@@ -633,7 +633,7 @@ impl DbConnection {
                 owner,
             )
             .await
-            .map_err(Error::from_execution)
+            .map_err(Error::from_sysdb)
     }
 }
 

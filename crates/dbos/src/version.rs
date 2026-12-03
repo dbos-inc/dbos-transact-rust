@@ -18,7 +18,7 @@ impl DbConnection {
         self.sysdb()
             .list_application_versions()
             .await
-            .map_err(Error::SystemDatabase)
+            .map_err(Error::from_sysdb)
     }
 
     /// The latest version of this connection's own application. The system-database handle is
@@ -27,7 +27,7 @@ impl DbConnection {
         self.sysdb()
             .get_latest_application_version(None)
             .await
-            .map_err(Error::SystemDatabase)
+            .map_err(Error::from_sysdb)
     }
 
     /// Promotes `version_name` for `app_name`, or, with `None`, for this connection's own
@@ -40,7 +40,7 @@ impl DbConnection {
         self.sysdb()
             .promote_application_version(version_name, app_name)
             .await
-            .map_err(Error::SystemDatabase)
+            .map_err(Error::from_sysdb)
     }
 }
 

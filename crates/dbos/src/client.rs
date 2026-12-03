@@ -387,7 +387,7 @@ impl Client {
             .sysdb()
             .get_workflow(workflow_id)
             .await
-            .map_err(Error::SystemDatabase)?
+            .map_err(Error::from_sysdb)?
             .map(|row| row.status))
     }
 

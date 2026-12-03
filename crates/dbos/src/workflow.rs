@@ -920,7 +920,7 @@ pub(crate) async fn init_or_join(
                     None => continue,
                 }
             }
-            Err(error) => return Err(Error::from_execution(error)),
+            Err(error) => return Err(Error::from_sysdb(error)),
         }
     }
 }
@@ -2016,7 +2016,7 @@ impl Parent<'_> {
             .sysdb()
             .check_step(self.workflow_id(), self.step_id, step_name)
             .await
-            .map_err(Error::from_execution)?
+            .map_err(Error::from_sysdb)?
         else {
             return Ok(None);
         };
@@ -2032,7 +2032,7 @@ impl Parent<'_> {
             };
             let value: serde_json::Value =
                 decode_step_value(&recorded, encoded, caller, step_name, "an error")
-                    .map_err(Error::SystemDatabase)?;
+                    .map_err(Error::from_sysdb)?;
             // Told apart by shape before the typed read, so a start error this build can't read
             // is reported as that, naming the step, rather than as a plain step's row.
             if is_recorded_start_error(&value) {
@@ -2050,7 +2050,7 @@ impl Parent<'_> {
                     %error,
                     "the child workflow start failed; the replay returns the same error"
                 );
-                return Err(Error::SystemDatabase(error));
+                return Err(Error::from_sysdb(error));
             }
         }
         Err(Error::SystemDatabase(crate::sysdb::Error::UnexpectedStep {
@@ -2109,8 +2109,8 @@ impl Parent<'_> {
             )
             .await
         {
-            Ok(()) => Error::SystemDatabase(error),
-            Err(record_error) => Error::from_execution(record_error),
+            Ok(()) => Error::from_sysdb(error),
+            Err(record_error) => Error::from_sysdb(record_error),
         }
     }
 
@@ -2150,7 +2150,7 @@ impl Parent<'_> {
                 self.owner_xid(),
             )
             .await
-            .map_err(Error::from_execution)
+            .map_err(Error::from_sysdb)
     }
 }
 
@@ -2447,7 +2447,7 @@ async fn execute(
         );
         // A signal wherever it lands: a parent awaiting this workflow in the same process gets it
         // too, and a permanent failure of this write says nothing about either workflow's outcome.
-        Failure::Control(Error::SystemDatabase(error))
+        Failure::Control(Error::from_sysdb(error))
     })?;
 
     match write {
@@ -2516,7 +2516,7 @@ impl DbConnection {
                     crate::sysdb::Error::NonExistentWorkflow { .. } => Error::WorkflowNotFound {
                         workflow_id: workflow_id.to_owned(),
                     },
-                    other => Error::SystemDatabase(other),
+                    other => Error::from_sysdb(other),
                 })
             })?;
         // The row's tag says how to read the outcome, whoever wrote it; one this SDK cannot read is

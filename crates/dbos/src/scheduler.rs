@@ -524,7 +524,7 @@ async fn attempt_tick(
                 Timestamp::from_epoch_ms(tick.as_millisecond()),
             )
             .await
-            .map_err(crate::Error::SystemDatabase)?;
+            .map_err(crate::Error::from_sysdb)?;
     }
     Ok(Attempt::Fired)
 }

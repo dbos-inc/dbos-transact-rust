@@ -820,11 +820,11 @@ async fn register_version(sysdb: &dyn SystemDatabase, version: &str) -> Result<(
     sysdb
         .create_application_version(version, None)
         .await
-        .map_err(Error::SystemDatabase)?;
+        .map_err(Error::from_sysdb)?;
     match sysdb
         .get_latest_application_version(None)
         .await
-        .map_err(Error::SystemDatabase)?
+        .map_err(Error::from_sysdb)?
     {
         Some(latest) if latest.version_name != version => {
             tracing::warn!(

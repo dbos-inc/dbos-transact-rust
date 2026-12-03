@@ -751,7 +751,7 @@ impl DbConnection {
                 on_existing,
             )
             .await
-            .map_err(Error::SystemDatabase)?;
+            .map_err(Error::from_sysdb)?;
 
         // The row as left rather than an echo of the request: with `Leave`, and with a row a peer
         // wrote, what this executor will actually dequeue under is the row.
@@ -770,7 +770,7 @@ impl DbConnection {
             .sysdb()
             .get_queue(name)
             .await
-            .map_err(Error::SystemDatabase)?
+            .map_err(Error::from_sysdb)?
             .map(Queue::from_record))
     }
     /// Every queue this handle's application can dequeue from, its own plus the unclaimed ones.
@@ -779,7 +779,7 @@ impl DbConnection {
             .sysdb()
             .list_queues(&AppScope::Unset)
             .await
-            .map_err(Error::SystemDatabase)?
+            .map_err(Error::from_sysdb)?
             .into_iter()
             .filter(|queue| queue.name != INTERNAL_QUEUE)
             .map(Queue::from_record)
@@ -844,7 +844,7 @@ impl DbConnection {
                 SysdbError::NotRegistered { .. } => {
                     Error::Config(format!("no queue named `{name}` is registered"))
                 }
-                other => Error::SystemDatabase(other),
+                other => Error::from_sysdb(other),
             })?;
         if !updated.before.is_partitioned() && updated.after.is_partitioned() {
             warn_partitioned(name);
@@ -863,7 +863,7 @@ impl DbConnection {
         self.sysdb()
             .delete_queue(name)
             .await
-            .map_err(Error::SystemDatabase)?;
+            .map_err(Error::from_sysdb)?;
         tracing::info!(queue = name, "deleted the queue");
         Ok(())
     }

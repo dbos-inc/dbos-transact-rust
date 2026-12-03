@@ -105,7 +105,7 @@ impl DbConnection {
             },
         })
         .await
-        .map_err(Error::SystemDatabase)?;
+        .map_err(Error::from_sysdb)?;
 
         Ok(Self {
             sysdb: Box::new(sysdb),
@@ -158,7 +158,7 @@ impl DbConnection {
             },
         })
         .await
-        .map_err(Error::SystemDatabase)?;
+        .map_err(Error::from_sysdb)?;
 
         tracing::info!(
             app_name = config.app_name.as_deref().unwrap_or("<none>"),

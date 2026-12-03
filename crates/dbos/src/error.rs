@@ -16,10 +16,9 @@
 //!
 //! The price is paid inside this crate rather than by its users: the blanket impl is why
 //! [`Error::SystemDatabase`] cannot also be a `#[from]` — that pair *does* overlap, at
-//! `Error<sysdb::Error>` — so engine code names the conversion: `.map_err(Error::from_execution)?`
-//! for a call a workflow's own execution makes, so a cancellation reaches it as
-//! [`Error::WorkflowCancelled`], and `.map_err(Error::SystemDatabase)?` for one that can't be
-//! cancelled.
+//! `Error<sysdb::Error>` — so engine code names the conversion, `.map_err(Error::from_sysdb)?`,
+//! one function for every call. [`Error::SystemDatabase`] is built directly only to make a
+//! particular system-database variant, never to convert a result.
 
 use crate::registry::QualifiedWorkflowName;
 use crate::serialization::{PayloadEncoding, decode_error, encode_error};
@@ -570,32 +569,33 @@ pub(crate) fn refusal_detail(field: &str, detail: &str) -> String {
 }
 
 impl<E> Error<E> {
-    /// A system-database failure, in the engine's terms.
+    /// A system-database failure, in the engine's terms: the one conversion from
+    /// [`sysdb::Error`](crate::sysdb::Error), used by every call that hands one to its caller.
     ///
-    /// An unknown tag on a checkpoint the system database read back through this process's
-    /// serializer is [`UnknownSerialization`](Self::UnknownSerialization), exactly as it is on any
-    /// other checkpoint, so a caller matching on it sees one variant and a workflow that hits it
-    /// fails the same way wherever the row was. Everything else goes through
-    /// [`from_execution`](Self::from_execution).
+    /// Two variants have engine-level counterparts and are lifted to them, so a caller matches one
+    /// variant whichever layer noticed the condition:
+    ///
+    /// - cancellation is [`WorkflowCancelled`](Self::WorkflowCancelled), so code in a workflow
+    ///   can't mistake it for the [`SystemDatabase`](Self::SystemDatabase) failures it would
+    ///   otherwise sit among;
+    /// - an unknown tag on a checkpoint read back through this process's serializer is
+    ///   [`UnknownSerialization`](Self::UnknownSerialization), exactly as it is on any other
+    ///   checkpoint, so a workflow that hits it fails the same way wherever the row was.
+    ///
+    /// Everything else stays [`SystemDatabase`](Self::SystemDatabase), a
+    /// [`NotRecorded`](crate::sysdb::Error::NotRecorded) included, whatever it wraps. Whether a
+    /// failure is `NotRecorded` is decided below this, by the system-database method that holds
+    /// the caller's step; this only changes the type.
+    ///
+    /// Not a [`From`] impl: `From<E> for Error<E>` already converts an application error, and
+    /// would overlap with it when `E` is [`sysdb::Error`](crate::sysdb::Error).
     pub(crate) fn from_sysdb(error: crate::sysdb::Error) -> Self {
-        match error {
-            crate::sysdb::Error::UnknownSerialization { name } => {
-                Error::UnknownSerialization { name }
-            }
-            other => Self::from_execution(other),
-        }
-    }
-
-    /// A system-database failure met by a workflow's own execution.
-    ///
-    /// Cancellation is [`WorkflowCancelled`](Self::WorkflowCancelled), so code in a workflow matches
-    /// one variant whichever call noticed the cancel, and can't mistake it for the
-    /// [`SystemDatabase`](Self::SystemDatabase) failures it would otherwise sit among. Everything
-    /// else stays [`SystemDatabase`](Self::SystemDatabase).
-    pub(crate) fn from_execution(error: crate::sysdb::Error) -> Self {
         match error {
             crate::sysdb::Error::WorkflowCancelled { workflow_id } => {
                 Error::WorkflowCancelled { workflow_id }
+            }
+            crate::sysdb::Error::UnknownSerialization { name } => {
+                Error::UnknownSerialization { name }
             }
             other => Error::SystemDatabase(other),
         }
@@ -1056,7 +1056,7 @@ mod tests {
             workflow_id: "wf-1".to_owned(),
         };
         assert!(matches!(
-            Error::<CardDeclined>::from_execution(cancelled.clone()),
+            Error::<CardDeclined>::from_sysdb(cancelled.clone()),
             Error::WorkflowCancelled { workflow_id } if workflow_id == "wf-1"
         ));
         assert!(matches!(
@@ -1068,7 +1068,7 @@ mod tests {
             workflow_id: "wf-1".to_owned(),
         };
         assert!(matches!(
-            Error::<CardDeclined>::from_execution(conflict),
+            Error::<CardDeclined>::from_sysdb(conflict),
             Error::SystemDatabase(crate::sysdb::Error::WorkflowConflict { .. })
         ));
     }
