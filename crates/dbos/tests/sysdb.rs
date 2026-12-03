@@ -17256,7 +17256,7 @@ async fn a_suspended_workflow_is_active() {
     assert!(
         tokio::time::timeout(
             BRIEFLY,
-            sys.await_first_workflow_id(&["wf-suspended"], BRISK_POLL)
+            sys.await_first_workflow_id(&["wf-suspended"], BRISK_POLL, None)
         )
         .await
         .is_err(),
@@ -17381,7 +17381,7 @@ async fn an_unknown_status_reads_as_its_stored_string() {
     assert!(
         tokio::time::timeout(
             BRIEFLY,
-            sys.await_first_workflow_id(&["wf-newer"], BRISK_POLL)
+            sys.await_first_workflow_id(&["wf-newer"], BRISK_POLL, None)
         )
         .await
         .is_err(),

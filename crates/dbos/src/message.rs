@@ -603,7 +603,7 @@ impl DbConnection {
                 owner,
             )
             .await
-            .map_err(|error| Error::from_execution(send_while_recording(error, at)))
+            .map_err(Error::from_execution)
     }
 
     /// The batch write, the plural of [`send_encoded`](Self::send_encoded) and encoded for the
@@ -633,19 +633,7 @@ impl DbConnection {
                 owner,
             )
             .await
-            .map_err(|error| Error::from_execution(send_while_recording(error, at)))
-    }
-}
-
-/// A send's failure as its caller sees it: from a workflow, a permanent one is
-/// [`NotRecorded`](crate::sysdb::Error::NotRecorded), which leaves the workflow for recovery.
-fn send_while_recording(
-    error: crate::sysdb::Error,
-    caller: Option<(&str, i32)>,
-) -> crate::sysdb::Error {
-    match caller {
-        Some((workflow_id, step_id)) => error.while_recording(workflow_id, Some(step_id)),
-        None => error,
+            .map_err(Error::from_execution)
     }
 }
 

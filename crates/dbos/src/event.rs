@@ -109,9 +109,7 @@ where
                     owner_xid,
                 )
                 .await
-                .map_err(|error| {
-                    Error::from_execution(error.while_recording(workflow_id, Some(step_id)))
-                })?;
+                .map_err(Error::from_execution)?;
             Ok(())
         },
     )

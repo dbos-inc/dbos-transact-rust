@@ -124,6 +124,14 @@ use types::{
 /// under — because there the caller is optional and a wrapped `Option` is what reads. It is named
 /// for its one method rather than for blocking in general: `recv` blocks too and takes plain
 /// parameters, because its caller is required and its two step ids are not optional together.
+///
+/// **A method that takes its caller's step returns that step's failures already wrapped.** A
+/// failure to check for, encode, write or commit the step's record, or of the work the record
+/// waits on, comes back as [`Error::NotRecorded`] at that step; a connection loss, a conflict, a
+/// signal about the execution or a typed refusal comes back as it is. A recorded step read back on
+/// replay, an unreadable one included, is the call's answer and is not wrapped, nor is a failure
+/// the call records as its outcome. So a caller above this layer only maps the error into its own
+/// type, and never decides whether the step was recorded.
 #[async_trait]
 pub trait SystemDatabase: Send + Sync {
     /// Records a workflow, or finds the row already under that id.
@@ -366,10 +374,14 @@ pub trait SystemDatabase: Send + Sync {
     /// — a fan-out waiting on N workflows through N separate result waits is N queries per
     /// interval, where this is one whatever N is. That is the efficiency the call exists for as
     /// much as the semantics.
+    ///
+    /// `caller` is the workflow waiting and the step the wait is recorded at, if it is one: a
+    /// failure of the wait is then [`Error::NotRecorded`] at that step.
     async fn await_first_workflow_id(
         &self,
         workflow_ids: &[&str],
         poll_interval: Duration,
+        caller: Option<(&str, i32)>,
     ) -> Result<String, Error>;
 
     /// Waits until every one of these workflows is terminal.
@@ -1047,6 +1059,20 @@ pub trait SystemDatabase: Send + Sync {
         serialization: Option<&str>,
         timing: Option<StepTiming>,
         owner_xid: &str,
+    ) -> Result<(), Error>;
+
+    /// Records `error` as the step's outcome, encoded by `caller`'s codec, as a step runner records
+    /// a failure of its work.
+    ///
+    /// For a call that meets the failure itself rather than through a step runner, such as a child
+    /// start the database refused. A failure to encode the error, or to record it, is
+    /// [`Error::NotRecorded`] at the step, as [`record_step`](Self::record_step)'s is.
+    async fn record_step_error(
+        &self,
+        caller: StepCaller<'_>,
+        step_name: &str,
+        error: &Error,
+        timing: StepTiming,
     ) -> Result<(), Error>;
 
     /// Reads a workflow's steps in execution order.

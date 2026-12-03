@@ -452,7 +452,23 @@ impl Error {
     /// would change.
     ///
     /// `step_id` is the step being recorded, or `None` for the workflow's own outcome.
-    pub(crate) fn while_recording(self, workflow_id: &str, step_id: Option<i32>) -> Self {
+    ///
+    /// **When to apply it.** Only where both hold:
+    ///
+    /// - the call holds a step of its own: a workflow's, not a step body's, which the enclosing
+    ///   step records, and not a call that takes no step at all;
+    /// - the failure came from checking for, encoding, writing or committing that step's record,
+    ///   or from the work the record waits on, such as a poll.
+    ///
+    /// Never to the call's answer: a recorded step read back on replay, an unreadable one
+    /// included, or a failure the call records as its outcome.
+    ///
+    /// **Private to this layer**, so it is applied where those two facts are known: in the method
+    /// that takes the caller's step, which returns its failures already wrapped. A step whose
+    /// failure no one method meets, such as a child start or a parent's await of a child, goes
+    /// through [`StepPosition::while_recording`](crate::checkpoint::StepPosition::while_recording)
+    /// instead.
+    pub(in crate::sysdb) fn while_recording(self, workflow_id: &str, step_id: Option<i32>) -> Self {
         match self {
             Error::Backend(BackendError {
                 kind: BackendErrorKind::Permanent,
@@ -466,6 +482,23 @@ impl Error {
             },
             other => other,
         }
+    }
+}
+
+impl crate::checkpoint::StepPosition<'_> {
+    /// `error`, met by the call at this step, as the caller should see it: see
+    /// [`Error::while_recording`].
+    ///
+    /// For the steps whose failure no one system-database method meets, so none could wrap it:
+    ///
+    /// - **a child start**, which may also look up a deduplication key's holder before the parent
+    ///   records the child it joined;
+    /// - **a parent's await of a child**, whose failure may come from the child's own execution
+    ///   rather than from a call holding the parent's step.
+    ///
+    /// Every other call's failures are wrapped by the system-database method that holds its step.
+    pub(crate) fn while_recording(self, error: Error) -> Error {
+        error.while_recording(self.workflow_id, Some(self.step_id))
     }
 }
 

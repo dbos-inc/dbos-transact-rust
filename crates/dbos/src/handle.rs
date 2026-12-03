@@ -283,10 +283,7 @@ where
             // and a `NotRecorded` already are signals, and pass through as they are.
             Err(Failure::Control(Error::SystemDatabase(error))) => {
                 Err(Error::SystemDatabase(match awaiting.placement().step_position() {
-                    Some(StepPosition {
-                        workflow_id,
-                        step_id,
-                    }) => error.while_recording(workflow_id, Some(step_id)),
+                    Some(position) => position.while_recording(error),
                     None => error,
                 }))
             }
@@ -368,9 +365,7 @@ impl ChildResultPlacement {
             .sysdb()
             .check_child_result(workflow_id, step_id)
             .await
-            .map_err(|error| {
-                Error::from_execution(error.while_recording(workflow_id, Some(step_id)))
-            })?
+            .map_err(Error::from_execution)?
         else {
             return Ok(None);
         };
@@ -478,9 +473,7 @@ impl ChildResultPlacement {
                 owner_xid,
             )
             .await
-            .map_err(|error| {
-                Error::from_execution(error.while_recording(workflow_id, Some(step_id)))
-            })
+            .map_err(Error::from_execution)
     }
 }
 

@@ -1139,7 +1139,11 @@ mod tests {
                 sqlstate: None,
                 kind: crate::sysdb::BackendErrorKind::Connection,
             }),
-            permanent().while_recording("wf-1", Some(0)),
+            crate::sysdb::Error::NotRecorded {
+                workflow_id: "wf-1".to_owned(),
+                step_id: Some(0),
+                error: Box::new(permanent()),
+            },
             crate::sysdb::Error::WorkflowCancelled {
                 workflow_id: "wf-1".to_owned(),
             },

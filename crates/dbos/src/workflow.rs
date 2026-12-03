@@ -11,7 +11,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use tracing::Instrument;
 
-use crate::checkpoint::{PendingStep, StepPlacement};
+use crate::checkpoint::{PendingStep, StepPlacement, StepPosition};
 use crate::context::Ctx;
 use crate::db_connection::DbConnection;
 use crate::error::{DurableError, EncodedError, Error, Failure, Result, refusal_detail};
@@ -23,7 +23,7 @@ use crate::serialization::{EncodedOutput, PayloadEncoding, SerializationFormat, 
 use crate::sysdb::types::{
     AwaitedOutcome, DatabaseTime, InitWorkflowCaller, NewWorkflow, Outcome, OutcomeWrite,
     StepCaller, StepTiming, Timestamp, WorkflowIdReusePolicy, WorkflowInitResult,
-    decode_step_value, encode_step_value, validate_positive_duration,
+    decode_step_value, validate_positive_duration,
 };
 
 /// Attempts before a workflow is parked as `MAX_RECOVERY_ATTEMPTS_EXCEEDED`.
@@ -1573,7 +1573,11 @@ pub(crate) async fn create<R, E>(
         // the child and its record there are one write.
         Err(Error::SystemDatabase(error)) => {
             return Err(Error::SystemDatabase(match &parent {
-                Some(parent) => error.while_recording(parent.workflow_id(), Some(parent.step_id)),
+                Some(parent) => StepPosition {
+                    workflow_id: parent.workflow_id(),
+                    step_id: parent.step_id,
+                }
+                .while_recording(error),
                 None => error,
             }));
         }
@@ -2089,23 +2093,7 @@ impl Parent<'_> {
         step_name: &str,
         started_at: Timestamp,
     ) -> Error {
-        let recorded = match encode_step_value(&error, executor.serializer(), "an error") {
-            Ok(recorded) => recorded,
-            Err(encode_error) => {
-                tracing::warn!(
-                    parent_workflow_id = self.workflow_id(),
-                    step_id = self.step_id,
-                    %error,
-                    %encode_error,
-                    "the child workflow start failed, but its error could not be encoded \
-                     to record it"
-                );
-                return Error::SystemDatabase(
-                    encode_error.while_recording(self.workflow_id(), Some(self.step_id)),
-                );
-            }
-        };
-        // Read once, outside the retry inside `record_step`, so a retried write carries the same
+        // Read once, outside the retry inside the record, so a retried write carries the same
         // completion time and is recognised as this call's own.
         let timing = StepTiming {
             started_at,
@@ -2113,14 +2101,16 @@ impl Parent<'_> {
         };
         match executor
             .sysdb()
-            .record_step(
-                self.workflow_id(),
-                self.step_id,
+            .record_step_error(
+                StepCaller {
+                    workflow_id: self.workflow_id(),
+                    step_id: self.step_id,
+                    codec: executor.serializer(),
+                    owner_xid: self.owner_xid(),
+                },
                 step_name,
-                Outcome::Error(&recorded.value),
-                recorded.serialization.as_deref(),
-                Some(timing),
-                self.owner_xid(),
+                &error,
+                timing,
             )
             .await
         {
@@ -2165,9 +2155,7 @@ impl Parent<'_> {
                 self.owner_xid(),
             )
             .await
-            .map_err(|error| {
-                Error::from_execution(error.while_recording(self.workflow_id(), Some(self.step_id)))
-            })
+            .map_err(Error::from_execution)
     }
 }
 
@@ -2464,9 +2452,7 @@ async fn execute(
         );
         // A signal wherever it lands: a parent awaiting this workflow in the same process gets it
         // too, and a permanent failure of this write says nothing about either workflow's outcome.
-        Failure::Control(Error::SystemDatabase(
-            error.while_recording(workflow_id, None),
-        ))
+        Failure::Control(Error::SystemDatabase(error))
     })?;
 
     match write {

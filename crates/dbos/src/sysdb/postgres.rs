@@ -4322,6 +4322,14 @@ impl SystemDatabase for PostgresSystemDatabase {
         let creator_xid = uuid::Uuid::new_v4().to_string();
         self.init_workflow_as(workflow, caller, reuse_policy, &creator_xid)
             .await
+            // The child and the parent's record of starting it are one write, so a failure of it
+            // is the parent's step not recorded.
+            .map_err(|error| match caller {
+                Some(caller) => {
+                    error.while_recording(caller.parent_workflow_id, Some(caller.step_id))
+                }
+                None => error,
+            })
     }
 
     async fn enqueue_workflows(&self, workflows: &[NewWorkflow<'_>]) -> Result<Vec<String>, Error> {
@@ -4728,6 +4736,7 @@ impl SystemDatabase for PostgresSystemDatabase {
             Ok(OutcomeWrite::Recorded)
         })
         .await
+        .map_err(|error| error.while_recording(workflow_id, None))
     }
 
     async fn await_workflow_result(
@@ -4833,6 +4842,7 @@ impl SystemDatabase for PostgresSystemDatabase {
         &self,
         workflow_ids: &[&str],
         poll_interval: Duration,
+        caller: Option<(&str, i32)>,
     ) -> Result<String, Error> {
         // Refused rather than parked forever: `= ANY('{}')` matches nothing, so an empty wait would
         // be a wait with no possible end.
@@ -4856,6 +4866,11 @@ impl SystemDatabase for PostgresSystemDatabase {
         let select = &select;
         let ids: Vec<String> = workflow_ids.iter().map(|id| (*id).to_owned()).collect();
         let ids = &ids;
+        // A failure of the wait, as a workflow caller sees it: its step not recorded.
+        let while_recording = |error: Error| match caller {
+            Some((workflow_id, step_id)) => error.while_recording(workflow_id, Some(step_id)),
+            None => error,
+        };
 
         loop {
             // Inside the loop, so a transient failure is retried by the policy and a lasting one
@@ -4874,10 +4889,13 @@ impl SystemDatabase for PostgresSystemDatabase {
                     .fetch_optional(pool)
                     .await?)
             })
-            .await?;
+            .await
+            .map_err(while_recording)?;
 
             if let Some(row) = row {
-                let winner: String = row.try_get("workflow_uuid")?;
+                let winner: String = row
+                    .try_get("workflow_uuid")
+                    .map_err(|e| while_recording(e.into()))?;
                 tracing::debug!(workflow_id = winner, "the first of the awaited set settled");
                 return Ok(winner);
             }
@@ -5837,6 +5855,10 @@ impl SystemDatabase for PostgresSystemDatabase {
             owner,
         )
         .await
+        .map_err(|error| match caller {
+            Some((workflow_id, step_id)) => error.while_recording(workflow_id, Some(step_id)),
+            None => error,
+        })
     }
 
     async fn send_messages(
@@ -5856,6 +5878,10 @@ impl SystemDatabase for PostgresSystemDatabase {
             owner,
         )
         .await
+        .map_err(|error| match caller {
+            Some((workflow_id, step_id)) => error.while_recording(workflow_id, Some(step_id)),
+            None => error,
+        })
     }
 
     async fn recv(
@@ -6278,6 +6304,12 @@ impl SystemDatabase for PostgresSystemDatabase {
             }))
         })
         .await
+        // Only a write that is a step of its own. One made inside a step is that step's work, and
+        // its failure the step's to record.
+        .map_err(|error| match written_by {
+            WrittenBy::Workflow => error.while_recording(workflow_id, Some(step_id)),
+            WrittenBy::Step => error,
+        })
     }
 
     async fn close_stream(
@@ -6410,6 +6442,7 @@ impl SystemDatabase for PostgresSystemDatabase {
             Ok(Some((found, row.try_get("function_name")?)))
         })
         .await
+        .map_err(|error| error.while_recording(workflow_id, Some(step_id)))
     }
 
     async fn record_step(
@@ -6452,6 +6485,46 @@ impl SystemDatabase for PostgresSystemDatabase {
         .map_err(|error| error.while_recording(workflow_id, Some(step_id)))
     }
 
+    async fn record_step_error(
+        &self,
+        caller: StepCaller<'_>,
+        step_name: &str,
+        error: &Error,
+        timing: StepTiming,
+    ) -> Result<(), Error> {
+        let StepCaller {
+            workflow_id,
+            step_id,
+            codec,
+            owner_xid,
+        } = caller;
+        // A custom serializer may fail to encode the error. Then nothing is recorded and the
+        // encoding failure is what the caller sees, as `NotRecorded`, so the step is decided
+        // afresh on recovery. The error itself is logged, since the one returned no longer
+        // carries it.
+        let recorded = encode_step_value(error, codec, "an error").map_err(|encode_error| {
+            tracing::warn!(
+                workflow_id,
+                step_id,
+                step_name,
+                %error,
+                %encode_error,
+                "the step failed, but its error could not be encoded to record it"
+            );
+            encode_error.while_recording(workflow_id, Some(step_id))
+        })?;
+        self.record_step(
+            workflow_id,
+            step_id,
+            step_name,
+            Outcome::Error(&recorded.value),
+            recorded.serialization.as_deref(),
+            Some(timing),
+            owner_xid,
+        )
+        .await
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn record_child_result(
         &self,
@@ -6489,6 +6562,7 @@ impl SystemDatabase for PostgresSystemDatabase {
             Ok(())
         })
         .await
+        .map_err(|error| error.while_recording(parent_workflow_id, Some(step_id)))
     }
 
     async fn list_workflow_steps(
@@ -6628,6 +6702,7 @@ impl SystemDatabase for PostgresSystemDatabase {
             Ok(())
         })
         .await
+        .map_err(|error| error.while_recording(workflow_id, Some(step_id)))
     }
 
     async fn get_event(
@@ -9244,6 +9319,7 @@ impl SystemDatabase for PostgresSystemDatabase {
             Ok(())
         })
         .await
+        .map_err(|error| error.while_recording(parent_workflow_id, Some(step_id)))
     }
 }
 
