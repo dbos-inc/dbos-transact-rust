@@ -190,11 +190,11 @@ pub(crate) struct ConductorTarget {
 }
 
 impl std::fmt::Debug for ConductorTarget {
-    /// Hand-written so that the key is never printed.
+    /// Hand-written so that the key, and credentials in the URL, are never printed.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let Self { url, key, app_name } = self;
         f.debug_struct("ConductorTarget")
-            .field("url", url)
+            .field("url", &without_credentials(url))
             .field("key", &redacted(Some(key)))
             .field("app_name", app_name)
             .finish()
@@ -779,5 +779,24 @@ mod tests {
         let printed = format!("{resolved:?}");
         assert!(!printed.contains("config-key"), "{printed}");
         assert!(printed.contains("cloud.dbos.dev"), "{printed}");
+    }
+
+    #[test]
+    fn a_conductor_target_masks_credentials_in_its_url() {
+        let target = ConductorTarget {
+            url: "wss://user:p@ss/word@conductor.example/conductor/v1alpha1".to_owned(),
+            key: "config-key".to_owned(),
+            app_name: "app".to_owned(),
+        };
+        let printed = format!("{target:?}");
+        assert!(!printed.contains("user"), "{printed}");
+        assert!(!printed.contains("p@ss"), "{printed}");
+        assert!(!printed.contains("word"), "{printed}");
+        assert!(
+            printed.contains(r#"url: "wss://***@conductor.example/conductor/v1alpha1""#),
+            "{printed}"
+        );
+        assert!(!printed.contains("config-key"), "{printed}");
+        assert!(printed.contains(r#"key: "<redacted>""#), "{printed}");
     }
 }
