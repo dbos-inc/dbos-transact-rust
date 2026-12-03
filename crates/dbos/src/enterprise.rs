@@ -11,6 +11,7 @@
 use std::sync::Arc;
 use std::time::SystemTime;
 
+use crate::alert::AlertHandler;
 use crate::config::Config;
 use crate::db_connection::DbConnection;
 use crate::identity::ConductorTarget;
@@ -106,7 +107,7 @@ pub struct ConductorOptions {
 }
 
 impl std::fmt::Debug for ConductorOptions {
-    /// Hand-written so that the key is never printed.
+    /// Hand-written so that the key, and credentials in the URL, are never printed.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let Self {
             url,
@@ -116,7 +117,7 @@ impl std::fmt::Debug for ConductorOptions {
             metadata_only_mode,
         } = self;
         f.debug_struct("ConductorOptions")
-            .field("url", url)
+            .field("url", &crate::identity::without_credentials(url))
             .field("key", &crate::identity::redacted(Some(key)))
             .field("app_name", app_name)
             .field("executor_metadata", executor_metadata)
@@ -136,6 +137,7 @@ pub struct EnterpriseEngine {
     executor_id: String,
     app_name: String,
     app_version: String,
+    alert_handler: Option<AlertHandler>,
 }
 
 impl EnterpriseEngine {
@@ -145,6 +147,7 @@ impl EnterpriseEngine {
         executor_id: &str,
         app_name: &str,
         app_version: &str,
+        alert_handler: Option<AlertHandler>,
     ) -> Self {
         Self {
             db_conn: Arc::clone(db_conn),
@@ -152,6 +155,7 @@ impl EnterpriseEngine {
             executor_id: executor_id.to_owned(),
             app_name: app_name.to_owned(),
             app_version: app_version.to_owned(),
+            alert_handler,
         }
     }
 
@@ -178,6 +182,12 @@ impl EnterpriseEngine {
     /// This `dbos` crate's version, which Conductor's `executor_info` reports.
     pub fn dbos_version(&self) -> &'static str {
         env!("CARGO_PKG_VERSION")
+    }
+
+    /// The handler the application set with
+    /// [`DBOS::set_alert_handler`](crate::DBOS::set_alert_handler), for Conductor's alerts.
+    pub fn alert_handler(&self) -> Option<&AlertHandler> {
+        self.alert_handler.as_ref()
     }
 
     /// The serializer this executor is configured with: what decodes a row written under its
@@ -353,5 +363,26 @@ mod tests {
         let printed = format!("{options:?}");
         assert!(!printed.contains("s3cret-key"), "{printed}");
         assert!(printed.contains("<redacted>"), "{printed}");
+    }
+
+    #[test]
+    fn conductor_options_mask_credentials_in_the_url() {
+        let options = ConductorOptions {
+            url: "wss://user:p@ss/word@conductor.example/conductor/v1alpha1".to_owned(),
+            key: "s3cret-key".to_owned(),
+            app_name: "app".to_owned(),
+            executor_metadata: None,
+            metadata_only_mode: false,
+        };
+        let printed = format!("{options:?}");
+        assert!(!printed.contains("user"), "{printed}");
+        assert!(!printed.contains("p@ss"), "{printed}");
+        assert!(!printed.contains("word"), "{printed}");
+        assert!(
+            printed.contains(r#"url: "wss://***@conductor.example/conductor/v1alpha1""#),
+            "{printed}"
+        );
+        assert!(!printed.contains("s3cret-key"), "{printed}");
+        assert!(printed.contains(r#"key: "<redacted>""#), "{printed}");
     }
 }

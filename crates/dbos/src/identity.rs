@@ -18,6 +18,8 @@
 //! Nothing computes a version when none is supplied; a missing version is an error — see
 //! [`Config::app_version`].
 
+use std::borrow::Cow;
+
 use crate::config::Config;
 use crate::{Error, Result};
 
@@ -104,7 +106,8 @@ pub(crate) struct Environment {
 }
 
 impl std::fmt::Debug for Environment {
-    /// Hand-written so that DBOS Cloud's Conductor key is never printed.
+    /// Hand-written so that DBOS Cloud's Conductor key, and credentials in its Conductor URL or in
+    /// `DBOS_DOMAIN`, are never printed.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let Self {
             cloud,
@@ -125,8 +128,14 @@ impl std::fmt::Debug for Environment {
             .field("executor_id", executor_id)
             .field("conductor_app_name", conductor_app_name)
             .field("conductor_key", &redacted(conductor_key.as_deref()))
-            .field("conductor_url", conductor_url)
-            .field("dbos_domain", dbos_domain)
+            .field(
+                "conductor_url",
+                &conductor_url.as_deref().map(without_credentials),
+            )
+            .field(
+                "dbos_domain",
+                &dbos_domain.as_deref().map(without_credentials),
+            )
             .finish()
     }
 }
@@ -181,11 +190,11 @@ pub(crate) struct ConductorTarget {
 }
 
 impl std::fmt::Debug for ConductorTarget {
-    /// Hand-written so that the key is never printed.
+    /// Hand-written so that the key, and credentials in the URL, are never printed.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let Self { url, key, app_name } = self;
         f.debug_struct("ConductorTarget")
-            .field("url", url)
+            .field("url", &without_credentials(url))
             .field("key", &redacted(Some(key)))
             .field("app_name", app_name)
             .finish()
@@ -204,6 +213,39 @@ pub(crate) fn redacted(secret: Option<&str>) -> &'static str {
         "<redacted>"
     } else {
         "<unset>"
+    }
+}
+
+/// How a `Debug` impl prints a Conductor URL: everything between the scheme and the URL's last
+/// `@` becomes `***`, so `wss://user:pass@host/path` prints as `wss://***@host/path`. Not parsed,
+/// so a raw `@` or `/` in the password is masked too. A URL with no `@` prints as written. The
+/// cost: an `@` in the path or query of a URL with no credentials masks too, so
+/// `ws://host/p?x=a@b` prints as `ws://***@b`.
+pub(crate) fn without_credentials(url: &str) -> Cow<'_, str> {
+    let Some(at) = url.rfind('@') else {
+        return Cow::Borrowed(url);
+    };
+    // Neither whitespace nor a scheme holds an `@`, so the prefix ends before `at`.
+    let prefix = scheme_end(url);
+    Cow::Owned(format!("{}***{}", &url[..prefix], &url[at..]))
+}
+
+/// Where `url`'s leading `scheme://` ends, after any leading whitespace (the URL is used
+/// trimmed), or 0 if it has none.
+fn scheme_end(url: &str) -> usize {
+    let start = url.len() - url.trim_start().len();
+    let bytes = &url.as_bytes()[start..];
+    if !bytes.first().is_some_and(u8::is_ascii_alphabetic) {
+        return 0;
+    }
+    let name = bytes
+        .iter()
+        .position(|b| !(b.is_ascii_alphanumeric() || matches!(b, b'+' | b'.' | b'-')))
+        .unwrap_or(bytes.len());
+    if bytes[name..].starts_with(b"://") {
+        start + name + 3
+    } else {
+        0
     }
 }
 
@@ -652,6 +694,79 @@ mod tests {
     }
 
     #[test]
+    fn the_environment_masks_credentials_in_the_cloud_conductor_url() {
+        let printed = |url: &str| {
+            format!(
+                "{:?}",
+                Environment {
+                    conductor_url: Some(url.to_owned()),
+                    ..cloud_with_conductor()
+                }
+            )
+        };
+        let text = printed("wss://user:secret@conductor.example/v1alpha1");
+        assert!(!text.contains("secret"), "{text}");
+        assert!(!text.contains("user"), "{text}");
+        assert!(
+            text.contains(r#"conductor_url: Some("wss://***@conductor.example/v1alpha1")"#),
+            "{text}"
+        );
+        let text = printed("wss://user:p@ss/word@conductor.example/v1alpha1");
+        assert!(!text.contains("user"), "{text}");
+        assert!(!text.contains("p@ss"), "{text}");
+        assert!(!text.contains("word"), "{text}");
+        let text = printed("user:secret@conductor.example");
+        assert!(
+            text.contains(r#"conductor_url: Some("***@conductor.example")"#),
+            "{text}"
+        );
+        let text = format!("{:?}", cloud_with_conductor());
+        assert!(
+            text.contains(r#"conductor_url: Some("wss://conductor.example/v1alpha1")"#),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn the_environment_masks_credentials_in_dbos_domain() {
+        let env = Environment {
+            dbos_domain: Some("user:pass@conductor.example".to_owned()),
+            ..deployed()
+        };
+        let printed = format!("{env:?}");
+        assert!(!printed.contains("user"), "{printed}");
+        assert!(!printed.contains("pass"), "{printed}");
+        assert!(
+            printed.contains(r#"dbos_domain: Some("***@conductor.example")"#),
+            "{printed}"
+        );
+    }
+
+    #[test]
+    fn without_credentials_masks_up_to_the_last_at_sign() {
+        for (url, masked) in [
+            ("wss://user:pass@host/path", "wss://***@host/path"),
+            ("wss://user:p@ss@host/path", "wss://***@host/path"),
+            ("ws://user:pa/ss@host/x", "ws://***@host/x"),
+            ("wss://@host", "wss://***@host"),
+            ("svc+ws.x-1://u@h", "svc+ws.x-1://***@h"),
+            ("user:pass@host", "***@host"),
+            ("@host", "***@host"),
+            ("1ws://user@host", "***@host"),
+            ("wss://line\nbreak@host", "wss://***@host"),
+            ("wss://host/path", "wss://host/path"),
+            ("ws://localhost:8090", "ws://localhost:8090"),
+            (" wss://user:p@host", " wss://***@host"),
+            ("\t\nwss://user:p@host ", "\t\nwss://***@host "),
+            (" user:p@host", "***@host"),
+            ("ws://host/p?x=a@b", "ws://***@b"),
+            ("", ""),
+        ] {
+            assert_eq!(without_credentials(url), masked, "{url}");
+        }
+    }
+
+    #[test]
     fn a_blank_secret_prints_as_unset() {
         assert_eq!(redacted(Some(" \n")), "<unset>");
         assert_eq!(redacted(None), "<unset>");
@@ -664,5 +779,24 @@ mod tests {
         let printed = format!("{resolved:?}");
         assert!(!printed.contains("config-key"), "{printed}");
         assert!(printed.contains("cloud.dbos.dev"), "{printed}");
+    }
+
+    #[test]
+    fn a_conductor_target_masks_credentials_in_its_url() {
+        let target = ConductorTarget {
+            url: "wss://user:p@ss/word@conductor.example/conductor/v1alpha1".to_owned(),
+            key: "config-key".to_owned(),
+            app_name: "app".to_owned(),
+        };
+        let printed = format!("{target:?}");
+        assert!(!printed.contains("user"), "{printed}");
+        assert!(!printed.contains("p@ss"), "{printed}");
+        assert!(!printed.contains("word"), "{printed}");
+        assert!(
+            printed.contains(r#"url: "wss://***@conductor.example/conductor/v1alpha1""#),
+            "{printed}"
+        );
+        assert!(!printed.contains("config-key"), "{printed}");
+        assert!(printed.contains(r#"key: "<redacted>""#), "{printed}");
     }
 }

@@ -10,6 +10,12 @@ env:
   CARGO_TERM_COLOR: always
   # Fail on warnings everywhere, not only where a lint flag is passed.
   RUSTFLAGS: -D warnings
+  # Line tables only: backtraces keep their files and lines, and the build drops the rest of the
+  # debug info, which nothing in CI reads. Linking the test binaries is most of a test job's
+  # build, and this takes about a third off a rebuild of the workspace and more than half off the
+  # target directory the cache restores. Set here rather than in `Cargo.toml`, so a local build
+  # keeps full debug info for a debugger.
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -185,23 +191,35 @@ jobs:
           fi
 
   test:
-    name: Test (${{ matrix.backend }})
+    name: Test (${{ matrix.leg }})
     runs-on: ubuntu-24.04
-    # Both legs run in well under ten minutes, so this is a hang guard rather than a budget.
+    # Every leg runs in well under ten minutes, so this is a hang guard rather than a budget.
     # Without it a single stuck test burns GitHub's six-hour default before saying anything:
     # `with_retry` has no attempt limit by design, so any error it classes as transient or
     # connection-related retries forever, and a test that trips one waits out the job.
     timeout-minutes: 25
     # Both v1 backends are required, not advisory. The Cockroach leg has already caught
     # two integer-width divergences that no amount of reading the SQL would have surfaced.
+    #
+    # On CockroachDB the `migrations` binary runs as a leg of its own. Every one of its tests
+    # applies the whole migration corpus, which CockroachDB prices as online schema changes, so
+    # there it takes a third of the suite's time where on Postgres it takes seconds; `cargo test`
+    # runs binaries one after another, so alongside the rest it adds all of that to the leg. On
+    # its own leg it runs while the rest do. Every other test target, the doctests included, runs
+    # on the `cockroach` leg, found from the manifest so a new test file needs no edit here.
     strategy:
       fail-fast: false
       matrix:
         include:
-          - backend: postgres
+          - leg: postgres
             cockroach: "false"
-          - backend: cockroach
+            tests: all
+          - leg: cockroach
             cockroach: "true"
+            tests: all-but-migrations
+          - leg: cockroach-migrations
+            cockroach: "true"
+            tests: migrations
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -211,6 +229,7 @@ jobs:
           DBOS_TEST_USE_COCKROACH_DB: ${{ matrix.cockroach }}
           DBOS_TEST_TIMINGS: ${{ github.workspace }}/harness-timings.jsonl
           RUNNER_TEST_LOG: ${{ github.workspace }}/test-output.log
+          TESTS: ${{ matrix.tests }}
         # Teed rather than piped away, so the run survives as a file and can be uploaded
         # below. `shell: bash` is what makes that safe — GitHub runs it with `-eo pipefail`,
         # so a failing `cargo test` still fails the step instead of being masked by `tee`'s
@@ -219,12 +238,38 @@ jobs:
         #
         # `--no-fail-fast` because each test file is its own binary and the first to fail
         # aborts the rest: in #15 a failure in `children` hid an identical one in `events`
-        # and left nine binaries unrun.
+        # and left nine binaries unrun. For the same reason the doctests, which need an
+        # invocation of their own once test targets are named, run whether or not the targets
+        # before them passed.
         shell: bash
         run: |
           set -o pipefail
-          cargo test --all-features --no-fail-fast 2>&1 | tee "$RUNNER_TEST_LOG"
-      - name: Upload the ${{ matrix.backend }} test run
+          case "$TESTS" in
+            all)
+              cargo test --all-features --no-fail-fast 2>&1 | tee "$RUNNER_TEST_LOG"
+              ;;
+            migrations)
+              cargo test --all-features --no-fail-fast -p dbos --test migrations 2>&1 \
+                | tee "$RUNNER_TEST_LOG"
+              ;;
+            all-but-migrations)
+              targets=$(cargo metadata --no-deps --format-version 1 | jq -r \
+                '.packages[].targets[] | select(.kind == ["test"] and .name != "migrations")
+                 | "--test=\(.name)"')
+              status=0
+              # shellcheck disable=SC2086 # one argument per target
+              cargo test --workspace --all-features --no-fail-fast --lib --bins $targets 2>&1 \
+                | tee "$RUNNER_TEST_LOG" || status=$?
+              cargo test --workspace --all-features --no-fail-fast --doc 2>&1 \
+                | tee -a "$RUNNER_TEST_LOG" || status=$?
+              exit "$status"
+              ;;
+            *)
+              echo "::error::unknown test selection: $TESTS"
+              exit 1
+              ;;
+          esac
+      - name: Upload the ${{ matrix.leg }} test run
         uses: actions/upload-artifact@v7
         # Both raw files, kept as data rather than rendered into the job summary. Neither is
         # much use inside the run itself: what they answer is asked afterwards, and usually of
@@ -245,7 +290,7 @@ jobs:
         # and one that failed fast are different problems.
         if: always()
         with:
-          name: test-run-${{ matrix.backend }}
+          name: test-run-${{ matrix.leg }}
           path: |
             ${{ github.workspace }}/test-output.log
             ${{ github.workspace }}/harness-timings.jsonl

@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 
 use tokio_util::sync::CancellationToken;
 
+use crate::alert::AlertHandler;
 use crate::config::Config;
 use crate::db_connection::DbConnection;
 use crate::enterprise::{ConductorConnection, EnterpriseEngine};
@@ -58,7 +59,11 @@ impl Executor {
     /// a workflow started the instant launch returns is `PENDING` under this executor's id too,
     /// and a sweep running any later would tear it off its runner and offer it to the fleet. It is
     /// one write rather than a list of workflows to run, so nothing about it is backgrounded.
-    async fn start(config: &Config, workflows: RegistrySnapshot) -> Result<(Self, Vec<String>)> {
+    async fn start(
+        config: &Config,
+        workflows: RegistrySnapshot,
+        alert_handler: Option<AlertHandler>,
+    ) -> Result<(Self, Vec<String>)> {
         config.validate()?;
 
         if workflows.is_empty() {
@@ -102,6 +107,7 @@ impl Executor {
                         &executor_id,
                         &app_name,
                         &app_version,
+                        alert_handler,
                     ),
                     options,
                 )?),
@@ -558,15 +564,17 @@ impl DBOS {
         // Freezing the registry and reading it are one act, so a registration cannot land between
         // the two and be handed back a `WorkflowRef` for a workflow this executor will not have.
         let workflows = self.0.registry.snapshot();
-        let (executor, recovered) = match Executor::start(&self.0.config, workflows).await {
-            Ok(started) => started,
-            Err(error) => {
-                // Nothing was installed, so nothing holds the snapshot and registration is open
-                // again. Leaving it frozen would make one failed launch permanent.
-                self.0.registry.thaw();
-                return Err(error);
-            }
-        };
+        let alert_handler = self.0.registry.alert_handler();
+        let (executor, recovered) =
+            match Executor::start(&self.0.config, workflows, alert_handler).await {
+                Ok(started) => started,
+                Err(error) => {
+                    // Nothing was installed, so nothing holds the snapshot and registration is open
+                    // again. Leaving it frozen would make one failed launch permanent.
+                    self.0.registry.thaw();
+                    return Err(error);
+                }
+            };
         let executor = Arc::new(executor);
         *self.write_executor() = Some(Arc::clone(&executor));
         // Recovery already happened, inside `Executor::start`: it is one write, and doing it before
