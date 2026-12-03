@@ -34,6 +34,14 @@ const ENTITLEMENTS_PATH: &str = "/v2/entitlements";
 const TIMEOUT: Duration = Duration::from_secs(10);
 /// The hosted Conductor's entitlement route, which identifies it however its URL is written.
 const HOSTED_ROUTE: &str = "https://cloud.dbos.dev/conductor/v2/entitlements";
+/// Conductor's machine-readable error code, in `X-DBOS-Error`, for an organization past its plan
+/// limit.
+const PAST_LIMIT: &str = "past_limit";
+/// From the hosted Conductor, these mean it could not answer, not that it refused the key.
+const HOSTED_UNAVAILABLE: [u16; 5] = [403, 407, 408, 425, 429];
+const LICENSE_NOTICE: &str = "Transact Enterprise is licensed under the DBOS Conductor Software \
+                              License (https://www.dbos.dev/conductor-license), which makes \
+                              disabling or circumventing this check a material breach.";
 const KEY_HINT: &str = "Set `transact_enterprise_key` or `conductor_key` in the Config.";
 
 /// The enterprise features `config` turns on. Each entitled feature adds its switch here when it
@@ -133,6 +141,104 @@ async fn check(
         timeout: TIMEOUT,
     };
 
+    let failure = match http.request_entitlements(request).await {
+        // Not an outage, so it never fails open. Whatever the transport made of the request
+        // (it could quote a header) is not passed on.
+        Err(EntitlementFailure::NotSent) => {
+            return Err(refusal(format!(
+                "{names} requires an entitled DBOS key, but the entitlement request to Conductor \
+                 at {url} could not be sent."
+            )));
+        }
+        Err(EntitlementFailure::InFlight { reason }) if reason.is_empty() => {
+            "the exchange failed".to_owned()
+        }
+        Err(EntitlementFailure::InFlight { reason }) => redact(&reason, key),
+        Ok(answer) if (200..300).contains(&answer.status) => {
+            match parse_entitlements(&answer.body) {
+                Ok(granted) => {
+                    let missing: Vec<Feature> = features
+                        .iter()
+                        .filter(|f| !granted.get(f.entitlement).copied().unwrap_or(false))
+                        .copied()
+                        .collect();
+                    if missing.is_empty() {
+                        return Ok(());
+                    }
+                    return Err(refusal(format!(
+                        "Your DBOS organization is not entitled to {} ({}): its plan does not \
+                         include it. Contact DBOS to enable it.",
+                        join(&missing, |f| f.entitlement),
+                        join(&missing, |f| f.description),
+                    )));
+                }
+                Err(malformed) => malformed.to_owned(),
+            }
+        }
+        Ok(answer) => {
+            let status = answer.status;
+            // Conductor's own words, but never the key, should an answer echo it.
+            let detail = problem_detail(&answer.body).map(|detail| redact(&detail, key));
+            let reason = detail
+                .as_deref()
+                .map_or_else(String::new, |detail| format!(": {detail}"));
+            if status == 403 && answer.error_code.as_deref() == Some(PAST_LIMIT) {
+                return Err(refusal(format!(
+                    "Your DBOS organization is past its plan limit, so it is not entitled to \
+                     {entitlements} ({names}). Upgrade its plan to continue."
+                )));
+            }
+            if hosted && HOSTED_UNAVAILABLE.contains(&status) {
+                // An outage, handled below.
+            } else if status == 404 && detail.is_none() {
+                // A bare 404 is a missing route: a Conductor predating per-feature entitlements.
+                return Err(refusal(format!(
+                    "{names} requires an entitled DBOS key, but Conductor at {url} has no \
+                     entitlements route (HTTP 404). Upgrade Conductor, or check its URL."
+                )));
+            } else if status == 401 && key.is_none() {
+                return Err(Error::Config(format!(
+                    "{names} requires a DBOS key: Conductor at {url} refused to check without \
+                     one (HTTP 401){reason}. {KEY_HINT}"
+                )));
+            } else if status == 401 {
+                // An unknown key, or a user credential instead of an API key.
+                return Err(refusal(format!(
+                    "{names} requires a valid DBOS key. Conductor at {url} rejected the key \
+                     (HTTP 401){reason}"
+                )));
+            } else if status < 500 {
+                // Any other refusal, such as the key's organization being gone, or a redirect.
+                return Err(refusal(format!(
+                    "{names} requires an entitled DBOS key, but Conductor at {url} refused the \
+                     check (HTTP {status}){reason}"
+                )));
+            }
+            format!("HTTP {status}{reason}")
+        }
+    };
+    if hosted {
+        tracing::warn!(
+            "Could not verify the DBOS key's entitlements with Conductor at {url} ({failure}); \
+             starting anyway."
+        );
+        return Ok(());
+    }
+    // Any other Conductor fails closed, so an unreachable URL cannot stand in for a key.
+    Err(refusal(format!(
+        "{names} requires an entitled DBOS key, but checking it with Conductor at {url} failed \
+         ({failure}). Retry once Conductor is reachable."
+    )))
+}
+
+/// `text` with every occurrence of `key` masked, for a diagnostic.
+fn redact(text: &str, key: Option<&str>) -> String {
+    match key {
+        Some(key) => text.replace(key, "***"),
+        None => text.to_owned(),
+    }
+}
+
 /// The entitlement route of the Conductor at `conductor_url`, over HTTP(S), or why the URL cannot
 /// be used, in words that never quote it.
 fn entitlement_url(conductor_url: &str) -> std::result::Result<String, String> {
@@ -175,6 +281,47 @@ fn entitlement_url(conductor_url: &str) -> std::result::Result<String, String> {
     let path = url.path().trim_end_matches('/');
     let path = path.strip_suffix("/v1alpha1").unwrap_or(path);
     Ok(format!("{scheme}://{authority}{path}{ENTITLEMENTS_PATH}"))
+}
+
+/// What a 2xx answer grants: only a JSON `true` does. An answer that is not an entitlement list is
+/// malformed, which counts as Conductor failing to answer, and the error says how.
+fn parse_entitlements(body: &str) -> std::result::Result<HashMap<String, bool>, &'static str> {
+    // Nothing at all, or JSON whitespace alone, is a document with no entitlements rather than
+    // one that is not JSON.
+    if body.trim_matches([' ', '\t', '\r', '\n']).is_empty() {
+        return Err("the response has no entitlements");
+    }
+    let parsed: serde_json::Value =
+        serde_json::from_str(body).map_err(|_| "the response is not JSON")?;
+    let Some(serde_json::Value::Object(entitlements)) = parsed.get("entitlements") else {
+        return Err("the response has no entitlements");
+    };
+    // Anything but true grants nothing.
+    Ok(entitlements
+        .iter()
+        .map(|(name, value)| (name.clone(), *value == serde_json::Value::Bool(true)))
+        .collect())
+}
+
+/// The reason Conductor gave in its JSON error body, `detail` or else `message`, or `None` if it
+/// sent none.
+fn problem_detail(body: &str) -> Option<String> {
+    // Not JSON: a bare router answer, such as "404 page not found".
+    let parsed: serde_json::Value = serde_json::from_str(body).ok()?;
+    let object = parsed.as_object()?;
+    ["detail", "message"].into_iter().find_map(|field| {
+        let text = match object.get(field)? {
+            serde_json::Value::Null => return None,
+            serde_json::Value::String(text) => text.clone(),
+            other => other.to_string(),
+        };
+        (!text.is_empty()).then_some(text)
+    })
+}
+
+/// A refusal from Conductor, which ends with the licence notice.
+fn refusal(message: String) -> Error {
+    Error::Entitlement(format!("{message} {LICENSE_NOTICE}"))
 }
 
 fn join(features: &[Feature], name: impl Fn(&Feature) -> &'static str) -> String {
@@ -618,6 +765,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_request_the_transport_refuses_fails_closed_even_when_hosted() {
+        // Not an outage, so the hosted Conductor's fail-open does not apply.
+        let http = Fake::replying(Err(EntitlementFailure::NotSent));
+        let Logged { result, warnings } = logged(hosted(None, &http)).await;
+        refused(result)
+            .has(&format!(
+                "the entitlement request to Conductor at {HOSTED_ROUTE} could not be sent."
+            ))
+            .is_entitlement();
+        assert_eq!(warnings, Vec::<String>::new());
+    }
+
+    /// The enterprise crate's provider before it sends the request: launch cannot start an
+    /// entitled feature on it, even against the hosted Conductor.
+    #[tokio::test]
+    async fn a_provider_without_a_transport_fails_closed() {
+        struct NoTransport;
+        impl EnterpriseProvider for NoTransport {
+            fn conductor(
+                &self,
+                _: EnterpriseEngine,
+                _: ConductorOptions,
+            ) -> Result<Box<dyn ConductorConnection>> {
+                Err(Error::Config("no Conductor here".to_owned()))
+            }
+        }
+        let config = config(Some("enterprise-key"), None, None);
+        refused(
+            check(
+                &[SOME_FEATURE],
+                &config,
+                &Environment::default(),
+                &NoTransport,
+            )
+            .await,
+        )
+        .has("could not be sent")
+        .is_entitlement();
+    }
+
+    #[tokio::test]
     async fn a_url_the_transport_would_refuse_in_flight_is_invalid() {
         // A port out of range, which the parser refuses before any request.
         let http = Fake::entitled();
@@ -637,6 +825,47 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(http.urls(), ["http://conductor_1:8090/v2/entitlements"]);
+    }
+
+    #[tokio::test]
+    async fn a_malformed_answer_from_the_hosted_conductor_starts_anyway() {
+        // What the transport reports for an answer it cannot read, such as a bad Content-Length.
+        let http = Fake::failing("the answer's Content-Length is not a number");
+        let Logged { result, warnings } = logged(hosted(None, &http)).await;
+        result.unwrap();
+        assert_eq!(http.urls(), [HOSTED_ROUTE]);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("starting anyway"), "{warnings:?}");
+    }
+
+    #[tokio::test]
+    async fn an_answer_that_echoes_the_key_never_quotes_it() {
+        let http = Fake::rejecting(401, "invalid API key: enterprise-key");
+        refused(self_hosted(Some("enterprise-key"), &http).await)
+            .has("rejected the key (HTTP 401): invalid API key: ***")
+            .lacks("enterprise-key")
+            .is_entitlement();
+        let http = Fake::rejecting(503, "no org for enterprise-key");
+        refused(self_hosted(Some("enterprise-key"), &http).await)
+            .has("failed (HTTP 503: no org for ***)")
+            .lacks("enterprise-key")
+            .is_entitlement();
+    }
+
+    #[tokio::test]
+    async fn a_transport_failure_that_echoes_the_key_never_quotes_it() {
+        let http = Fake::failing("bad answer to enterprise-key");
+        // Another Conductor fails closed, without the key in its message.
+        refused(self_hosted(Some("enterprise-key"), &http).await)
+            .has("failed (bad answer to ***)")
+            .lacks("enterprise-key")
+            .is_entitlement();
+        // The hosted one warns, without the key in its warning.
+        let Logged { result, warnings } = logged(hosted(None, &http)).await;
+        result.unwrap();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("bad answer to ***"), "{warnings:?}");
+        assert!(!warnings[0].contains("enterprise-key"), "{warnings:?}");
     }
 
     #[tokio::test]
@@ -690,6 +919,78 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn each_feature_needs_its_own_entitlement() {
+        let http =
+            Fake::entitling(r#"{"someFeature": true, "otherFeature": false, "sharding": true}"#);
+        self_hosted(Some("enterprise-key"), &http).await.unwrap();
+        let refusal = refused(
+            check_with(
+                &[SOME_FEATURE, OTHER_FEATURE],
+                Some("enterprise-key"),
+                None,
+                &http,
+            )
+            .await,
+        );
+        // Names only what the org lacks, by entitlement and by what it does.
+        refusal
+            .has("Your DBOS organization is not entitled to otherFeature (Doing another thing)")
+            .has("plan does not include it")
+            .lacks("someFeature")
+            .lacks("enterprise-key")
+            .is_entitlement();
+        // One request answers for every feature.
+        assert_eq!(http.urls().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn several_missing_features_are_named_together() {
+        let http = Fake::entitling("{}");
+        refused(
+            check_with(
+                &[SOME_FEATURE, OTHER_FEATURE],
+                Some("enterprise-key"),
+                None,
+                &http,
+            )
+            .await,
+        )
+        .has("not entitled to someFeature and otherFeature (Some feature and Doing another thing)")
+        .is_entitlement();
+    }
+
+    #[tokio::test]
+    async fn a_past_limit_org_is_told_to_upgrade() {
+        // Conductor refuses a past-limit org outright, tagging the 403 with a code.
+        let http = Fake::rejecting_with(
+            403,
+            "your DBOS account is past the free trial limit",
+            Some("past_limit"),
+        );
+        refused(self_hosted(Some("enterprise-key"), &http).await)
+            .has("past its plan limit, so it is not entitled to someFeature (Some feature)")
+            .has("Upgrade its plan")
+            .is_entitlement();
+        // The code, not the status or the prose, marks it: a bare 403 is another refusal.
+        let http = Fake::rejecting(403, "your DBOS account is past the free trial limit");
+        refused(self_hosted(Some("enterprise-key"), &http).await)
+            .has("refused the check (HTTP 403)")
+            .lacks("Upgrade its plan")
+            .is_entitlement();
+    }
+
+    #[tokio::test]
+    async fn an_entitlement_conductor_does_not_report_is_not_granted() {
+        // A Conductor older than the feature doesn't list it, which grants nothing.
+        for json in [r#"{"autoUpgrade": true}"#, r#"{"someFeature": "yes"}"#] {
+            let http = Fake::entitling(json);
+            refused(self_hosted(Some("enterprise-key"), &http).await)
+                .has("not entitled to someFeature")
+                .is_entitlement();
+        }
+    }
+
+    #[tokio::test]
     async fn enterprise_features_require_a_key() {
         // DBOS's hosted Conductor, implicit or named, is never asked without a key.
         let http = Fake::entitled();
@@ -737,6 +1038,194 @@ mod tests {
             .lacks("user")
             .is_entitlement();
         assert_eq!(http.urls(), [SELF_HOSTED_ROUTE]);
+    }
+
+    #[tokio::test]
+    async fn a_rejected_key_is_refused() {
+        for detail in [
+            "invalid API key",
+            // A user credential, which the route refuses in favor of an API key.
+            "this endpoint requires a DBOS API key",
+        ] {
+            let http = Fake::rejecting(401, detail);
+            refused(self_hosted(Some("enterprise-key"), &http).await)
+                .has("requires a valid DBOS key.")
+                .has(&format!("rejected the key (HTTP 401): {detail}"))
+                .lacks("enterprise-key")
+                .is_entitlement();
+        }
+    }
+
+    #[tokio::test]
+    async fn any_other_refusal_quotes_conductor() {
+        for (status, detail) in [
+            (403, "forbidden"),
+            (404, "organization not found"),
+            (409, "conflict"),
+        ] {
+            let http = Fake::rejecting(status, detail);
+            refused(self_hosted(Some("enterprise-key"), &http).await)
+                .has(&format!("refused the check (HTTP {status}): {detail}"))
+                .lacks("rejected the key")
+                .lacks("enterprise-key")
+                .is_entitlement();
+        }
+    }
+
+    #[tokio::test]
+    async fn the_detail_is_detail_else_message() {
+        for (body, quoted) in [
+            (r#"{"message": "from message"}"#, ": from message"),
+            (
+                r#"{"detail": "", "message": "from message"}"#,
+                ": from message",
+            ),
+            (
+                r#"{"detail": null, "message": "from message"}"#,
+                ": from message",
+            ),
+            (r#"{"detail": {"code": 7}}"#, r#": {"code":7}"#),
+        ] {
+            let http = Fake::answering(409, None, body);
+            refused(self_hosted(Some("enterprise-key"), &http).await)
+                .has(&format!("refused the check (HTTP 409){quoted}"));
+        }
+        // A body that is not a JSON object has none.
+        for body in ["[\"detail\"]", "conflict", r#""detail""#] {
+            let http = Fake::answering(409, None, body);
+            refused(self_hosted(Some("enterprise-key"), &http).await)
+                .has("refused the check (HTTP 409) ");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_conductor_without_the_route_is_refused() {
+        // An older Conductor's router answers an unknown route with no problem detail.
+        let http = Fake::answering(404, None, "404 page not found");
+        refused(self_hosted(Some("enterprise-key"), &http).await)
+            .has("has no entitlements route (HTTP 404)")
+            .is_entitlement();
+    }
+
+    #[tokio::test]
+    async fn a_redirect_is_refused() {
+        // The transport never follows one: it would carry the key to whatever host it names.
+        let http = Fake::answering(302, None, "");
+        refused(self_hosted(Some("enterprise-key"), &http).await)
+            .has("refused the check (HTTP 302)")
+            .is_entitlement();
+    }
+
+    #[tokio::test]
+    async fn a_malformed_answer_counts_as_an_outage() {
+        for (body, failure) in [
+            ("[]", "the response has no entitlements"),
+            (
+                r#"{"entitlements": null}"#,
+                "the response has no entitlements",
+            ),
+            (r#"{"entitled": true}"#, "the response has no entitlements"),
+            ("not json", "the response is not JSON"),
+            ("", "the response has no entitlements"),
+            (" \n", "the response has no entitlements"),
+            (
+                r#"{"entitlements": {}} trailing"#,
+                "the response is not JSON",
+            ),
+        ] {
+            let http = Fake::answering(200, None, body);
+            refused(self_hosted(Some("enterprise-key"), &http).await)
+                .has(&format!(
+                    "failed ({failure}). Retry once Conductor is reachable."
+                ))
+                .is_entitlement();
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unreachable_conductor_blocks_startup() {
+        let http = Fake::rejecting(503, "unavailable");
+        refused(self_hosted(Some("enterprise-key"), &http).await)
+            .has(&format!(
+                "checking it with Conductor at {SELF_HOSTED_ROUTE}"
+            ))
+            .has("failed (HTTP 503: unavailable)")
+            .is_entitlement();
+        // A failure without a problem detail is reported by status alone.
+        let http = Fake::answering(502, None, "Bad Gateway");
+        refused(self_hosted(Some("enterprise-key"), &http).await)
+            .has("failed (HTTP 502).")
+            .is_entitlement();
+        // What the transport reports for a port nothing listens on.
+        let http = Fake::failing("connection refused");
+        refused(self_hosted(Some("enterprise-key"), &http).await)
+            .has("checking it with Conductor")
+            .has("failed (connection refused)")
+            .lacks("enterprise-key")
+            .is_entitlement();
+        // A failure the transport gives no words for still says what happened.
+        let http = Fake::failing("");
+        refused(self_hosted(Some("enterprise-key"), &http).await)
+            .has("failed (the exchange failed)")
+            .is_entitlement();
+    }
+
+    #[tokio::test]
+    async fn a_hosted_conductor_outage_does_not_block_startup() {
+        let http = Fake::failing("connection refused");
+        // No Conductor URL means DBOS's hosted one, whose outage only warns.
+        let Logged { result, warnings } = logged(hosted(None, &http)).await;
+        result.unwrap();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].contains(&format!(
+                "Could not verify the DBOS key's entitlements with Conductor at {HOSTED_ROUTE} \
+                 (connection refused); starting anyway."
+            )),
+            "{warnings:?}"
+        );
+        assert!(!warnings[0].contains("enterprise-key"), "{warnings:?}");
+        assert_eq!(http.urls(), [HOSTED_ROUTE]);
+        // Another domain is not DBOS's hosted Conductor, so its outage still refuses.
+        refused(hosted(Some("unreachable.example.com"), &http).await)
+            .has("Retry once Conductor is reachable")
+            .is_entitlement();
+    }
+
+    #[tokio::test]
+    async fn hosted_throttling_and_proxies_count_as_outages() {
+        // From the hosted Conductor these mean it couldn't answer, not that it refused the key, so
+        // startup warns and goes on as for any hosted outage.
+        for status in [403, 407, 408, 425, 429, 500, 503] {
+            let http = Fake::answering(status, None, "");
+            let Logged { result, warnings } = logged(hosted(None, &http)).await;
+            result.unwrap();
+            assert_eq!(warnings.len(), 1, "{status}: {warnings:?}");
+            assert!(
+                warnings[0].contains(&format!("(HTTP {status})")),
+                "{warnings:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn hosted_refusals_still_refuse() {
+        let http = Fake::answering(403, Some("past_limit"), "");
+        refused(hosted(None, &http).await)
+            .has("past its plan limit")
+            .is_entitlement();
+        let http = Fake::answering(401, None, "");
+        refused(hosted(None, &http).await)
+            .has("rejected the key (HTTP 401)")
+            .is_entitlement();
+    }
+
+    #[tokio::test]
+    async fn another_conductors_throttling_still_refuses() {
+        let http = Fake::rejecting(429, "slow down");
+        refused(self_hosted(Some("enterprise-key"), &http).await)
+            .has("refused the check (HTTP 429): slow down")
+            .is_entitlement();
     }
 
     fn registered(http: &Fake, conductor_url: Option<&str>) -> Config {
