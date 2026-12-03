@@ -74,6 +74,12 @@ pub(crate) fn hosted_conductor_url(domain: &str) -> String {
     format!("wss://{domain}/conductor/v1alpha1")
 }
 
+/// The Conductor a configuration that names none reaches: the hosted one, on `DBOS_DOMAIN` if
+/// `env` sets it.
+pub(crate) fn default_conductor_url(env: &Environment) -> String {
+    hosted_conductor_url(non_blank(env.dbos_domain.as_deref()).unwrap_or(DEFAULT_DBOS_DOMAIN))
+}
+
 /// What the environment says about this process.
 ///
 /// Taken as a snapshot so that [`resolve`] is a pure function of a `Config` and this: the process
@@ -267,14 +273,8 @@ pub(crate) fn resolve(config: &Config, env: &Environment) -> Result<Identity> {
         }
     } else {
         conductor_key.map(|key| ConductorTarget {
-            url: non_blank(config.conductor_url.as_deref()).map_or_else(
-                || {
-                    hosted_conductor_url(
-                        non_blank(env.dbos_domain.as_deref()).unwrap_or(DEFAULT_DBOS_DOMAIN),
-                    )
-                },
-                str::to_owned,
-            ),
+            url: non_blank(config.conductor_url.as_deref())
+                .map_or_else(|| default_conductor_url(env), str::to_owned),
             key: key.to_owned(),
             app_name: app_name.clone(),
         })
