@@ -150,6 +150,17 @@ pub struct Config {
     /// which supplies its own Conductor settings.
     pub conductor_key: Option<String>,
 
+    /// The Transact Enterprise key: the key that entitles this application's organization to the
+    /// enterprise features its configuration turns on. `None` falls back to
+    /// [`conductor_key`](Self::conductor_key).
+    ///
+    /// When a configuration turns on an enterprise feature, [`launch`](crate::DBOS::launch) first
+    /// asks DBOS Conductor, at [`conductor_url`](Self::conductor_url), whether the key's
+    /// organization is entitled to it, and refuses to start if not. Not asked on DBOS Cloud. A
+    /// blank key is no key, and surrounding whitespace, such as the newline a secret file ends
+    /// in, is not part of it.
+    pub transact_enterprise_key: Option<String>,
+
     /// Conductor's websocket URL. `None` is the hosted Conductor,
     /// `wss://cloud.dbos.dev/conductor/v1alpha1`, on `DBOS_DOMAIN` if that is set. A blank URL is
     /// no URL. Printed with `Debug`, credentials in it are masked: everything between the scheme
@@ -168,8 +179,8 @@ pub struct Config {
     pub enterprise: Option<crate::Enterprise>,
 }
 
-/// Hand-written so that no password, Conductor key, or credentials in the Conductor URL are
-/// printed.
+/// Hand-written so that no password, Conductor key, Transact Enterprise key, or credentials in
+/// the Conductor URL are printed.
 impl std::fmt::Debug for Config {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let Self {
@@ -189,6 +200,7 @@ impl std::fmt::Debug for Config {
             idle_transaction_timeout,
             scheduler_polling_interval,
             conductor_key,
+            transact_enterprise_key,
             conductor_url,
             conductor_executor_metadata,
             conductor_metadata_only_mode,
@@ -213,6 +225,10 @@ impl std::fmt::Debug for Config {
             .field(
                 "conductor_key",
                 &crate::identity::redacted(conductor_key.as_deref()),
+            )
+            .field(
+                "transact_enterprise_key",
+                &crate::identity::redacted(transact_enterprise_key.as_deref()),
             )
             .field(
                 "conductor_url",
@@ -251,6 +267,7 @@ impl Config {
             idle_transaction_timeout: crate::IdleTransactionTimeout::Default,
             scheduler_polling_interval: None,
             conductor_key: None,
+            transact_enterprise_key: None,
             conductor_url: None,
             conductor_executor_metadata: None,
             conductor_metadata_only_mode: false,
@@ -411,6 +428,48 @@ mod tests {
         assert!(!printed.contains("conductor-secret"), "{printed}");
         // Where the connection goes is kept: it is what a log reader needs.
         assert!(printed.contains("postgres://user:***@host/db"), "{printed}");
+    }
+
+    #[test]
+    fn the_keys_are_unset_by_default() {
+        for config in [Config::new("app", "postgres://x"), Config::from_env("app")] {
+            assert_eq!(config.conductor_key, None);
+            assert_eq!(config.transact_enterprise_key, None);
+        }
+    }
+
+    #[test]
+    fn debug_hides_both_keys_and_prints_a_blank_one_as_unset() {
+        let config = Config {
+            conductor_key: Some("conductor-key".to_owned()),
+            transact_enterprise_key: Some("enterprise-key".to_owned()),
+            ..Config::new("app", "postgres://x")
+        };
+        let printed = format!("{config:?}");
+        assert!(!printed.contains("conductor-key"), "{printed}");
+        assert!(!printed.contains("enterprise-key"), "{printed}");
+        assert!(
+            printed.contains(r#"conductor_key: "<redacted>""#),
+            "{printed}"
+        );
+        assert!(
+            printed.contains(r#"transact_enterprise_key: "<redacted>""#),
+            "{printed}"
+        );
+
+        for blank in [None, Some(""), Some(" "), Some("\n")] {
+            let config = Config {
+                conductor_key: blank.map(str::to_owned),
+                transact_enterprise_key: blank.map(str::to_owned),
+                ..Config::new("app", "postgres://x")
+            };
+            let printed = format!("{config:?}");
+            assert!(printed.contains(r#"conductor_key: "<unset>""#), "{printed}");
+            assert!(
+                printed.contains(r#"transact_enterprise_key: "<unset>""#),
+                "{printed}"
+            );
+        }
     }
 
     #[test]

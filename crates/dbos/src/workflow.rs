@@ -2562,6 +2562,7 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+    use crate::log_capture::Capture;
 
     /// A delay or a timeout the row cannot hold is refused with the start's other argument
     /// checks, which run before the start takes a step id.
@@ -2718,43 +2719,6 @@ mod tests {
             .filter(|error| should_record_start_error(error))
             .count();
         assert_eq!(recorded, RECORDED_START_ERRORS.len());
-    }
-
-    /// A subscriber that keeps every event's level and message, and nothing else.
-    ///
-    /// Hand-rolled because the crate has no `tracing-subscriber` dependency, and one test does not
-    /// justify one: the trait is eight methods, six of which do nothing here.
-    struct Capture(Arc<Mutex<Vec<String>>>);
-
-    impl tracing::Subscriber for Capture {
-        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
-            true
-        }
-        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
-            tracing::span::Id::from_u64(1)
-        }
-        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
-        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
-        fn event(&self, event: &tracing::Event<'_>) {
-            struct Message(String);
-            impl tracing::field::Visit for Message {
-                fn record_debug(
-                    &mut self,
-                    field: &tracing::field::Field,
-                    value: &dyn std::fmt::Debug,
-                ) {
-                    if field.name() == "message" {
-                        use std::fmt::Write;
-                        let _ = write!(self.0, "{value:?}");
-                    }
-                }
-            }
-            let mut message = Message(format!("{} ", event.metadata().level()));
-            event.record(&mut message);
-            self.0.lock().unwrap().push(message.0);
-        }
-        fn enter(&self, _: &tracing::span::Id) {}
-        fn exit(&self, _: &tracing::span::Id) {}
     }
 
     /// The premise the guard is built on, pinned: an async block's live locals are dropped during
