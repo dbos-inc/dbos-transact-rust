@@ -83,7 +83,7 @@ async fn check(
     features: &[Feature],
     config: &Config,
     env: &Environment,
-    http: &dyn EnterpriseProvider,
+    provider: &dyn EnterpriseProvider,
 ) -> Result<()> {
     if features.is_empty() {
         return Ok(());
@@ -141,7 +141,7 @@ async fn check(
         timeout: TIMEOUT,
     };
 
-    let failure = match http.request_entitlements(request).await {
+    let failure = match provider.request_entitlements(request).await {
         // Not an outage, so it never fails open. Whatever the transport made of the request
         // (it could quote a header) is not passed on.
         Err(EntitlementFailure::NotSent) => {
@@ -473,21 +473,21 @@ mod tests {
         features: &[Feature],
         enterprise_key: Option<&str>,
         conductor_key: Option<&str>,
-        http: &Fake,
+        provider: &Fake,
     ) -> Result<()> {
         let config = config(enterprise_key, conductor_key, Some(SELF_HOSTED));
-        check(features, &config, &Environment::default(), http).await
+        check(features, &config, &Environment::default(), provider).await
     }
 
     /// Checks the one feature with the enterprise key alone, against the self-hosted Conductor.
-    async fn self_hosted(enterprise_key: Option<&str>, http: &Fake) -> Result<()> {
-        check_with(&[SOME_FEATURE], enterprise_key, None, http).await
+    async fn self_hosted(enterprise_key: Option<&str>, provider: &Fake) -> Result<()> {
+        check_with(&[SOME_FEATURE], enterprise_key, None, provider).await
     }
 
     /// Checks the one feature with an enterprise key against DBOS's hosted Conductor.
-    async fn hosted(dbos_domain: Option<&str>, http: &Fake) -> Result<()> {
+    async fn hosted(dbos_domain: Option<&str>, provider: &Fake) -> Result<()> {
         let config = config(Some("enterprise-key"), None, None);
-        check(&[SOME_FEATURE], &config, &domain(dbos_domain), http).await
+        check(&[SOME_FEATURE], &config, &domain(dbos_domain), provider).await
     }
 
     /// The message of a refusal and whether it is a configuration error, failing on success.
@@ -596,13 +596,13 @@ mod tests {
     async fn an_invalid_conductor_url_is_refused() {
         // A host and port with no scheme, and a host and path with none.
         for url in ["localhost:8090", "cloud.dbos.dev/conductor"] {
-            let http = Fake::entitled();
+            let provider = Fake::entitled();
             let config = config(Some("enterprise-key"), None, Some(url));
-            refused(check(&[SOME_FEATURE], &config, &Environment::default(), &http).await)
+            refused(check(&[SOME_FEATURE], &config, &Environment::default(), &provider).await)
                 .has("the Conductor URL is invalid: it is not an absolute URL")
                 .lacks(url)
                 .is_config();
-            assert_eq!(http.urls(), Vec::<String>::new());
+            assert_eq!(provider.urls(), Vec::<String>::new());
         }
     }
 
@@ -632,12 +632,12 @@ mod tests {
             "wss://user:p@secret@host/conductor/v1alpha1",
         ];
         for url in refused_as_invalid.into_iter().chain(parsed) {
-            let http = Fake::rejecting(401, "invalid API key");
+            let provider = Fake::rejecting(401, "invalid API key");
             let config = config(Some("enterprise-key"), None, Some(url));
             let refusal =
-                refused(check(&[SOME_FEATURE], &config, &Environment::default(), &http).await);
+                refused(check(&[SOME_FEATURE], &config, &Environment::default(), &provider).await);
             refusal.lacks("secret").lacks("user");
-            for asked in http.urls() {
+            for asked in provider.urls() {
                 assert!(
                     !asked.contains("secret") && !asked.contains("user"),
                     "{asked}"
@@ -645,10 +645,10 @@ mod tests {
             }
             if refused_as_invalid.contains(&url) {
                 refusal.has("the Conductor URL is invalid").is_config();
-                assert_eq!(http.urls(), Vec::<String>::new(), "{url}");
+                assert_eq!(provider.urls(), Vec::<String>::new(), "{url}");
             } else {
                 assert_eq!(
-                    http.urls(),
+                    provider.urls(),
                     ["https://host/conductor/v2/entitlements"],
                     "{url}"
                 );
@@ -670,19 +670,19 @@ mod tests {
                 "https://staging.dbos.dev/conductor/v2/entitlements",
             ),
         ] {
-            let http = Fake::entitled();
-            hosted(dbos_domain, &http).await.unwrap();
-            assert_eq!(http.urls(), [route], "{dbos_domain:?}");
+            let provider = Fake::entitled();
+            hosted(dbos_domain, &provider).await.unwrap();
+            assert_eq!(provider.urls(), [route], "{dbos_domain:?}");
         }
     }
 
     #[tokio::test]
     async fn an_entitled_key_unlocks_enterprise_features() {
-        let http = Fake::entitled();
-        check_with(&[SOME_FEATURE], Some("enterprise-key"), None, &http)
+        let provider = Fake::entitled();
+        check_with(&[SOME_FEATURE], Some("enterprise-key"), None, &provider)
             .await
             .unwrap();
-        check_with(&[SOME_FEATURE], None, Some("conductor-key"), &http)
+        check_with(&[SOME_FEATURE], None, Some("conductor-key"), &provider)
             .await
             .unwrap();
         // The enterprise key is checked when both are set.
@@ -690,13 +690,13 @@ mod tests {
             &[SOME_FEATURE],
             Some("enterprise-key"),
             Some("conductor-key"),
-            &http,
+            &provider,
         )
         .await
         .unwrap();
-        assert_eq!(http.urls(), [SELF_HOSTED_ROUTE; 3]);
+        assert_eq!(provider.urls(), [SELF_HOSTED_ROUTE; 3]);
         assert_eq!(
-            http.authorizations(),
+            provider.authorizations(),
             [
                 Some("Bearer enterprise-key".to_owned()),
                 Some("Bearer conductor-key".to_owned()),
@@ -707,14 +707,19 @@ mod tests {
 
     #[tokio::test]
     async fn a_blank_enterprise_key_falls_back_to_the_conductor_key() {
-        let http = Fake::entitled();
+        let provider = Fake::entitled();
         for blank in [" ", ""] {
-            check_with(&[SOME_FEATURE], Some(blank), Some("conductor-key"), &http)
-                .await
-                .unwrap();
+            check_with(
+                &[SOME_FEATURE],
+                Some(blank),
+                Some("conductor-key"),
+                &provider,
+            )
+            .await
+            .unwrap();
         }
         assert_eq!(
-            http.authorizations(),
+            provider.authorizations(),
             vec![Some("Bearer conductor-key".to_owned()); 2]
         );
     }
@@ -722,15 +727,15 @@ mod tests {
     #[tokio::test]
     async fn surrounding_whitespace_is_not_part_of_the_key() {
         // As read from a secret file that ends in a newline.
-        let http = Fake::entitled();
-        check_with(&[SOME_FEATURE], Some("enterprise-key\n"), None, &http)
+        let provider = Fake::entitled();
+        check_with(&[SOME_FEATURE], Some("enterprise-key\n"), None, &provider)
             .await
             .unwrap();
-        check_with(&[SOME_FEATURE], None, Some(" conductor-key\r\n"), &http)
+        check_with(&[SOME_FEATURE], None, Some(" conductor-key\r\n"), &provider)
             .await
             .unwrap();
         assert_eq!(
-            http.authorizations(),
+            provider.authorizations(),
             [
                 Some("Bearer enterprise-key".to_owned()),
                 Some("Bearer conductor-key".to_owned()),
@@ -750,25 +755,25 @@ mod tests {
             "enterprise\u{100}key",
             "enterprise key",
         ] {
-            let http = Fake::entitled();
-            refused(self_hosted(Some(key), &http).await)
+            let provider = Fake::entitled();
+            refused(self_hosted(Some(key), &provider).await)
                 .has("other than printable ASCII")
                 .lacks("enterprise")
                 .is_config();
             // Against the hosted Conductor too, where an outage would start anyway.
             let config = config(Some(key), None, None);
-            refused(check(&[SOME_FEATURE], &config, &Environment::default(), &http).await)
+            refused(check(&[SOME_FEATURE], &config, &Environment::default(), &provider).await)
                 .lacks("enterprise")
                 .is_config();
-            assert_eq!(http.urls(), Vec::<String>::new(), "{key:?}");
+            assert_eq!(provider.urls(), Vec::<String>::new(), "{key:?}");
         }
     }
 
     #[tokio::test]
     async fn a_request_the_transport_refuses_fails_closed_even_when_hosted() {
         // Not an outage, so the hosted Conductor's fail-open does not apply.
-        let http = Fake::replying(Err(EntitlementFailure::NotSent));
-        let Logged { result, warnings } = logged(hosted(None, &http)).await;
+        let provider = Fake::replying(Err(EntitlementFailure::NotSent));
+        let Logged { result, warnings } = logged(hosted(None, &provider)).await;
         refused(result)
             .has(&format!(
                 "the entitlement request to Conductor at {HOSTED_ROUTE} could not be sent."
@@ -808,45 +813,45 @@ mod tests {
     #[tokio::test]
     async fn a_url_the_transport_would_refuse_in_flight_is_invalid() {
         // A port out of range, which the parser refuses before any request.
-        let http = Fake::entitled();
+        let provider = Fake::entitled();
         let config = config(Some("enterprise-key"), None, Some("ws://127.0.0.1:70000"));
-        refused(check(&[SOME_FEATURE], &config, &Environment::default(), &http).await)
+        refused(check(&[SOME_FEATURE], &config, &Environment::default(), &provider).await)
             .has("the Conductor URL is invalid: invalid port number")
             .is_config();
-        assert_eq!(http.urls(), Vec::<String>::new());
+        assert_eq!(provider.urls(), Vec::<String>::new());
     }
 
     #[tokio::test]
     async fn a_host_with_an_underscore_is_asked() {
         // Such as a container's service name.
-        let http = Fake::entitled();
+        let provider = Fake::entitled();
         let config = config(Some("enterprise-key"), None, Some("ws://conductor_1:8090"));
-        check(&[SOME_FEATURE], &config, &Environment::default(), &http)
+        check(&[SOME_FEATURE], &config, &Environment::default(), &provider)
             .await
             .unwrap();
-        assert_eq!(http.urls(), ["http://conductor_1:8090/v2/entitlements"]);
+        assert_eq!(provider.urls(), ["http://conductor_1:8090/v2/entitlements"]);
     }
 
     #[tokio::test]
     async fn a_malformed_answer_from_the_hosted_conductor_starts_anyway() {
         // What the transport reports for an answer it cannot read, such as a bad Content-Length.
-        let http = Fake::failing("the answer's Content-Length is not a number");
-        let Logged { result, warnings } = logged(hosted(None, &http)).await;
+        let provider = Fake::failing("the answer's Content-Length is not a number");
+        let Logged { result, warnings } = logged(hosted(None, &provider)).await;
         result.unwrap();
-        assert_eq!(http.urls(), [HOSTED_ROUTE]);
+        assert_eq!(provider.urls(), [HOSTED_ROUTE]);
         assert_eq!(warnings.len(), 1, "{warnings:?}");
         assert!(warnings[0].contains("starting anyway"), "{warnings:?}");
     }
 
     #[tokio::test]
     async fn an_answer_that_echoes_the_key_never_quotes_it() {
-        let http = Fake::rejecting(401, "invalid API key: enterprise-key");
-        refused(self_hosted(Some("enterprise-key"), &http).await)
+        let provider = Fake::rejecting(401, "invalid API key: enterprise-key");
+        refused(self_hosted(Some("enterprise-key"), &provider).await)
             .has("rejected the key (HTTP 401): invalid API key: ***")
             .lacks("enterprise-key")
             .is_entitlement();
-        let http = Fake::rejecting(503, "no org for enterprise-key");
-        refused(self_hosted(Some("enterprise-key"), &http).await)
+        let provider = Fake::rejecting(503, "no org for enterprise-key");
+        refused(self_hosted(Some("enterprise-key"), &provider).await)
             .has("failed (HTTP 503: no org for ***)")
             .lacks("enterprise-key")
             .is_entitlement();
@@ -854,14 +859,14 @@ mod tests {
 
     #[tokio::test]
     async fn a_transport_failure_that_echoes_the_key_never_quotes_it() {
-        let http = Fake::failing("bad answer to enterprise-key");
+        let provider = Fake::failing("bad answer to enterprise-key");
         // Another Conductor fails closed, without the key in its message.
-        refused(self_hosted(Some("enterprise-key"), &http).await)
+        refused(self_hosted(Some("enterprise-key"), &provider).await)
             .has("failed (bad answer to ***)")
             .lacks("enterprise-key")
             .is_entitlement();
         // The hosted one warns, without the key in its warning.
-        let Logged { result, warnings } = logged(hosted(None, &http)).await;
+        let Logged { result, warnings } = logged(hosted(None, &provider)).await;
         result.unwrap();
         assert_eq!(warnings.len(), 1, "{warnings:?}");
         assert!(warnings[0].contains("bad answer to ***"), "{warnings:?}");
@@ -878,10 +883,17 @@ mod tests {
             "wss://cloud.dbos.dev/CONDUCTOR/v1alpha1",
         ] {
             // Never asked without a key.
-            let http = Fake::entitled();
+            let provider = Fake::entitled();
             let keyless = config(None, None, Some(url));
-            let refusal =
-                refused(check(&[SOME_FEATURE], &keyless, &Environment::default(), &http).await);
+            let refusal = refused(
+                check(
+                    &[SOME_FEATURE],
+                    &keyless,
+                    &Environment::default(),
+                    &provider,
+                )
+                .await,
+            );
             assert!(
                 refusal
                     .message
@@ -889,15 +901,15 @@ mod tests {
                 "{refusal:?}"
             );
             refusal.is_config();
-            assert_eq!(http.urls(), Vec::<String>::new(), "{url}");
+            assert_eq!(provider.urls(), Vec::<String>::new(), "{url}");
             // And its outage starts anyway, as for the default URL.
-            let http = Fake::failing("connection refused");
+            let provider = Fake::failing("connection refused");
             let keyed = config(Some("enterprise-key"), None, Some(url));
             let Logged { result, warnings } = logged(check(
                 &[SOME_FEATURE],
                 &keyed,
                 &Environment::default(),
-                &http,
+                &provider,
             ))
             .await;
             result.unwrap();
@@ -909,26 +921,28 @@ mod tests {
     #[tokio::test]
     async fn a_blank_conductor_url_means_the_hosted_one() {
         for url in ["", " ", "\n"] {
-            let http = Fake::entitled();
+            let provider = Fake::entitled();
             let config = config(Some("enterprise-key"), None, Some(url));
-            check(&[SOME_FEATURE], &config, &Environment::default(), &http)
+            check(&[SOME_FEATURE], &config, &Environment::default(), &provider)
                 .await
                 .unwrap();
-            assert_eq!(http.urls(), [HOSTED_ROUTE], "{url:?}");
+            assert_eq!(provider.urls(), [HOSTED_ROUTE], "{url:?}");
         }
     }
 
     #[tokio::test]
     async fn each_feature_needs_its_own_entitlement() {
-        let http =
+        let provider =
             Fake::entitling(r#"{"someFeature": true, "otherFeature": false, "sharding": true}"#);
-        self_hosted(Some("enterprise-key"), &http).await.unwrap();
+        self_hosted(Some("enterprise-key"), &provider)
+            .await
+            .unwrap();
         let refusal = refused(
             check_with(
                 &[SOME_FEATURE, OTHER_FEATURE],
                 Some("enterprise-key"),
                 None,
-                &http,
+                &provider,
             )
             .await,
         );
@@ -940,18 +954,18 @@ mod tests {
             .lacks("enterprise-key")
             .is_entitlement();
         // One request answers for every feature.
-        assert_eq!(http.urls().len(), 2);
+        assert_eq!(provider.urls().len(), 2);
     }
 
     #[tokio::test]
     async fn several_missing_features_are_named_together() {
-        let http = Fake::entitling("{}");
+        let provider = Fake::entitling("{}");
         refused(
             check_with(
                 &[SOME_FEATURE, OTHER_FEATURE],
                 Some("enterprise-key"),
                 None,
-                &http,
+                &provider,
             )
             .await,
         )
@@ -962,18 +976,18 @@ mod tests {
     #[tokio::test]
     async fn a_past_limit_org_is_told_to_upgrade() {
         // Conductor refuses a past-limit org outright, tagging the 403 with a code.
-        let http = Fake::rejecting_with(
+        let provider = Fake::rejecting_with(
             403,
             "your DBOS account is past the free trial limit",
             Some("past_limit"),
         );
-        refused(self_hosted(Some("enterprise-key"), &http).await)
+        refused(self_hosted(Some("enterprise-key"), &provider).await)
             .has("past its plan limit, so it is not entitled to someFeature (Some feature)")
             .has("Upgrade its plan")
             .is_entitlement();
         // The code, not the status or the prose, marks it: a bare 403 is another refusal.
-        let http = Fake::rejecting(403, "your DBOS account is past the free trial limit");
-        refused(self_hosted(Some("enterprise-key"), &http).await)
+        let provider = Fake::rejecting(403, "your DBOS account is past the free trial limit");
+        refused(self_hosted(Some("enterprise-key"), &provider).await)
             .has("refused the check (HTTP 403)")
             .lacks("Upgrade its plan")
             .is_entitlement();
@@ -983,8 +997,8 @@ mod tests {
     async fn an_entitlement_conductor_does_not_report_is_not_granted() {
         // A Conductor older than the feature doesn't list it, which grants nothing.
         for json in [r#"{"autoUpgrade": true}"#, r#"{"someFeature": "yes"}"#] {
-            let http = Fake::entitling(json);
-            refused(self_hosted(Some("enterprise-key"), &http).await)
+            let provider = Fake::entitling(json);
+            refused(self_hosted(Some("enterprise-key"), &provider).await)
                 .has("not entitled to someFeature")
                 .is_entitlement();
         }
@@ -993,11 +1007,11 @@ mod tests {
     #[tokio::test]
     async fn enterprise_features_require_a_key() {
         // DBOS's hosted Conductor, implicit or named, is never asked without a key.
-        let http = Fake::entitled();
+        let provider = Fake::entitled();
         for url in [None, Some(HOSTED_CONDUCTOR_URL)] {
             let config = config(None, None, url);
             let refusal =
-                refused(check(&[SOME_FEATURE], &config, &Environment::default(), &http).await);
+                refused(check(&[SOME_FEATURE], &config, &Environment::default(), &provider).await);
             assert_eq!(
                 refusal.message,
                 "Some feature requires a DBOS key. Set `transact_enterprise_key` or \
@@ -1005,19 +1019,19 @@ mod tests {
             );
             refusal.is_config();
         }
-        assert_eq!(http.urls(), Vec::<String>::new());
+        assert_eq!(provider.urls(), Vec::<String>::new());
     }
 
     #[tokio::test]
     async fn a_self_hosted_conductor_is_asked_without_a_key() {
         // Without OAuth, a self-hosted Conductor grants every feature to any caller.
-        let http = Fake::entitled();
-        self_hosted(None, &http).await.unwrap();
-        assert_eq!(http.urls(), [SELF_HOSTED_ROUTE]);
-        assert_eq!(http.authorizations(), [None::<String>]);
+        let provider = Fake::entitled();
+        self_hosted(None, &provider).await.unwrap();
+        assert_eq!(provider.urls(), [SELF_HOSTED_ROUTE]);
+        assert_eq!(provider.authorizations(), [None::<String>]);
         // With OAuth, it wants a key.
-        let http = Fake::rejecting(401, "this endpoint requires a DBOS API key");
-        refused(self_hosted(None, &http).await)
+        let provider = Fake::rejecting(401, "this endpoint requires a DBOS API key");
+        refused(self_hosted(None, &provider).await)
             .has("requires a DBOS key: Conductor at")
             .has("(HTTP 401): this endpoint requires a DBOS API key")
             .has("Set `transact_enterprise_key`")
@@ -1026,18 +1040,18 @@ mod tests {
 
     #[tokio::test]
     async fn conductor_credentials_never_reach_errors() {
-        let http = Fake::rejecting(401, "invalid API key");
+        let provider = Fake::rejecting(401, "invalid API key");
         let config = config(
             Some("enterprise-key"),
             None,
             Some("ws://user:secret@127.0.0.1:8090"),
         );
-        refused(check(&[SOME_FEATURE], &config, &Environment::default(), &http).await)
+        refused(check(&[SOME_FEATURE], &config, &Environment::default(), &provider).await)
             .has("rejected the key (HTTP 401)")
             .lacks("secret")
             .lacks("user")
             .is_entitlement();
-        assert_eq!(http.urls(), [SELF_HOSTED_ROUTE]);
+        assert_eq!(provider.urls(), [SELF_HOSTED_ROUTE]);
     }
 
     #[tokio::test]
@@ -1047,8 +1061,8 @@ mod tests {
             // A user credential, which the route refuses in favor of an API key.
             "this endpoint requires a DBOS API key",
         ] {
-            let http = Fake::rejecting(401, detail);
-            refused(self_hosted(Some("enterprise-key"), &http).await)
+            let provider = Fake::rejecting(401, detail);
+            refused(self_hosted(Some("enterprise-key"), &provider).await)
                 .has("requires a valid DBOS key.")
                 .has(&format!("rejected the key (HTTP 401): {detail}"))
                 .lacks("enterprise-key")
@@ -1063,8 +1077,8 @@ mod tests {
             (404, "organization not found"),
             (409, "conflict"),
         ] {
-            let http = Fake::rejecting(status, detail);
-            refused(self_hosted(Some("enterprise-key"), &http).await)
+            let provider = Fake::rejecting(status, detail);
+            refused(self_hosted(Some("enterprise-key"), &provider).await)
                 .has(&format!("refused the check (HTTP {status}): {detail}"))
                 .lacks("rejected the key")
                 .lacks("enterprise-key")
@@ -1086,14 +1100,14 @@ mod tests {
             ),
             (r#"{"detail": {"code": 7}}"#, r#": {"code":7}"#),
         ] {
-            let http = Fake::answering(409, None, body);
-            refused(self_hosted(Some("enterprise-key"), &http).await)
+            let provider = Fake::answering(409, None, body);
+            refused(self_hosted(Some("enterprise-key"), &provider).await)
                 .has(&format!("refused the check (HTTP 409){quoted}"));
         }
         // A body that is not a JSON object has none.
         for body in ["[\"detail\"]", "conflict", r#""detail""#] {
-            let http = Fake::answering(409, None, body);
-            refused(self_hosted(Some("enterprise-key"), &http).await)
+            let provider = Fake::answering(409, None, body);
+            refused(self_hosted(Some("enterprise-key"), &provider).await)
                 .has("refused the check (HTTP 409) ");
         }
     }
@@ -1101,8 +1115,8 @@ mod tests {
     #[tokio::test]
     async fn a_conductor_without_the_route_is_refused() {
         // An older Conductor's router answers an unknown route with no problem detail.
-        let http = Fake::answering(404, None, "404 page not found");
-        refused(self_hosted(Some("enterprise-key"), &http).await)
+        let provider = Fake::answering(404, None, "404 page not found");
+        refused(self_hosted(Some("enterprise-key"), &provider).await)
             .has("has no entitlements route (HTTP 404)")
             .is_entitlement();
     }
@@ -1110,8 +1124,8 @@ mod tests {
     #[tokio::test]
     async fn a_redirect_is_refused() {
         // The transport never follows one: it would carry the key to whatever host it names.
-        let http = Fake::answering(302, None, "");
-        refused(self_hosted(Some("enterprise-key"), &http).await)
+        let provider = Fake::answering(302, None, "");
+        refused(self_hosted(Some("enterprise-key"), &provider).await)
             .has("refused the check (HTTP 302)")
             .is_entitlement();
     }
@@ -1133,8 +1147,8 @@ mod tests {
                 "the response is not JSON",
             ),
         ] {
-            let http = Fake::answering(200, None, body);
-            refused(self_hosted(Some("enterprise-key"), &http).await)
+            let provider = Fake::answering(200, None, body);
+            refused(self_hosted(Some("enterprise-key"), &provider).await)
                 .has(&format!(
                     "failed ({failure}). Retry once Conductor is reachable."
                 ))
@@ -1144,37 +1158,37 @@ mod tests {
 
     #[tokio::test]
     async fn an_unreachable_conductor_blocks_startup() {
-        let http = Fake::rejecting(503, "unavailable");
-        refused(self_hosted(Some("enterprise-key"), &http).await)
+        let provider = Fake::rejecting(503, "unavailable");
+        refused(self_hosted(Some("enterprise-key"), &provider).await)
             .has(&format!(
                 "checking it with Conductor at {SELF_HOSTED_ROUTE}"
             ))
             .has("failed (HTTP 503: unavailable)")
             .is_entitlement();
         // A failure without a problem detail is reported by status alone.
-        let http = Fake::answering(502, None, "Bad Gateway");
-        refused(self_hosted(Some("enterprise-key"), &http).await)
+        let provider = Fake::answering(502, None, "Bad Gateway");
+        refused(self_hosted(Some("enterprise-key"), &provider).await)
             .has("failed (HTTP 502).")
             .is_entitlement();
         // What the transport reports for a port nothing listens on.
-        let http = Fake::failing("connection refused");
-        refused(self_hosted(Some("enterprise-key"), &http).await)
+        let provider = Fake::failing("connection refused");
+        refused(self_hosted(Some("enterprise-key"), &provider).await)
             .has("checking it with Conductor")
             .has("failed (connection refused)")
             .lacks("enterprise-key")
             .is_entitlement();
         // A failure the transport gives no words for still says what happened.
-        let http = Fake::failing("");
-        refused(self_hosted(Some("enterprise-key"), &http).await)
+        let provider = Fake::failing("");
+        refused(self_hosted(Some("enterprise-key"), &provider).await)
             .has("failed (the exchange failed)")
             .is_entitlement();
     }
 
     #[tokio::test]
     async fn a_hosted_conductor_outage_does_not_block_startup() {
-        let http = Fake::failing("connection refused");
+        let provider = Fake::failing("connection refused");
         // No Conductor URL means DBOS's hosted one, whose outage only warns.
-        let Logged { result, warnings } = logged(hosted(None, &http)).await;
+        let Logged { result, warnings } = logged(hosted(None, &provider)).await;
         result.unwrap();
         assert_eq!(warnings.len(), 1, "{warnings:?}");
         assert!(
@@ -1185,9 +1199,9 @@ mod tests {
             "{warnings:?}"
         );
         assert!(!warnings[0].contains("enterprise-key"), "{warnings:?}");
-        assert_eq!(http.urls(), [HOSTED_ROUTE]);
+        assert_eq!(provider.urls(), [HOSTED_ROUTE]);
         // Another domain is not DBOS's hosted Conductor, so its outage still refuses.
-        refused(hosted(Some("unreachable.example.com"), &http).await)
+        refused(hosted(Some("unreachable.example.com"), &provider).await)
             .has("Retry once Conductor is reachable")
             .is_entitlement();
     }
@@ -1197,8 +1211,8 @@ mod tests {
         // From the hosted Conductor these mean it couldn't answer, not that it refused the key, so
         // startup warns and goes on as for any hosted outage.
         for status in [403, 407, 408, 425, 429, 500, 503] {
-            let http = Fake::answering(status, None, "");
-            let Logged { result, warnings } = logged(hosted(None, &http)).await;
+            let provider = Fake::answering(status, None, "");
+            let Logged { result, warnings } = logged(hosted(None, &provider)).await;
             result.unwrap();
             assert_eq!(warnings.len(), 1, "{status}: {warnings:?}");
             assert!(
@@ -1210,41 +1224,41 @@ mod tests {
 
     #[tokio::test]
     async fn hosted_refusals_still_refuse() {
-        let http = Fake::answering(403, Some("past_limit"), "");
-        refused(hosted(None, &http).await)
+        let provider = Fake::answering(403, Some("past_limit"), "");
+        refused(hosted(None, &provider).await)
             .has("past its plan limit")
             .is_entitlement();
-        let http = Fake::answering(401, None, "");
-        refused(hosted(None, &http).await)
+        let provider = Fake::answering(401, None, "");
+        refused(hosted(None, &provider).await)
             .has("rejected the key (HTTP 401)")
             .is_entitlement();
     }
 
     #[tokio::test]
     async fn another_conductors_throttling_still_refuses() {
-        let http = Fake::rejecting(429, "slow down");
-        refused(self_hosted(Some("enterprise-key"), &http).await)
+        let provider = Fake::rejecting(429, "slow down");
+        refused(self_hosted(Some("enterprise-key"), &provider).await)
             .has("refused the check (HTTP 429): slow down")
             .is_entitlement();
     }
 
-    fn registered(http: &Fake, conductor_url: Option<&str>) -> Config {
+    fn registered(provider: &Fake, conductor_url: Option<&str>) -> Config {
         Config {
-            enterprise: Some(crate::Enterprise::new(http.clone())),
+            enterprise: Some(crate::Enterprise::new(provider.clone())),
             ..config(None, None, conductor_url)
         }
     }
 
     #[tokio::test]
     async fn dbos_cloud_passes_without_a_check() {
-        let http = Fake::entitled();
+        let provider = Fake::entitled();
         let cloud = Environment {
             cloud: true,
             ..Environment::default()
         };
         require(
             &[SOME_FEATURE],
-            &registered(&http, Some(SELF_HOSTED)),
+            &registered(&provider, Some(SELF_HOSTED)),
             &cloud,
         )
         .await
@@ -1253,34 +1267,34 @@ mod tests {
         require(&[SOME_FEATURE], &config(None, None, None), &cloud)
             .await
             .unwrap();
-        assert_eq!(http.urls(), Vec::<String>::new());
+        assert_eq!(provider.urls(), Vec::<String>::new());
     }
 
     #[tokio::test]
     async fn no_feature_needs_no_check() {
-        let http = Fake::entitled();
+        let provider = Fake::entitled();
         for url in [Some(SELF_HOSTED), None] {
-            require(&[], &registered(&http, url), &Environment::default())
+            require(&[], &registered(&provider, url), &Environment::default())
                 .await
                 .unwrap();
         }
         require(&[], &config(None, None, None), &Environment::default())
             .await
             .unwrap();
-        assert_eq!(http.urls(), Vec::<String>::new());
+        assert_eq!(provider.urls(), Vec::<String>::new());
     }
 
     #[tokio::test]
     async fn an_enabled_feature_asks_the_registered_enterprise_crate() {
-        let http = Fake::entitled();
+        let provider = Fake::entitled();
         require(
             &[SOME_FEATURE],
-            &registered(&http, Some(SELF_HOSTED)),
+            &registered(&provider, Some(SELF_HOSTED)),
             &Environment::default(),
         )
         .await
         .unwrap();
-        assert_eq!(http.urls(), [SELF_HOSTED_ROUTE]);
+        assert_eq!(provider.urls(), [SELF_HOSTED_ROUTE]);
     }
 
     #[tokio::test]
@@ -1302,9 +1316,11 @@ mod tests {
 
     #[tokio::test]
     async fn the_request_names_the_sdk() {
-        let http = Fake::entitled();
-        self_hosted(Some("enterprise-key"), &http).await.unwrap();
-        let [request] = http.asked().try_into().expect("one request");
+        let provider = Fake::entitled();
+        self_hosted(Some("enterprise-key"), &provider)
+            .await
+            .unwrap();
+        let [request] = provider.asked().try_into().expect("one request");
         assert_eq!(
             header(&request, "User-Agent"),
             Some(format!("dbos-transact-rust/{}", env!("CARGO_PKG_VERSION")))
