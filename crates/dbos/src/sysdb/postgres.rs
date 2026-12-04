@@ -788,6 +788,27 @@ impl PostgresSystemDatabase {
         self.listener.is_delivering()
     }
 
+    /// The pool this handle runs its statements on, for a caller that writes SQL of its own.
+    ///
+    /// This and the next two are read only by the enterprise crate's handle, which is part of the
+    /// engine.
+    #[cfg(feature = "engine")]
+    pub(crate) fn pool(&self) -> &PgPool {
+        &self.pool
+    }
+
+    /// The schema this handle addresses, unquoted.
+    #[cfg(feature = "engine")]
+    pub(crate) fn schema(&self) -> &str {
+        &self.schema
+    }
+
+    /// How this handle retries a statement that failed for a reason that will pass.
+    #[cfg(feature = "engine")]
+    pub(crate) fn retry_policy(&self) -> RetryPolicy {
+        self.retry
+    }
+
     /// Wraps an existing pool, assuming the schema is already migrated.
     ///
     /// **Nothing is checked**, a sharded schema included: this constructor makes no query, so it
