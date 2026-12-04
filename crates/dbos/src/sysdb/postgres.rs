@@ -79,6 +79,7 @@ use super::notify::{
 };
 use super::retry::{RetryPolicy, with_retry};
 use super::{PARTITIONED_DEQUEUE_BATCH_SIZE, PARTITIONED_DEQUEUE_SWEEP_CAP};
+use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, OnceLock};
 use std::time::Duration;
@@ -86,16 +87,16 @@ use std::time::Duration;
 use super::types::step_names;
 use super::types::{
     AppScope, ApplicationRowCounts, AttributeUpdate, AwaitedOutcome, AwaitedStream, Change,
-    DatabaseTime, Debounce, DebounceHolder, DebounceRequest, DequeueStop, Dequeued, EncodedValue,
-    EventRecord, Fork, ForkOptions, ForkPoint, GetEventCaller, IdleTransactionTimeout,
-    InitWorkflowCaller, Message, NewQueue, NewSchedule, NewWorkflow, NotificationRecord,
-    OnExistingQueue, Outcome, PollingConcurrency, QueueRecord, QueueUpdate, RateLimit,
-    RenameBatching, RenameFrom, RewindOptions, ScheduleFilter, ScheduleRecord, ScheduleStatus,
-    ScheduleUpdate, StepCaller, StepCodec, StepRecord, StepTiming, StreamRead, StreamRecord,
-    Timestamp, UpdatedQueue, UpsertedQueue, VersionInfo, WakeTime, WorkflowDelay, WorkflowFilter,
-    WorkflowIdReusePolicy, WorkflowOwner, WorkflowRecord, WorkflowStatus, WrittenBy,
-    decode_step_value, duration_from_ms, duration_from_secs, duration_to_ms, encode_step_value,
-    is_valid_application_name,
+    ChildStartFailed, DatabaseTime, Debounce, DebounceHolder, DebounceRequest, DequeueStop,
+    Dequeued, EncodedValue, EventRecord, Fork, ForkOptions, ForkPoint, GetEventCaller,
+    IdleTransactionTimeout, InitWorkflowCaller, Message, NewQueue, NewSchedule, NewWorkflow,
+    NotificationRecord, OnExistingQueue, Outcome, PollingConcurrency, QueueRecord, QueueUpdate,
+    RateLimit, RenameBatching, RenameFrom, RewindOptions, ScheduleFilter, ScheduleRecord,
+    ScheduleStatus, ScheduleUpdate, StepCaller, StepCodec, StepRecord, StepTiming, StreamRead,
+    StreamRecord, Timestamp, UpdatedQueue, UpsertedQueue, VersionInfo, WakeTime, WorkflowDelay,
+    WorkflowFilter, WorkflowIdReusePolicy, WorkflowOwner, WorkflowRecord, WorkflowStatus,
+    WrittenBy, decode_step_value, duration_from_ms, duration_from_secs, duration_to_ms,
+    encode_step_value, is_valid_application_name,
 };
 use super::{
     BackendError, BackendErrorKind, DEFAULT_SCHEMA, Error, INTERNAL_QUEUE, NULL_TOPIC,
@@ -1018,6 +1019,9 @@ impl std::ops::DerefMut for StepConn {
 /// `error`, encoded by `codec` to record as the outcome of `step_name` at `step_id`, or the
 /// failure to encode it.
 ///
+/// An [`Error`], or the record that wraps one, such as a failed child start's
+/// ([`ChildStartFailed`]).
+///
 /// A custom serializer may fail to encode an error. Then nothing is recorded, and the encoding
 /// failure is what the caller sees. The error itself is logged, since the one returned does not
 /// carry it.
@@ -1026,7 +1030,7 @@ fn encode_step_error(
     step_id: i32,
     step_name: &str,
     codec: &dyn StepCodec,
-    error: &Error,
+    error: &(impl serde::Serialize + fmt::Display + ?Sized),
 ) -> Result<EncodedValue, Error> {
     encode_step_value(error, codec, "an error").map_err(|encode_error| {
         tracing::warn!(
@@ -3669,8 +3673,8 @@ impl PostgresSystemDatabase {
 
 impl PostgresSystemDatabase {
     /// Records `error` as the outcome of `caller`'s step, encoded by its codec: the record of a
-    /// failed child start or a failed send, which goes in on its own since the failed write left
-    /// nothing behind.
+    /// failed send, or of a failed child start wrapped as [`ChildStartFailed`], which goes in on
+    /// its own since the failed write left nothing behind.
     ///
     /// Through [`record_step`](SystemDatabase::record_step), so the write is retried, holds the
     /// owner check, and recognises its own earlier attempt by `timing`'s completion. A failure to
@@ -3679,7 +3683,7 @@ impl PostgresSystemDatabase {
         &self,
         caller: StepCaller<'_>,
         step_name: &str,
-        error: &Error,
+        error: &(impl serde::Serialize + fmt::Display + Sync + ?Sized),
         timing: StepTiming,
     ) -> Result<(), Error> {
         let StepCaller {
@@ -4134,8 +4138,13 @@ impl PostgresSystemDatabase {
             started_at: caller.started_at,
             completed_at: Timestamp::now(),
         };
-        self.record_step_error(caller.step_caller(), caller.step_name, error, timing)
-            .await?;
+        self.record_step_error(
+            caller.step_caller(),
+            caller.step_name,
+            &ChildStartFailed(error),
+            timing,
+        )
+        .await?;
         tracing::debug!(
             parent_workflow_id = caller.parent_workflow_id,
             step_id = caller.step_id,

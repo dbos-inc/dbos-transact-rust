@@ -541,34 +541,4 @@ mod tests {
             .should_record()
         );
     }
-
-    /// Each variant encodes under one of the names, and the names are only the variants'.
-    #[test]
-    fn an_encoded_error_is_stored_under_one_of_the_variant_names() {
-        let samples = [
-            backend(BackendErrorKind::Permanent),
-            Error::Malformed("unreadable".to_owned()),
-            Error::WorkflowCancelled {
-                workflow_id: "wf".to_owned(),
-            },
-            Error::ConflictingWorkflow {
-                workflow_id: "wf".to_owned(),
-                detail: "another function".to_owned(),
-            },
-            Error::QueueDeduplicated {
-                workflow_id: "wf".to_owned(),
-                queue_name: "q".to_owned(),
-                deduplication_id: "d".to_owned(),
-            },
-        ];
-        let names = crate::serialization::variant_names::<Error>();
-        for sample in samples {
-            let encoded = serde_json::to_value(&sample).expect("an error encodes");
-            let object = encoded.as_object().expect("an error encodes as an object");
-            assert_eq!(object.len(), 1, "{encoded}");
-            let key = object.keys().next().expect("one key");
-            assert!(names.contains(&key.as_str()), "{key} is not in {names:?}");
-        }
-        assert!(!names.contains(&"SystemDatabase"));
-    }
 }

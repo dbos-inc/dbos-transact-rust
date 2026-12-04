@@ -7,8 +7,8 @@ use std::sync::{Arc, Mutex};
 use std::task::Poll;
 use std::time::{Duration, Instant};
 
-use serde::Serialize;
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 use tracing::Instrument;
 
 use crate::checkpoint::{PendingStep, StepPlacement};
@@ -19,13 +19,11 @@ use crate::handle::{ChildResultPlacement, WorkflowHandle};
 use crate::instance::Executor;
 use crate::registry::{QualifiedWorkflowName, WorkflowRef};
 use crate::rt::AbortHandle;
-use crate::serialization::{
-    EncodedOutput, PayloadEncoding, SerializationFormat, encode_input, variant_names,
-};
+use crate::serialization::{EncodedOutput, PayloadEncoding, SerializationFormat, encode_input};
 use crate::sysdb::types::{
-    AwaitedOutcome, DatabaseTime, InitWorkflowCaller, NewWorkflow, Outcome, OutcomeWrite,
-    StepCaller, Timestamp, WorkflowIdReusePolicy, WorkflowInitResult, decode_step_value,
-    validate_positive_duration,
+    AwaitedOutcome, ChildStartFailed, DatabaseTime, InitWorkflowCaller, NewWorkflow, Outcome,
+    OutcomeWrite, StepCaller, Timestamp, WorkflowIdReusePolicy, WorkflowInitResult,
+    decode_step_value, validate_positive_duration,
 };
 
 /// Attempts before a workflow is parked as `MAX_RECOVERY_ATTEMPTS_EXCEEDED`.
@@ -1900,27 +1898,6 @@ impl StartPlacement {
     }
 }
 
-/// Whether `value`, a recorded step error, has the shape of a recorded start error.
-///
-/// A [`sysdb::Error`](crate::sysdb::Error) is stored as an object whose one key is its variant's
-/// name, so [`check_child`](Parent::check_child) can tell a recorded start error from a plain
-/// step's error by that key, before reading it as the type.
-///
-/// A plain step's [`Error`] is stored the same way, and a few names are both types' variants. Those
-/// are read as a plain step's, so a step that became a child start is reported as that rather than
-/// replayed as the start's error. No start records one: a cancellation is never recorded, and a
-/// start neither reads a payload nor registers anything.
-fn is_recorded_start_error(value: &serde_json::Value) -> bool {
-    let start = variant_names::<crate::sysdb::Error>();
-    let step = variant_names::<Error>();
-    value.as_object().is_some_and(|object| {
-        object.len() == 1
-            && object
-                .keys()
-                .all(|key| start.contains(&key.as_str()) && !step.contains(&key.as_str()))
-    })
-}
-
 /// The workflow a child is being started from: the context it runs in, and the step id the start
 /// occupies.
 ///
@@ -1962,8 +1939,9 @@ impl Parent<'_> {
     ///   [`init_workflow`](crate::sysdb::SystemDatabase::init_workflow), which records it;
     /// - **a recorded error this build can't decode**, or a recorded start error it can't read
     ///   as one: the decode error, naming this step;
-    /// - **neither**, or an error not shaped as a [`sysdb::Error`](crate::sysdb::Error): a plain
-    ///   step wrote the row, which means the parent's code changed (`step("charge")` became a child
+    /// - **neither**, or an error not recorded under
+    ///   [`CHILD_START_FAILED`](crate::sysdb::types::CHILD_START_FAILED): a plain step wrote the
+    ///   row, which means the parent's code changed (`step("charge")` became a child
     ///   workflow named `charge`), and starting a child now would give this position two meanings
     ///   across two runs.
     async fn check_child(&self, executor: &Executor, step_name: &str) -> Result<Option<String>> {
@@ -1988,10 +1966,10 @@ impl Parent<'_> {
             let value: serde_json::Value =
                 decode_step_value(&recorded, encoded, caller, step_name, "an error")
                     .map_err(Error::from_sysdb)?;
-            // Told apart by shape before the typed read, so a start error this build can't read
-            // is reported as that, naming the step, rather than as a plain step's row.
-            if is_recorded_start_error(&value) {
-                let error = serde_json::from_value::<crate::sysdb::Error>(value).map_err(|e| {
+            // Told apart by its key before the typed read, so a start error this build can't
+            // read is reported as that, naming the step, rather than as a plain step's row.
+            if let Some(recorded) = ChildStartFailed::recorded_error(&value) {
+                let error = crate::sysdb::Error::deserialize(recorded).map_err(|e| {
                     Error::SystemDatabase(crate::sysdb::Error::Malformed(format!(
                         "workflow {} step {} ({step_name}) has an error this build cannot read: \
                          {e}",
@@ -2581,11 +2559,12 @@ mod tests {
         );
     }
 
-    /// [`check_child`](Parent::check_child) recognises any recorded start error by its shape, a
-    /// refusal or a failure of the start's work alike, and nothing else as one: not a plain step's
-    /// error, even under a name the two types share.
+    /// [`check_child`](Parent::check_child) recognises a failed start by the key it is recorded
+    /// under, a refusal or a failure of the start's work alike, and reads the error back as it was.
+    /// Nothing else is one: not a bare error of either type, under any name, nor a record with
+    /// the key and more.
     #[test]
-    fn a_recorded_start_error_is_recognised_by_its_shape() {
+    fn a_failed_start_is_recognised_by_its_record() {
         let recorded = [
             crate::sysdb::Error::QueueDeduplicated {
                 workflow_id: "w".to_owned(),
@@ -2607,23 +2586,33 @@ mod tests {
                 kind: crate::sysdb::BackendErrorKind::Permanent,
             }),
             crate::sysdb::Error::Malformed("m".to_owned()),
+            crate::sysdb::Error::UnknownSerialization {
+                name: "pickle".to_owned(),
+            },
         ];
         for error in &recorded {
-            let value = serde_json::to_value(error).unwrap();
-            assert!(is_recorded_start_error(&value), "{value}");
+            let value = serde_json::to_value(ChildStartFailed(error)).unwrap();
+            let inner = ChildStartFailed::recorded_error(&value)
+                .unwrap_or_else(|| panic!("{value} is not recognised"));
+            assert_eq!(
+                &crate::sysdb::Error::deserialize(inner).unwrap(),
+                error,
+                "{value}"
+            );
         }
         let plain = [
+            serde_json::to_value(crate::sysdb::Error::Malformed("m".to_owned())).unwrap(),
             serde_json::json!({ "SystemDatabase": { "Malformed": "m" } }),
             serde_json::json!({ "message": "card declined" }),
-            serde_json::json!({ "Malformed": "m", "extra": 1 }),
-            serde_json::json!("Malformed"),
+            serde_json::json!({ "ChildStartFailed": { "Malformed": "m" }, "extra": 1 }),
+            serde_json::json!("ChildStartFailed"),
             serde_json::to_value(Error::<crate::EngineOnly>::UnknownSerialization {
                 name: "pickle".to_owned(),
             })
             .unwrap(),
         ];
         for value in &plain {
-            assert!(!is_recorded_start_error(value), "{value}");
+            assert!(ChildStartFailed::recorded_error(value).is_none(), "{value}");
         }
     }
 

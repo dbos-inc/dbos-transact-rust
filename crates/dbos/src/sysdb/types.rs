@@ -3009,7 +3009,8 @@ pub struct GetEventCaller<'a> {
 /// and [`WorkflowIdInUse`](Error::WorkflowIdInUse)), a permanent database failure, or a row this
 /// build cannot read. Arguments refused before the work, and failures of the parent's owner check,
 /// of its record of the child or of the commit, are not recorded. The record goes in on its own,
-/// since the failed transaction wrote nothing, and its error is encoded by [`codec`](Self::codec).
+/// since the failed transaction wrote nothing, and its error is encoded by [`codec`](Self::codec)
+/// under [`CHILD_START_FAILED`].
 #[derive(Debug, Clone, Copy)]
 pub struct InitWorkflowCaller<'a> {
     /// The workflow doing the starting: the record is written against it, and the child's row
@@ -3075,6 +3076,44 @@ impl InitWorkflowCaller<'_> {
             codec: self.codec,
             owner_xid: self.owner_xid,
         }
+    }
+}
+
+/// The key a failed child start's error is recorded under at the parent's step, as
+/// `{"ChildStartFailed": error}`.
+///
+/// **The record says what it is, because the step's name cannot.** A child start is recorded
+/// under the child workflow's bare name, which a plain step of the parent may share, so a replay
+/// that finds an error at that step tells a failed start from a plain step's failure by this key.
+/// No error type of this crate has a variant of this name, so no other recorded error, an object
+/// keyed by its variant, carries it.
+pub const CHILD_START_FAILED: &str = "ChildStartFailed";
+
+/// A failed child start's error, as the parent's step records it: under [`CHILD_START_FAILED`].
+pub(crate) struct ChildStartFailed<'a>(pub(crate) &'a Error);
+
+impl ChildStartFailed<'_> {
+    /// The error inside `value`, still to be read as an [`Error`], if `value` is the record of a
+    /// failed child start, and `None` if it is any other step's.
+    pub(crate) fn recorded_error(value: &serde_json::Value) -> Option<&serde_json::Value> {
+        let object = value.as_object().filter(|object| object.len() == 1)?;
+        object.get(CHILD_START_FAILED)
+    }
+}
+
+impl serde::Serialize for ChildStartFailed<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut map = serializer.serialize_map(Some(1))?;
+        map.serialize_entry(CHILD_START_FAILED, self.0)?;
+        map.end()
+    }
+}
+
+/// The error it holds, as the log of a record names it.
+impl fmt::Display for ChildStartFailed<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
     }
 }
 

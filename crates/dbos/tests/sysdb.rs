@@ -3,13 +3,13 @@
 use dbos::sysdb::postgres::{Config, PostgresSystemDatabase, Settings};
 use dbos::sysdb::retry::RetryPolicy;
 use dbos::sysdb::types::{
-    AppScope, AttributeUpdate, AwaitedOutcome, AwaitedStream, Change, Debounce, DebounceRequest,
-    DequeueStop, Dequeued, EncodedValue, Fork, ForkOptions, ForkPoint, GetEventCaller,
-    InitWorkflowCaller, Message, NewQueue, NewSchedule, NewWorkflow, OnExistingQueue, Outcome,
-    OutcomeWrite, PollingConcurrency, QualifiedWorkflowName, QueueRecord, QueueUpdate, RateLimit,
-    RenameBatching, RenameFrom, RewindOptions, ScheduleFilter, ScheduleStatus, ScheduleUpdate,
-    StepCaller, StepCodec, StepTiming, Timestamp, WorkflowDelay, WorkflowFilter,
-    WorkflowIdReusePolicy, WorkflowRecord, WorkflowStatus, WrittenBy,
+    AppScope, AttributeUpdate, AwaitedOutcome, AwaitedStream, CHILD_START_FAILED, Change, Debounce,
+    DebounceRequest, DequeueStop, Dequeued, EncodedValue, Fork, ForkOptions, ForkPoint,
+    GetEventCaller, InitWorkflowCaller, Message, NewQueue, NewSchedule, NewWorkflow,
+    OnExistingQueue, Outcome, OutcomeWrite, PollingConcurrency, QualifiedWorkflowName, QueueRecord,
+    QueueUpdate, RateLimit, RenameBatching, RenameFrom, RewindOptions, ScheduleFilter,
+    ScheduleStatus, ScheduleUpdate, StepCaller, StepCodec, StepTiming, Timestamp, WorkflowDelay,
+    WorkflowFilter, WorkflowIdReusePolicy, WorkflowRecord, WorkflowStatus, WrittenBy,
 };
 use dbos::sysdb::{
     BackendError, BackendErrorKind, DEFAULT_SCHEMA, Error, INTERNAL_QUEUE,
@@ -3191,15 +3191,18 @@ async fn a_refused_child_start_is_recorded_unless_the_caller_joins() {
         .unwrap()
         .expect("the refusal is recorded at the parent's step");
     assert_eq!(step.child_workflow_id, None);
-    let recorded: Error = serde_json::from_value(
-        support::TestCodec
-            .decode(
-                step.error.as_deref().expect("an error is recorded"),
-                step.serialization.as_deref(),
-            )
-            .unwrap(),
-    )
-    .unwrap();
+    let mut record = support::TestCodec
+        .decode(
+            step.error.as_deref().expect("an error is recorded"),
+            step.serialization.as_deref(),
+        )
+        .unwrap();
+    let record = record
+        .as_object_mut()
+        .filter(|record| record.len() == 1)
+        .and_then(|record| record.remove(CHILD_START_FAILED))
+        .unwrap_or_else(|| panic!("not recorded as a failed start"));
+    let recorded: Error = serde_json::from_value(record).unwrap();
     assert_eq!(recorded, refused, "the record reads back as the refusal");
 
     // A held key, for a caller that joins its holder: refused, and nothing recorded, since the
