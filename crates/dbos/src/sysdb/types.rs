@@ -3032,6 +3032,9 @@ pub struct InitWorkflowCaller<'a> {
     /// Whether the caller answers [`QueueDeduplicated`](Error::QueueDeduplicated) by joining the
     /// key's holder, so the refusal is not the start's answer and is not recorded. The caller
     /// records the holder it joined instead.
+    ///
+    /// The engine's starts set it in one place, from the duplication policy, where the join is
+    /// made; whatever a start passes is overwritten there.
     pub deduplication_joins: bool,
 }
 

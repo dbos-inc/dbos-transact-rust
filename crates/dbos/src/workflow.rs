@@ -879,6 +879,15 @@ pub(crate) async fn init_or_join(
     reuse_policy: WorkflowIdReusePolicy,
     caller: Option<InitWorkflowCaller<'_>>,
 ) -> Result<Submitted> {
+    // **Set here, from the policy, whatever the caller passed**, because this loop is what
+    // answers a deduplication refusal by joining the key's holder. Under `ReturnExisting` the
+    // refusal is not the start's answer, so `init_workflow` must not record it at the parent's
+    // step: the caller records the holder it joined there instead, and a second outcome at one
+    // step would be nondeterminism.
+    let caller = caller.map(|caller| InitWorkflowCaller {
+        deduplication_joins: policy == DuplicationPolicy::ReturnExisting,
+        ..caller
+    });
     loop {
         match db_conn
             .sysdb()
@@ -1553,8 +1562,8 @@ pub(crate) async fn create<R, E>(
             started_at,
             owner_xid: parent.owner_xid(),
             codec: executor.serializer(),
-            // A join records the holder below instead of the refusal.
-            deduplication_joins: duplication_policy == DuplicationPolicy::ReturnExisting,
+            // `init_or_join` sets it from `duplication_policy`: it is what joins.
+            deduplication_joins: Default::default(),
         }),
     )
     .await
