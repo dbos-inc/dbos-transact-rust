@@ -303,6 +303,8 @@ mod enqueue;
 #[cfg(feature = "engine")]
 mod enterprise;
 #[cfg(feature = "engine")]
+mod entitlements;
+#[cfg(feature = "engine")]
 mod error;
 #[cfg(feature = "engine")]
 mod event;
@@ -312,6 +314,8 @@ mod handle;
 mod identity;
 #[cfg(feature = "engine")]
 mod instance;
+#[cfg(all(test, feature = "engine"))]
+mod log_capture;
 #[cfg(feature = "engine")]
 mod management;
 #[cfg(feature = "engine")]
@@ -630,7 +634,9 @@ pub mod __enterprise {
     pub use crate::alert::AlertHandler;
     pub use crate::enterprise::{
         ConductorConnection, ConductorOptions, EnterpriseEngine, EnterpriseProvider,
+        EntitlementAnswer, EntitlementFailure, EntitlementRequest, RequestHeader,
     };
-    // `ConductorConnection` is declared with this macro, so implementations need it too.
+    // `ConductorConnection` and `EnterpriseProvider` are declared with this macro, so
+    // implementations need it too.
     pub use async_trait::async_trait;
 }

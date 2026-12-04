@@ -194,6 +194,17 @@ pub enum Error<E = EngineOnly> {
     #[error("invalid configuration: {0}")]
     Config(String),
 
+    /// DBOS Conductor did not report this application's organization entitled to a Transact
+    /// Enterprise feature its configuration turns on, so launch refused to start.
+    ///
+    /// Conductor's own refusal (a plan that does not include the feature, a rejected key, an
+    /// organization past its plan limit), or a Conductor other than DBOS's hosted one that could
+    /// not be reached. Kept apart from [`Config`](Self::Config), which a missing key or an invalid
+    /// Conductor URL fails with, because this is answered by Conductor rather than by the
+    /// configuration. The text is the whole message, licence notice included.
+    #[error("{0}")]
+    Entitlement(String),
+
     /// A call was given an argument it cannot act on.
     ///
     /// The caller's mistake at one call site, rather than a setting that was wrong before anything
@@ -666,6 +677,7 @@ impl<E> Error<E> {
             Error::InsideWorkflow { operation } => Error::InsideWorkflow { operation },
             Error::WrongInstance { operation } => Error::WrongInstance { operation },
             Error::Config(message) => Error::Config(message),
+            Error::Entitlement(message) => Error::Entitlement(message),
             Error::InvalidArgument { operation, detail } => {
                 Error::InvalidArgument { operation, detail }
             }

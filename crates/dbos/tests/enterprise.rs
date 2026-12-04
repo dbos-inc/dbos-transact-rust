@@ -10,7 +10,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use dbos::__enterprise::{
-    ConductorConnection, ConductorOptions, EnterpriseEngine, EnterpriseProvider, async_trait,
+    ConductorConnection, ConductorOptions, EnterpriseEngine, EnterpriseProvider, EntitlementAnswer,
+    EntitlementFailure, EntitlementRequest, async_trait,
 };
 use dbos::sysdb::SystemDatabase;
 use dbos::sysdb::postgres::{PostgresSystemDatabase, Settings};
@@ -55,6 +56,7 @@ struct FakeEnterprise {
     hangs_on_stop: bool,
 }
 
+#[async_trait]
 impl EnterpriseProvider for FakeEnterprise {
     fn conductor(
         &self,
@@ -70,6 +72,19 @@ impl EnterpriseProvider for FakeEnterprise {
             engine,
             hangs_on_stop: self.hangs_on_stop,
         }))
+    }
+
+    /// Recorded, so that a launch that asks Conductor for entitlements shows it in the events.
+    async fn request_entitlements(
+        &self,
+        request: EntitlementRequest,
+    ) -> Result<EntitlementAnswer, EntitlementFailure> {
+        self.seen.record(format!("entitlements {}", request.url));
+        Ok(EntitlementAnswer {
+            status: 200,
+            error_code: None,
+            body: r#"{"entitlements": {}}"#.to_owned(),
+        })
     }
 }
 
@@ -337,6 +352,35 @@ async fn the_engine_recovers_workflows_of_every_application_version() {
     assert_eq!(row.app_version.as_deref(), Some("v1"));
 
     survivor.shutdown().await;
+}
+
+/// A launch that turns on no enterprise feature never asks Conductor for entitlements, with the
+/// enterprise crate registered and without a Conductor key or with one: connecting to Conductor
+/// needs no entitlement.
+#[dbos_test_support::test]
+async fn a_launch_with_no_enterprise_feature_asks_for_no_entitlement() {
+    let db = test_database().await;
+    let seen = Arc::new(Seen::default());
+    let registered = Config {
+        conductor_key: None,
+        transact_enterprise_key: Some("enterprise-key".to_owned()),
+        ..with_conductor(config("enterprise-unentitled-app", &db), &seen)
+    };
+    let dbos = DBOS::new(registered);
+    dbos.launch().await.expect("launch failed");
+    dbos.shutdown().await;
+    assert_eq!(seen.events(), Vec::<String>::new());
+
+    let dbos = DBOS::new(with_conductor(
+        config("enterprise-unentitled-app", &db),
+        &seen,
+    ));
+    dbos.launch().await.expect("launch failed");
+    dbos.shutdown().await;
+    assert_eq!(
+        seen.events(),
+        ["build", "start", "stop (database open: true)"]
+    );
 }
 
 /// A client that never finishes stopping is abandoned, and shutdown still closes the database.

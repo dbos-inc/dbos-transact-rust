@@ -73,6 +73,7 @@ impl Executor {
             );
         }
 
+        let env = Environment::read();
         // The name, the version and the executor id are the deployment's business as much as the
         // configuration's, and one place reconciles them.
         let Identity {
@@ -83,9 +84,13 @@ impl Executor {
             conductor_target,
             self_recovery,
             discarded_executor_id,
-        } = crate::identity::resolve(config, &Environment::read())?;
+        } = crate::identity::resolve(config, &env)?;
         // Before connecting, so a missing enterprise crate fails fast.
         let conductor = crate::enterprise::resolve_conductor(config, conductor_target)?;
+        // Every enterprise feature needs Conductor to report the organization entitled to it.
+        // Checked before anything is connected, so a refusal fails launch cleanly.
+        crate::entitlements::require(&crate::entitlements::enabled_features(config), config, &env)
+            .await?;
 
         let db_conn =
             Arc::new(DbConnection::for_application(config, &executor_id, &app_name).await?);
@@ -549,6 +554,11 @@ impl DBOS {
     /// With Conductor configured, by [`Config::conductor_key`] or on DBOS Cloud, launch also starts
     /// the Conductor client from [`Config::enterprise`], failing with [`Error::Config`] if none is
     /// registered.
+    ///
+    /// With a Transact Enterprise feature turned on, launch first asks DBOS Conductor whether the
+    /// [`transact_enterprise_key`](Config::transact_enterprise_key)'s organization is entitled to
+    /// it, before connecting to anything, and fails with [`Error::Entitlement`] if Conductor
+    /// refuses. Not asked on DBOS Cloud, or when no such feature is on.
     ///
     /// **Idempotent**: launching an already-launched instance warns and returns. It is not an error
     /// because the common cause is two entry points both being defensive, and failing there would
