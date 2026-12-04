@@ -170,7 +170,7 @@ use crate::error::{DurableError, Error, Result};
 use crate::handle::WorkflowHandle;
 use crate::instance::{DBOS, Executor};
 use crate::sysdb::types::{
-    AttributeUpdate, Fork as SysFork, ForkOptions as SysForkOptions,
+    AttributeUpdate, Fork as SysFork, ForkOptions as SysForkOptions, Rewind,
     RewindOptions as SysRewindOptions, StepRecord, WorkflowDelay, WorkflowFilter, WorkflowRecord,
     duration_to_ms, step_names,
 };
@@ -1369,7 +1369,7 @@ impl DBOS {
     /// are kept, since a reader may already hold their offsets, and the re-run appends after
     /// them; only a close is removed, which reopens the stream, and the re-run's first write
     /// takes the offset the close held. See
-    /// [`SystemDatabase::rewind_workflow`](crate::sysdb::SystemDatabase::rewind_workflow) for the
+    /// [`SystemDatabase::rewind_workflows`](crate::sysdb::SystemDatabase::rewind_workflows) for the
     /// details, including messages consumed before the schema recorded which step took them.
     ///
     /// **Only a workflow that is not running or waiting to run can be rewound.** One that is
