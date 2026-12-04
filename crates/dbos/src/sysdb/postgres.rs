@@ -5591,15 +5591,15 @@ impl SystemDatabase for PostgresSystemDatabase {
         let workflow_ids: Vec<&str> = targets.iter().map(|target| target.workflow_id).collect();
         let (targets, workflow_ids) = (targets.as_slice(), workflow_ids.as_slice());
         let tables = &self.tables;
+        let workflow_table = self.tables.workflow_status.as_str();
         let started_at = Timestamp::now();
 
-        with_retry(&self.retry, "rewind_workflow", move || async move {
+        with_retry(&self.retry, "rewind_workflows", move || async move {
             self.run_transactional_step(
                 caller,
                 step_names::REWIND_WORKFLOW,
                 started_at,
                 |mut tx| async move {
-                    let workflow_table = tables.workflow_status.as_str();
                     let events_table = tables.workflow_events.as_str();
                     let history_table = tables.workflow_events_history.as_str();
                     let streams_table = tables.streams.as_str();
@@ -5607,27 +5607,45 @@ impl SystemDatabase for PostgresSystemDatabase {
                     let notifications_table = tables.notifications.as_str();
                     let output_table = tables.workflow_output.as_str();
 
-                    let status: Option<String> = sqlx::query_scalar(AssertSqlSafe(format!(
-                        "SELECT status FROM {workflow_table} WHERE workflow_uuid = $1"
+                    // Reached only with a caller, whose step is recorded all the same.
+                    if targets.is_empty() {
+                        return Ok((tx, ()));
+                    }
+
+                    // One read for the batch, unlocked: each workflow's re-enqueue is guarded on
+                    // the status read here, so a change after it fails that workflow's rewind
+                    // rather than going unnoticed.
+                    let rows: Vec<(String, String)> = sqlx::query_as(AssertSqlSafe(format!(
+                        "SELECT workflow_uuid, status FROM {workflow_table} \
+                         WHERE workflow_uuid = ANY($1)"
                     )))
-                    .bind(workflow_id)
-                    .fetch_optional(&mut *tx)
+                    .bind(workflow_ids)
+                    .fetch_all(&mut *tx)
                     .await?;
-                    let Some(status) = status else {
-                        return Err(Error::NonExistentWorkflow {
-                            workflow_ids: vec![workflow_id.to_owned()],
-                        });
-                    };
-                    // Only a terminal workflow is rewound. One that may be running is refused: its
-                    // own execution replays from the history this would delete, and a status this
-                    // build does not know may be running too. `MAX_RECOVERY_ATTEMPTS_EXCEEDED` is
-                    // terminal and passes, deliberately — see the trait method.
-                    let status = WorkflowStatus::from(status);
-                    if !status.is_terminal() {
-                        return Err(Error::WorkflowNotRewindable {
-                            workflow_id: workflow_id.to_owned(),
-                            status: status.as_str().to_owned(),
-                        });
+                    let mut found: HashMap<String, String> = rows.into_iter().collect();
+
+                    // Every workflow is checked before any is touched, so the refusal names the
+                    // first offender in id order whatever the others are.
+                    let mut statuses = Vec::with_capacity(targets.len());
+                    for target in targets {
+                        let Some(status) = found.remove(target.workflow_id) else {
+                            return Err(Error::NonExistentWorkflow {
+                                workflow_ids: vec![target.workflow_id.to_owned()],
+                            });
+                        };
+                        // Only a terminal workflow is rewound. One that may be running is refused:
+                        // its own execution replays from the history this would delete, and a
+                        // status this build does not know may be running too.
+                        // `MAX_RECOVERY_ATTEMPTS_EXCEEDED` is terminal and passes, deliberately —
+                        // see the trait method.
+                        let status = WorkflowStatus::from(status);
+                        if !status.is_terminal() {
+                            return Err(Error::WorkflowNotRewindable {
+                                workflow_id: target.workflow_id.to_owned(),
+                                status: status.as_str().to_owned(),
+                            });
+                        }
+                        statuses.push(status);
                     }
 
                     // Events first, while the history past the cut that both statements read is

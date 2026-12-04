@@ -1414,6 +1414,125 @@ async fn polled_queue(dbos: &DBOS, name: &str, partitioned: bool) {
     .expect("registration was refused");
 }
 
+/// **A batch with an unfinished workflow is refused, naming it, and nothing changes** — not even
+/// for the finished workflow beside it.
+#[tokio::test]
+async fn a_batch_with_an_unfinished_workflow_is_refused() {
+    let db = test_database().await;
+    let dbos = DBOS::new(config("batch-rewind-unfinished-app", &db));
+    let runs = Runs::default();
+    let workflow = three_steps(&dbos, &runs);
+    dbos.launch().await.expect("launch failed");
+    let reader = reader(&db).await;
+    let pool = db.pool().await;
+
+    for unfinished_status in ["PENDING", "ENQUEUED", "DELAYED", "SUSPENDED"] {
+        let finished = format!("finished-{unfinished_status}");
+        let unfinished = format!("unfinished-{unfinished_status}");
+        finish(&workflow, &finished, &finished, None).await;
+        finish(&workflow, &unfinished, &unfinished, None).await;
+        // A delay that never comes due, so nothing moves a delayed or suspended row on.
+        sqlx::query(
+            "UPDATE dbos.workflow_status SET status = $2, delay_until_epoch_ms = $3 \
+             WHERE workflow_uuid = $1",
+        )
+        .bind(&unfinished)
+        .bind(unfinished_status)
+        .bind(i64::MAX)
+        .execute(&pool)
+        .await
+        .expect("seeding the status failed");
+
+        let refused = reader
+            .rewind_workflows(
+                &[rewind(&finished, 0), rewind(&unfinished, 0)],
+                &SysRewindOptions::default(),
+                None,
+            )
+            .await
+            .expect_err("a batch with an unfinished workflow was rewound");
+        assert!(
+            matches!(
+                &refused,
+                dbos::sysdb::Error::WorkflowNotRewindable { workflow_id, status }
+                    if workflow_id == &unfinished && status == unfinished_status
+            ),
+            "{refused:?}"
+        );
+
+        // Nothing changed, not even for the finished workflow.
+        assert_eq!(
+            row(&reader, &finished).await.status,
+            WorkflowStatus::Success
+        );
+        assert_eq!(step_ids(&reader, &finished).await, [0, 1, 2]);
+        assert_eq!(runs.of(&format!("{finished}.a")), 1);
+        assert_eq!(
+            row(&reader, &unfinished).await.status.as_str(),
+            unfinished_status
+        );
+        assert_eq!(step_ids(&reader, &unfinished).await, [0, 1, 2]);
+    }
+
+    // With two offenders, each listed after the other one, the refusal names the one first in id
+    // order, whichever kind each is.
+    let unfinished = "unfinished-SUSPENDED";
+    for (listed_first, listed_second) in [("zz-missing", unfinished), (unfinished, "a-missing")] {
+        let refused = reader
+            .rewind_workflows(
+                &[rewind(listed_first, 0), rewind(listed_second, 0)],
+                &SysRewindOptions::default(),
+                None,
+            )
+            .await
+            .expect_err("a batch with two offenders was rewound");
+        let named = match &refused {
+            dbos::sysdb::Error::NonExistentWorkflow { workflow_ids } => workflow_ids[0].as_str(),
+            dbos::sysdb::Error::WorkflowNotRewindable { workflow_id, .. } => workflow_id.as_str(),
+            other => panic!("unexpected refusal {other:?}"),
+        };
+        assert_eq!(named, listed_second, "{refused:?}");
+    }
+
+    dbos.shutdown().await;
+}
+
+/// **A batch with a missing workflow is refused, naming it, and nothing changes.**
+#[tokio::test]
+async fn a_batch_with_a_missing_workflow_is_refused() {
+    let db = test_database().await;
+    let dbos = DBOS::new(config("batch-rewind-missing-app", &db));
+    let runs = Runs::default();
+    let workflow = three_steps(&dbos, &runs);
+    dbos.launch().await.expect("launch failed");
+    let reader = reader(&db).await;
+
+    let (finished, missing) = ("finished-missing", "never-existed");
+    finish(&workflow, finished, finished, None).await;
+
+    let refused = reader
+        .rewind_workflows(
+            &[rewind(finished, 1), rewind(missing, 1)],
+            &SysRewindOptions::default(),
+            None,
+        )
+        .await
+        .expect_err("a batch with a missing workflow was rewound");
+    assert!(
+        matches!(
+            &refused,
+            dbos::sysdb::Error::NonExistentWorkflow { workflow_ids } if workflow_ids == &[missing]
+        ),
+        "{refused:?}"
+    );
+
+    assert_eq!(row(&reader, finished).await.status, WorkflowStatus::Success);
+    assert_eq!(step_ids(&reader, finished).await, [0, 1, 2]);
+    assert_eq!(runs.of("finished-missing.b"), 1);
+
+    dbos.shutdown().await;
+}
+
 /// **An empty batch does nothing, a negative start step refuses the batch before anything
 /// changes, and a workflow listed twice is rewound once, from its first listing's step.**
 #[tokio::test]
