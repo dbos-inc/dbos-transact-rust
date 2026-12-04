@@ -712,3 +712,52 @@ async fn the_engine_hands_over_the_pool_the_schema_and_the_retry() {
 
     dbos.shutdown().await;
 }
+
+/// The pool is closed for good at shutdown, so a handle the enterprise crate kept past it fails at
+/// once, retried or not, instead of waiting for a database that will not come back.
+#[dbos_test_support::test]
+async fn a_postgres_handle_kept_past_shutdown_fails_at_once() {
+    use dbos::__enterprise::sqlx;
+
+    let db = test_database().await;
+    let seen = Arc::new(Seen::default());
+    let dbos = DBOS::new(with_conductor(
+        config("enterprise-postgres-closed-app", &db),
+        &seen,
+    ));
+    let (dbos, engine) = launched(dbos, &seen).await;
+    let postgres = engine.postgres().clone();
+    dbos.shutdown().await;
+    // Far longer than a refusal takes. A statement that waited for the database would never end.
+    let at_once = Duration::from_secs(5);
+
+    let pool = postgres.pool();
+    let direct = dbos::__rt::timeout(
+        at_once,
+        sqlx::query_scalar::<_, i32>("SELECT 1").fetch_one(pool),
+    )
+    .await
+    .expect("a statement on the closed pool waited");
+    assert!(matches!(direct, Err(sqlx::Error::PoolClosed)), "{direct:?}");
+
+    let retried = dbos::__rt::timeout(
+        at_once,
+        postgres.with_retry("test after shutdown", move || async move {
+            Ok(sqlx::query_scalar::<_, i32>("SELECT 1")
+                .fetch_one(pool)
+                .await?)
+        }),
+    )
+    .await
+    .expect("a retried statement on the closed pool waited");
+    assert!(
+        matches!(
+            &retried,
+            Err(dbos::sysdb::Error::Backend(BackendError {
+                kind: BackendErrorKind::Permanent,
+                ..
+            }))
+        ),
+        "{retried:?}"
+    );
+}
