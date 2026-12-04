@@ -753,8 +753,9 @@ pub trait SystemDatabase: Send + Sync {
         caller: Option<StepCaller<'_>>,
     ) -> Result<Vec<String>, Error>;
 
-    /// Discards a finished workflow's history from `start_step` on and re-enqueues it under the
-    /// same id, so the next execution replays the steps below the cut and runs the rest again.
+    /// Discards each finished workflow's history from its own start step on and re-enqueues it
+    /// under the same id, so its next execution replays the steps below the cut and runs the rest
+    /// again. All the workflows are rewound together or none is.
     ///
     /// **The same workflow, not a new one.** Where a fork copies history into a new id, a rewind
     /// deletes history from this one, so peers that address the workflow by id — senders, event
@@ -783,25 +784,42 @@ pub trait SystemDatabase: Send + Sync {
     /// adopts the row that is already there. Repairing a failed child is a rewind of the child,
     /// then of the parent to the step that awaited it.
     ///
-    /// Fails with [`Error::NonExistentWorkflow`] if there is no such workflow,
-    /// [`Error::WorkflowNotRewindable`] if it is `PENDING`, `ENQUEUED`, `DELAYED`, `SUSPENDED` or
-    /// a status this build does not know, and [`Error::RewindInterrupted`] if its status changed
-    /// while the rewind ran. Each writes nothing: the whole rewind is one transaction.
+    /// **[`RewindOptions`] apply to every workflow of the batch**, and each keeps its own version,
+    /// queue and partition key where they say nothing.
+    ///
+    /// **A workflow listed twice is rewound once**, from the step its first listing gives: a second
+    /// rewind in the same transaction would find the status the first one wrote, not the one it
+    /// read. The rest go in workflow-id order, which is the order their rows are written and
+    /// locked, so two batches that share workflows lock them in the same order rather than
+    /// deadlocking each other.
+    ///
+    /// **One transaction, and every workflow is checked before any is touched.** The statuses are
+    /// read together, and the batch fails, writing nothing, on the first workflow in id order that
+    /// is missing — [`Error::NonExistentWorkflow`], naming that one — or that is `PENDING`,
+    /// `ENQUEUED`, `DELAYED`, `SUSPENDED` or a status this build does not know —
+    /// [`Error::WorkflowNotRewindable`]. A workflow whose status changes after that read fails the
+    /// batch with [`Error::RewindInterrupted`] when its turn comes, and every workflow rewound
+    /// before it is rolled back with it. In a batch that is not empty, or that has a `caller`, a
+    /// negative start step or an empty string in [`RewindOptions`] is [`Error::InvalidInput`]
+    /// before the database is asked anything.
     ///
     /// **`MAX_RECOVERY_ATTEMPTS_EXCEEDED` is rewindable**, because it is
     /// [terminal](types::WorkflowStatus::is_terminal). Re-running a workflow that kept dying is one
     /// of the things a rewind is for, and the line drawn here is the one a wait draws: the refused
     /// statuses are the ones a workflow result is still waited for in.
     ///
+    /// **An empty batch does nothing.** Without a `caller` it returns at once, its options
+    /// unchecked, and does not reach the database.
+    ///
     /// `caller` names the workflow step this runs as, when a workflow is doing it. Given one, the
     /// rewind and its step checkpoint **commit together**, so a recovered caller replays the step
-    /// rather than rewinding the target a second time — which would either be refused, the
-    /// target being `ENQUEUED` by then, or run it again. See
+    /// rather than rewinding the targets a second time — which would either be refused, the
+    /// targets being `ENQUEUED` by then, or run them again. An empty batch still records its step,
+    /// so the step id the caller took is recorded whatever the call was passed. See
     /// [`fork_workflows`](Self::fork_workflows).
-    async fn rewind_workflow(
+    async fn rewind_workflows(
         &self,
-        workflow_id: &str,
-        start_step: i32,
+        rewinds: &[Rewind<'_>],
         options: &RewindOptions<'_>,
         caller: Option<StepCaller<'_>>,
     ) -> Result<(), Error>;

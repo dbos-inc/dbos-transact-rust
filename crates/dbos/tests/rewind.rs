@@ -12,15 +12,18 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::Duration;
 
 use dbos::sysdb::postgres::{PostgresSystemDatabase, Settings};
-use dbos::sysdb::types::{WorkflowRecord, WorkflowStatus};
+use dbos::sysdb::types::{
+    Rewind, RewindOptions as SysRewindOptions, WorkflowRecord, WorkflowStatus,
+};
 use dbos::sysdb::{INTERNAL_QUEUE, SystemDatabase};
 use dbos::{
-    Client, ClientConfig, Config, DBOS, EngineOnly, Error, QueueRequest, ResumeOptions,
-    RewindOptions, RunOptions, StartOptions, WorkflowIdReusePolicy,
+    Client, ClientConfig, Config, DBOS, EngineOnly, Error, QueueConflict, QueueOptions,
+    QueueRequest, ResumeOptions, RewindOptions, RunOptions, StartOptions, WorkflowIdReusePolicy,
+    WorkflowRef,
 };
 use sqlx::Row;
 
-use dbos_test_support::{TestDatabase, test_database};
+use dbos_test_support::{Backend, TestDatabase, test_database};
 
 /// Nothing legitimate takes this long, so a hang fails fast instead of holding CI.
 const DEADLINE: Duration = Duration::from_secs(60);
@@ -1301,5 +1304,162 @@ async fn a_client_can_rewind_a_workflow() {
     );
 
     client.close().await;
+    dbos.shutdown().await;
+}
+
+// A batch of rewinds, as the system database takes it: each workflow from its own start step,
+// all of them in one transaction.
+
+/// How many times each counted step has run, by `<run name>.<step>`, across every workflow of a
+/// test.
+#[derive(Clone, Default)]
+struct Runs(Arc<std::sync::Mutex<std::collections::HashMap<String, u32>>>);
+
+impl Runs {
+    /// Counts one more run of `key`, and returns the count.
+    fn bump(&self, key: &str) -> u32 {
+        let mut runs = self.0.lock().unwrap();
+        let count = runs.entry(key.to_owned()).or_default();
+        *count += 1;
+        *count
+    }
+
+    fn of(&self, key: &str) -> u32 {
+        self.0.lock().unwrap().get(key).copied().unwrap_or(0)
+    }
+}
+
+/// Registers `three-steps`: steps `a`, `b` and `c`, each returning how many times it has run for
+/// the run named by the input. The workflow returns the three counts, so `[1, 2, 2]` is a re-run
+/// that replayed step 0 and ran steps 1 and 2 again.
+fn three_steps(dbos: &DBOS, runs: &Runs) -> WorkflowRef<String, Vec<u32>> {
+    dbos.register_workflow("three-steps", {
+        let runs = runs.clone();
+        move |name: String| {
+            let runs = runs.clone();
+            async move {
+                let mut counts = Vec::new();
+                for part in ["a", "b", "c"] {
+                    let key = format!("{name}.{part}");
+                    let runs = runs.clone();
+                    let count = dbos::step(part, move || {
+                        let (runs, key) = (runs.clone(), key.clone());
+                        async move { Ok::<u32, Error>(runs.bump(&key)) }
+                    })
+                    .await?;
+                    counts.push(count);
+                }
+                Ok::<Vec<u32>, Error>(counts)
+            }
+        }
+    })
+    .unwrap()
+}
+
+/// Runs `three-steps` as `name` under `workflow_id`, on `queue` if given, to its end.
+async fn finish(
+    workflow: &WorkflowRef<String, Vec<u32>>,
+    workflow_id: &str,
+    name: &str,
+    queue: Option<QueueRequest<'_>>,
+) {
+    let handle = workflow
+        .start_with(
+            name.to_owned(),
+            StartOptions {
+                workflow_id: Some(workflow_id),
+                queue,
+                ..StartOptions::default()
+            },
+        )
+        .await
+        .expect("start failed");
+    tokio::time::timeout(DEADLINE, handle.result())
+        .await
+        .unwrap_or_else(|_| panic!("{workflow_id} never finished"))
+        .expect("the first run failed");
+}
+
+/// What `workflow_id` returns once it has finished, re-run or not.
+async fn result_of(dbos: &DBOS, workflow_id: &str) -> Vec<u32> {
+    let handle = dbos
+        .retrieve_workflow::<Vec<u32>, EngineOnly>(workflow_id)
+        .expect("retrieve failed");
+    tokio::time::timeout(DEADLINE, handle.result())
+        .await
+        .unwrap_or_else(|_| panic!("{workflow_id} never finished"))
+        .expect("the workflow failed")
+}
+
+/// `workflow_id` rewound from `start_step`, one entry of a batch.
+fn rewind(workflow_id: &str, start_step: i32) -> Rewind<'_> {
+    Rewind {
+        workflow_id,
+        start_step,
+    }
+}
+
+/// Registers a queue this executor polls, every 100ms so a test does not wait on it.
+async fn polled_queue(dbos: &DBOS, name: &str, partitioned: bool) {
+    dbos.register_queue(
+        name,
+        QueueOptions {
+            partition_concurrency: partitioned.then_some(1),
+            polling_interval: Duration::from_millis(100),
+            ..QueueOptions::default()
+        },
+        QueueConflict::UpdateIfLatestVersion,
+    )
+    .await
+    .expect("registration was refused");
+}
+
+/// **An empty batch does nothing, a negative start step refuses the batch before anything
+/// changes, and a workflow listed twice is rewound once, from its first listing's step.**
+#[tokio::test]
+async fn a_batch_validates_and_dedupes_its_inputs() {
+    let db = test_database().await;
+    let dbos = DBOS::new(config("batch-rewind-inputs-app", &db));
+    let runs = Runs::default();
+    let workflow = three_steps(&dbos, &runs);
+    dbos.launch().await.expect("launch failed");
+    let reader = reader(&db).await;
+
+    let id = "inputs";
+    finish(&workflow, id, id, None).await;
+
+    // An empty batch changes nothing.
+    reader
+        .rewind_workflows(&[], &SysRewindOptions::default(), None)
+        .await
+        .expect("an empty batch was refused");
+
+    // A negative start step refuses the batch before anything changes, in a listing the
+    // deduplication would have dropped too.
+    for rewinds in [&[rewind(id, -1)][..], &[rewind(id, 1), rewind(id, -1)][..]] {
+        let refused = reader
+            .rewind_workflows(rewinds, &SysRewindOptions::default(), None)
+            .await
+            .expect_err("a negative start step was accepted");
+        assert!(
+            matches!(&refused, dbos::sysdb::Error::InvalidInput { field, .. } if field == "start_step"),
+            "{refused:?}"
+        );
+    }
+    assert_eq!(row(&reader, id).await.status, WorkflowStatus::Success);
+    assert_eq!(step_ids(&reader, id).await, [0, 1, 2]);
+    assert_eq!(runs.of("inputs.a"), 1);
+
+    // A workflow listed twice is rewound once, from its first listing's step.
+    reader
+        .rewind_workflows(
+            &[rewind(id, 1), rewind(id, 2)],
+            &SysRewindOptions::default(),
+            None,
+        )
+        .await
+        .expect("the batch was refused");
+    assert_eq!(result_of(&dbos, id).await, [1, 2, 2]);
+
     dbos.shutdown().await;
 }

@@ -65,7 +65,7 @@
 mod listener;
 mod notifier;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use async_trait::async_trait;
 use sqlx::postgres::{PgDatabaseError, PgPoolOptions, PgSeverity};
@@ -5553,20 +5553,43 @@ impl SystemDatabase for PostgresSystemDatabase {
             .await
     }
 
-    async fn rewind_workflow(
+    async fn rewind_workflows(
         &self,
-        workflow_id: &str,
-        start_step: i32,
+        rewinds: &[Rewind<'_>],
         options: &RewindOptions<'_>,
         caller: Option<StepCaller<'_>>,
     ) -> Result<(), Error> {
-        if start_step < 0 {
-            return Err(Error::InvalidInput {
-                field: "start_step".into(),
-                detail: format!("must not be negative, got {start_step}"),
-            });
+        // Empty and uncheckpointed, so there is nothing to record and nothing to run: see
+        // `cancel_workflows` for why the caller decides this.
+        if rewinds.is_empty() && caller.is_none() {
+            return Ok(());
+        }
+        // Every pair is checked, a repeated one included, so a batch is refused for what it was
+        // given rather than for what is left of it once the repeats are dropped.
+        for rewind in rewinds {
+            rewind.validate()?;
         }
         options.validate()?;
+
+        // Once per workflow, its first listing winning: a second rewind of a workflow in the same
+        // transaction would find the status the first one wrote rather than the one read for it,
+        // and refuse the batch. In id order, which is the order the rows are written and so
+        // locked, so two batches that share workflows cannot deadlock each other.
+        let mut first_listing: BTreeMap<&str, i32> = BTreeMap::new();
+        for rewind in rewinds {
+            first_listing
+                .entry(rewind.workflow_id)
+                .or_insert(rewind.start_step);
+        }
+        let targets: Vec<Rewind<'_>> = first_listing
+            .into_iter()
+            .map(|(workflow_id, start_step)| Rewind {
+                workflow_id,
+                start_step,
+            })
+            .collect();
+        let workflow_ids: Vec<&str> = targets.iter().map(|target| target.workflow_id).collect();
+        let (targets, workflow_ids) = (targets.as_slice(), workflow_ids.as_slice());
         let tables = &self.tables;
         let started_at = Timestamp::now();
 
