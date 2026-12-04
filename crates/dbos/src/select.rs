@@ -343,7 +343,7 @@ pub fn control_error<T, E>(slot: &mut Option<Result<T, E>>) -> Option<Error<E>> 
         Some(Err(failure))
             if failure.control().is_some()
                 || crate::context::Ctx::with_current(|ctx| {
-                    ctx.is_some_and(|ctx| failure.is_nondeterminism_of(ctx.workflow_id()))
+                    ctx.is_some_and(|ctx| failure.is_nondeterminism_error_from(ctx.workflow_id()))
                 }) =>
         {
             slot.take().and_then(Result::err)

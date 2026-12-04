@@ -784,7 +784,7 @@ impl<E> Error<E> {
     /// Not a control signal — a workflow that returns it ends `ERROR` — but not a call's answer
     /// either, so the step it arose at does not record it. Another workflow's, read back from its
     /// recorded outcome, is that workflow's outcome, and the caller's answer like any other.
-    pub(crate) fn is_nondeterminism(&self) -> bool {
+    pub(crate) fn is_nondeterminism_error(&self) -> bool {
         matches!(
             self,
             Error::SystemDatabase(
@@ -794,9 +794,9 @@ impl<E> Error<E> {
         )
     }
 
-    /// Whether this is [nondeterminism](Self::is_nondeterminism) in `workflow_id`'s own code,
+    /// Whether this is [nondeterminism](Self::is_nondeterminism_error) in `workflow_id`'s own code,
     /// rather than another workflow's read back from its recorded outcome.
-    pub(crate) fn is_nondeterminism_of(&self, workflow_id: &str) -> bool {
+    pub(crate) fn is_nondeterminism_error_from(&self, workflow_id: &str) -> bool {
         match self {
             Error::SystemDatabase(
                 crate::sysdb::Error::UnexpectedStep {
@@ -836,7 +836,7 @@ impl<E> Error<E> {
             // ends `ERROR`, as `PatchNondeterminism` ends it, and a rewind or a fork runs it
             // again. A child's, read back from its outcome, is a recorded answer and ends the
             // workflow that returns it `ERROR` too.
-            _ if self.is_nondeterminism() => None,
+            _ if self.is_nondeterminism_error() => None,
             // Every other system-database failure a step does not record: a connection loss or a
             // conflict, and the signals about the execution, which are the workflow's cancellation
             // and its loss of ownership. A transient blip says nothing about what the workflow
