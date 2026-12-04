@@ -2102,10 +2102,13 @@ impl DbConnection {
             queue_name: options.queue_name,
             queue_partition_key: options.queue_partition_key,
         };
+        let rewind = Rewind {
+            workflow_id,
+            start_step: options.start_step,
+        };
         self.sysdb()
-            .rewind_workflow(
-                workflow_id,
-                options.start_step,
+            .rewind_workflows(
+                std::slice::from_ref(&rewind),
                 &sys_options,
                 self.step_caller(caller),
             )
