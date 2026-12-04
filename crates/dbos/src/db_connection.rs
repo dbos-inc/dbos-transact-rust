@@ -38,6 +38,7 @@ use std::time::Duration;
 
 use crate::checkpoint::StepWriter;
 use crate::config::Config;
+use crate::enterprise::PostgresAccess;
 use crate::serialization::Serializer;
 use crate::sysdb::types::StepCaller;
 use crate::sysdb::{SystemDatabase, postgres};
@@ -73,6 +74,16 @@ pub(crate) enum Owner {
     Client,
 }
 
+/// What [`DbConnection::for_application`] opens.
+pub(crate) struct ApplicationConnection {
+    /// The connection the executor runs everything through.
+    pub(crate) db_conn: DbConnection,
+    /// The same database as a Postgres pool, for the enterprise crate's SQL. Only an application
+    /// has one, because only an application hands an engine to the enterprise crate. See
+    /// [`PostgresAccess`].
+    pub(crate) postgres: PostgresAccess,
+}
+
 impl DbConnection {
     /// Connects for an application, migrating unless it was told not to.
     ///
@@ -88,7 +99,7 @@ impl DbConnection {
         config: &Config,
         executor_id: &str,
         app_name: &str,
-    ) -> Result<Self> {
+    ) -> Result<ApplicationConnection> {
         let sysdb = postgres::PostgresSystemDatabase::connect(&postgres::Config {
             url: &config.database_url,
             max_connections: config.max_connections,
@@ -107,12 +118,15 @@ impl DbConnection {
         .await
         .map_err(Error::SystemDatabase)?;
 
-        Ok(Self {
-            sysdb: Box::new(sysdb),
-            serializer: config.serializer.clone(),
-            app_name: Some(app_name.to_owned()),
-            outcome_poll_interval: config.outcome_poll_interval(),
-            owner: Owner::Application,
+        Ok(ApplicationConnection {
+            postgres: PostgresAccess::of(&sysdb),
+            db_conn: Self {
+                sysdb: Box::new(sysdb),
+                serializer: config.serializer.clone(),
+                app_name: Some(app_name.to_owned()),
+                outcome_poll_interval: config.outcome_poll_interval(),
+                owner: Owner::Application,
+            },
         })
     }
 

@@ -632,8 +632,10 @@ pub mod __enterprise {
     pub use crate::alert::AlertHandler;
     pub use crate::enterprise::{
         ConductorConnection, ConductorOptions, EnterpriseEngine, EnterpriseProvider,
-        EntitlementAnswer, EntitlementFailure, EntitlementRequest, RequestHeader,
+        EntitlementAnswer, EntitlementFailure, EntitlementRequest, PostgresAccess, RequestHeader,
     };
+    // The driver `PostgresAccess` speaks, so that the enterprise crate names the same one.
+    pub use sqlx;
     // `ConductorConnection` and `EnterpriseProvider` are declared with this macro, so
     // implementations need it too.
     pub use async_trait::async_trait;
