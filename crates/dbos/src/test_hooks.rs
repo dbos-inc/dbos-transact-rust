@@ -57,6 +57,14 @@ pub mod points {
     /// retry presents the same creator token, finds its own row, and must not be refused.
     pub const INIT_WORKFLOW_COMMIT: &str = "init_workflow_commit";
 
+    /// In `send_message` and `send_messages`, inside the send's transaction, after the owner
+    /// check and the replay check and **before** the insert. Scope: each message's destination
+    /// id.
+    ///
+    /// Failing here fails the send's own work, which a send from a workflow records at its step
+    /// when the failure is not transient.
+    pub const SEND_MESSAGES: &str = "send_messages";
+
     /// In `enqueue_workflows`, inside the batch's transaction, **after** it has inserted its rows
     /// and **before** it commits. Scope: each workflow id of the batch. Failing here rolls the
     /// batch back.

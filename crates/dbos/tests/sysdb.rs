@@ -9231,6 +9231,100 @@ async fn a_refused_send_is_recorded_and_replayed() {
     );
 }
 
+/// **A send from a workflow whose own work fails permanently records the failure at its step**,
+/// not only a missing destination: a replay returns the same failure and sends nothing, though the
+/// database would take the message by then.
+///
+/// The failure is a statement timeout, SQLSTATE 57014, injected inside the send's transaction
+/// before the insert. A send from outside a workflow fails the same way and records nothing.
+#[tokio::test]
+async fn a_send_whose_work_fails_records_the_failure() {
+    let (sys, _db) = sysdb().await;
+    let sender_id = format!("wf-failed-sender-{}", uuid::Uuid::new_v4());
+    let destination_id = format!("wf-failed-destination-{}", uuid::Uuid::new_v4());
+    for id in [&sender_id, &destination_id] {
+        sys.init_workflow(&workflow(id), None, WorkflowIdReusePolicy::ReturnExisting)
+            .await
+            .unwrap();
+    }
+    let owner = owner_token(&sys, &sender_id).await;
+    let caller = StepCaller {
+        workflow_id: &sender_id,
+        step_id: 0,
+        codec: &support::TestCodec,
+        owner_xid: &owner,
+    };
+    let message = Message {
+        destination_id: &destination_id,
+        topic: None,
+        message: "\"hello\"",
+        idempotency_key: None,
+    };
+    let timeout = || {
+        Error::Backend(BackendError {
+            message: "injected: canceling statement due to statement timeout".to_owned(),
+            sqlstate: Some("57014".to_owned()),
+            kind: BackendErrorKind::Permanent,
+        })
+    };
+
+    // Outside a workflow there is no step to record at: the failure comes back, and nothing more.
+    let failing = dbos::__test_hooks::fail_once(
+        dbos::__test_hooks::points::SEND_MESSAGES,
+        &destination_id,
+        timeout(),
+    );
+    let outside = sys
+        .send_message(&message, None, None, false, None)
+        .await
+        .unwrap_err();
+    assert_eq!(outside, timeout());
+    assert_eq!(failing.fired(), 1);
+    drop(failing);
+
+    let failing = dbos::__test_hooks::fail_once(
+        dbos::__test_hooks::points::SEND_MESSAGES,
+        &destination_id,
+        timeout(),
+    );
+    let failed = sys
+        .send_messages(&[message], None, Some(caller), false, None)
+        .await
+        .unwrap_err();
+    assert_eq!(failed, timeout());
+    assert_eq!(failing.fired(), 1);
+    drop(failing);
+    let step = sys
+        .check_step(&sender_id, 0, "DBOS.sendBulk")
+        .await
+        .unwrap()
+        .expect("the failure is recorded at the sender's step");
+    let recorded: Error = serde_json::from_value(
+        support::TestCodec
+            .decode(
+                step.error.as_deref().expect("an error is recorded"),
+                step.serialization.as_deref(),
+            )
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(recorded, failed, "the record reads back as the failure");
+
+    // Nothing fails now, but the replay returns the recorded failure and sends nothing.
+    let replayed = sys
+        .send_messages(&[message], None, Some(caller), false, None)
+        .await
+        .unwrap_err();
+    assert_eq!(replayed, failed);
+    assert!(
+        sys.get_all_notifications(&destination_id)
+            .await
+            .unwrap()
+            .is_empty(),
+        "nothing was sent"
+    );
+}
+
 /// With `send_to_forks`, a message reaches every workflow forked from its destination.
 #[tokio::test]
 async fn a_message_can_follow_a_workflow_to_its_forks() {

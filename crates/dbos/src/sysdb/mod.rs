@@ -838,7 +838,7 @@ pub trait SystemDatabase: Send + Sync {
     /// included — see [`send_message`](Self::send_message) for why the name is the method rather
     /// than the count.
     ///
-    /// `caller` is the sending workflow and the step to record against, with the codec a refusal
+    /// `caller` is the sending workflow and the step to record against, with the codec a failure
     /// is recorded in.
     ///
     /// **Two independent kinds of idempotency, for two different callers.** `caller` makes a
@@ -853,10 +853,15 @@ pub trait SystemDatabase: Send + Sync {
     /// cannot be made stale by a fork created while the send is in flight.
     ///
     /// Fails with [`Error::NonExistentWorkflow`] if a destination does not exist — the foreign
-    /// key catches it, so a message can never be left addressed to nothing. **That refusal is the
-    /// send's answer**: with a `caller`, it is recorded at the caller's step, in a write of its own
-    /// after the refused insert rolls back, so a replay returns it rather than sending again to a
-    /// destination that may exist by then. A failure to record it comes back instead.
+    /// key catches it, so a message can never be left addressed to nothing.
+    ///
+    /// **A failure of the send's own work is the send's answer**: the missing destination, or
+    /// any other failure that is neither transient nor a signal about the execution. With a
+    /// `caller`, it is recorded at the caller's step, in a write of its own after the failed
+    /// transaction rolls back, so a replay returns it rather than sending again once its cause is
+    /// gone. A failure to record it comes back instead. Not recorded: a transient failure, the
+    /// owner check's, the replay check's, the step record's or the commit's, and a key refused
+    /// before anything runs.
     async fn send_messages(
         &self,
         messages: &[Message<'_>],

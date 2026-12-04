@@ -3669,8 +3669,8 @@ impl PostgresSystemDatabase {
 
 impl PostgresSystemDatabase {
     /// Records `error` as the outcome of `caller`'s step, encoded by its codec: the record of a
-    /// failed child start or a send to a missing workflow, which goes in on its own since the
-    /// failed write left nothing behind.
+    /// failed child start or a failed send, which goes in on its own since the failed write left
+    /// nothing behind.
     ///
     /// Through [`record_step`](SystemDatabase::record_step), so the write is retried, holds the
     /// owner check, and recognises its own earlier attempt by `timing`'s completion. A failure to
@@ -9341,9 +9341,16 @@ impl PostgresSystemDatabase {
         let pool = &self.pool;
         let fallback_ids = &fallback_ids;
 
-        // `Ok` is the send's answer: delivered, or a replay's, which may be a recorded refusal. `Err`
+        // Whether the attempt that ended the retry failed in the send's own work, rather than in
+        // the owner check, the replay check or the checkpoint around it. Each attempt clears it
+        // first, so it speaks of the last attempt only.
+        let in_work = AtomicBool::new(false);
+        let in_work = &in_work;
+
+        // `Ok` is the send's answer: delivered, or a replay's, which may be a recorded failure. `Err`
         // is a failure of this attempt.
         let failed = match with_retry(&self.retry, "send_messages", move || async move {
+            in_work.store(false, Ordering::Relaxed);
             let mut tx = pool.begin().await?;
             // The sending execution, from a workflow or from inside one of its steps, must still
             // own its workflow; a refusal rolls the delivery back.
@@ -9351,7 +9358,7 @@ impl PostgresSystemDatabase {
                 self.check_owner_on(&mut tx, owner).await?;
             }
 
-            // A replay must not send again. A recorded refusal is returned again; anything else
+            // A replay must not send again. A recorded failure is returned again; anything else
             // recorded is the send having happened.
             if let Some(caller) = caller
                 && let Some(step) = self
@@ -9370,6 +9377,14 @@ impl PostgresSystemDatabase {
                     )?),
                     None => Ok(()),
                 });
+            }
+
+            in_work.store(true, Ordering::Relaxed);
+            for message in messages {
+                test_hook!(
+                    crate::test_hooks::points::SEND_MESSAGES,
+                    message.destination_id
+                )?;
             }
 
             // Inside the transaction, so the recipient set cannot go stale before the insert.
@@ -9464,6 +9479,7 @@ impl PostgresSystemDatabase {
 
             // Recorded last and in the same transaction: a step committed without its messages
             // would make a replay skip a send that never happened.
+            in_work.store(false, Ordering::Relaxed);
             if let Some(caller) = caller {
                 self.record_step_on(
                     &mut tx,
@@ -9487,25 +9503,29 @@ impl PostgresSystemDatabase {
             Err(failed) => failed,
         };
 
-        // **A destination that does not exist is the send's answer**, recorded at the caller's
-        // step so a replay gets it too. The insert that found it rolled back, so the record goes
-        // in on its own.
-        let (Some(caller), refused @ Error::NonExistentWorkflow { .. }) = (caller, &failed) else {
+        // **A failure of the send's own work is the send's answer**, recorded at the caller's step
+        // so a replay gets it too: a destination that does not exist, or any other failure that is
+        // neither transient nor a signal. The transaction that met it rolled back, so the record
+        // goes in on its own.
+        let Some(caller) = caller else {
             return Err(failed);
         };
+        if !in_work.load(Ordering::Relaxed) || !failed.should_record() {
+            return Err(failed);
+        }
         // Read once, outside the retry inside the record, so a retried write carries the same
         // completion time and is recognised as this call's own.
         let timing = StepTiming {
             started_at: timing.started_at,
             completed_at: Timestamp::now(),
         };
-        self.record_step_error(caller, step_name, refused, timing)
+        self.record_step_error(caller, step_name, &failed, timing)
             .await?;
         tracing::debug!(
             workflow_id = caller.workflow_id,
             step_id = caller.step_id,
-            %refused,
-            "the send was refused; the replay returns the same refusal"
+            error = %failed,
+            "the send failed; the replay returns the same error"
         );
         Err(failed)
     }
