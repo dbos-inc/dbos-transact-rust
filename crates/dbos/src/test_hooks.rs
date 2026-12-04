@@ -67,6 +67,17 @@ pub mod points {
     /// again and must find it identical rather than call it nondeterminism.
     pub const STEP_COMMIT: &str = "step_commit";
 
+    /// In `rewind_workflows`, inside the batch's transaction, **after** the status read has passed
+    /// every workflow of the batch and **before** this workflow's statements run. Scope: the
+    /// workflow id, hit once per workflow, in id order.
+    ///
+    /// The window a workflow's status can change in under the rewind: a hook that writes a later
+    /// workflow's status here makes that workflow's guarded re-enqueue miss, after the earlier
+    /// ones have been rewound inside the transaction. The read takes no locks, so a hook may write
+    /// any row of the batch that has not had its turn yet. The transaction is open and holds a
+    /// pool connection.
+    pub const REWIND_WORKFLOWS: &str = "rewind_workflows";
+
     /// In `start_queued_workflows`, **after** the claim has selected and locked the rows it will
     /// start and **before** it marks them `PENDING`. Scope: the queue name.
     ///

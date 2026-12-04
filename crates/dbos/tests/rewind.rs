@@ -1590,6 +1590,113 @@ async fn a_batch_with_a_missing_workflow_is_refused() {
     dbos.shutdown().await;
 }
 
+/// **A batch is one transaction**: a workflow whose status changes after the batch read it fails
+/// the batch, and the rewind of the workflow before it is rolled back.
+///
+/// The status changes at the hook before the second workflow's turn, after the first workflow's
+/// rewind has run inside the transaction, as if the second were cancelled in between.
+#[tokio::test]
+async fn a_batch_is_one_transaction() {
+    use dbos::__test_hooks::{on, points};
+
+    let db = test_database().await;
+    if db.backend() == Backend::Cockroach {
+        // Under SERIALIZABLE the concurrent change is a serialization failure instead, and the
+        // retried batch reads the status it changed to.
+        return;
+    }
+    let dbos = DBOS::new(config("batch-rewind-transaction-app", &db));
+    let runs = Runs::default();
+    let workflow = three_steps(&dbos, &runs);
+    dbos.launch().await.expect("launch failed");
+    let reader = reader(&db).await;
+
+    // A scope of its own, as hooks are per process; and the batch goes in id order, so the first
+    // workflow is rewound before the second's turn.
+    let suffix = uuid::Uuid::new_v4();
+    let (first, second) = (format!("a-{suffix}"), format!("z-{suffix}"));
+    finish(&workflow, &first, "txn-first", None).await;
+    finish(&workflow, &second, "txn-second", None).await;
+
+    // Each workflow's turn, in the order the batch takes them.
+    let turns: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
+    let first_hook = on(points::REWIND_WORKFLOWS, &first, {
+        let (first, turns) = (first.clone(), Arc::clone(&turns));
+        move || {
+            turns.lock().unwrap().push(first.clone());
+            async { Ok(()) }
+        }
+    });
+    let changed = Arc::new(AtomicBool::new(false));
+    let second_hook = on(points::REWIND_WORKFLOWS, &second, {
+        let (pool, second, changed) = (db.pool().await, second.clone(), Arc::clone(&changed));
+        let turns = Arc::clone(&turns);
+        move || {
+            turns.lock().unwrap().push(second.clone());
+            let (pool, second, changed) = (pool.clone(), second.clone(), Arc::clone(&changed));
+            async move {
+                if !changed.swap(true, Ordering::SeqCst) {
+                    sqlx::query(
+                        "UPDATE dbos.workflow_status SET status = 'CANCELLED' \
+                         WHERE workflow_uuid = $1",
+                    )
+                    .bind(&second)
+                    .execute(&pool)
+                    .await
+                    .expect("changing the status failed");
+                }
+                Ok(())
+            }
+        }
+    });
+
+    let refused = reader
+        .rewind_workflows(
+            &[rewind(&second, 1), rewind(&first, 1)],
+            &SysRewindOptions::default(),
+            None,
+        )
+        .await
+        .expect_err("a batch whose workflow changed status was rewound");
+    assert_eq!(
+        first_hook.fired(),
+        1,
+        "the first workflow's turn never came"
+    );
+    assert_eq!(
+        second_hook.fired(),
+        1,
+        "the second workflow's turn never came"
+    );
+    drop((first_hook, second_hook));
+    assert_eq!(
+        *turns.lock().unwrap(),
+        [first.clone(), second.clone()],
+        "the batch did not go in id order"
+    );
+    assert!(
+        matches!(
+            &refused,
+            dbos::sysdb::Error::RewindInterrupted { workflow_id, status }
+                if workflow_id == &second && status == "SUCCESS"
+        ),
+        "{refused:?}"
+    );
+
+    // The first workflow's rewind was rolled back with the rest.
+    assert_eq!(row(&reader, &first).await.status, WorkflowStatus::Success);
+    assert_eq!(step_ids(&reader, &first).await, [0, 1, 2]);
+    assert_eq!(result_of(&dbos, &first).await, [1, 1, 1]);
+    assert_eq!(runs.of("txn-first.b"), 1);
+    assert_eq!(
+        row(&reader, &second).await.status,
+        WorkflowStatus::Cancelled
+    );
+    assert_eq!(step_ids(&reader, &second).await, [0, 1, 2]);
+
+    dbos.shutdown().await;
+}
+
 /// **Without overrides each workflow keeps its own version**, so one on a version nothing runs
 /// stays `ENQUEUED`; **with a version, a queue and a partition key given, all three apply to every
 /// workflow of the batch.**

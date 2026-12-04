@@ -1199,6 +1199,39 @@ impl PostgresSystemDatabase {
         .execute(&mut *conn)
         .await?;
 
+        // Guarded on the status the batch read: if anything moved the row since, the
+        // rewind would be re-enqueuing a workflow in a state it never checked. The
+        // legacy `output` and `error` columns are cleared with the payload row, as
+        // `record_workflow_outcome` clears them. The timeout is kept so the dequeue
+        // derives a fresh deadline.
+        let updated = sqlx::query(AssertSqlSafe(format!(
+            "UPDATE {workflow_table} SET status = 'ENQUEUED', \
+             queue_name = COALESCE($3, NULLIF(queue_name, ''), $6), \
+             queue_partition_key = COALESCE($4, NULLIF(queue_partition_key, '')), \
+             application_version = COALESCE($5, application_version), \
+             recovery_attempts = 0, owner_xid = NULL, \
+             workflow_deadline_epoch_ms = NULL, deduplication_id = NULL, \
+             started_at_epoch_ms = NULL, completed_at = NULL, \
+             output = NULL, error = NULL, updated_at = {NOW_MS_SQL}, \
+             suspend_key = NULL \
+             WHERE workflow_uuid = $1 AND status = $2"
+        )))
+        .bind(workflow_id)
+        .bind(status.as_str())
+        .bind(options.queue_name)
+        .bind(options.queue_partition_key)
+        .bind(options.application_version)
+        .bind(INTERNAL_QUEUE)
+        .execute(&mut *conn)
+        .await?
+        .rows_affected();
+        if updated != 1 {
+            return Err(Error::RewindInterrupted {
+                workflow_id: workflow_id.to_owned(),
+                status: status.as_str().to_owned(),
+            });
+        }
+
         tracing::debug!(workflow_id, start_step, "rewound workflow");
         Ok(())
     }
@@ -5747,41 +5780,12 @@ impl SystemDatabase for PostgresSystemDatabase {
                     }
 
                     for (target, status) in targets.iter().zip(&statuses) {
+                        test_hook!(
+                            crate::test_hooks::points::REWIND_WORKFLOWS,
+                            target.workflow_id
+                        )?;
                         self.rewind_workflow_on(&mut tx, *target, status, options)
                             .await?;
-                    }
-
-                    // Guarded on the status read above: if anything moved the row since, the
-                    // rewind would be re-enqueuing a workflow in a state it never checked. The
-                    // legacy `output` and `error` columns are cleared with the payload row, as
-                    // `record_workflow_outcome` clears them. The timeout is kept so the dequeue
-                    // derives a fresh deadline.
-                    let updated = sqlx::query(AssertSqlSafe(format!(
-                        "UPDATE {workflow_table} SET status = 'ENQUEUED', \
-                         queue_name = COALESCE($3, NULLIF(queue_name, ''), $6), \
-                         queue_partition_key = COALESCE($4, NULLIF(queue_partition_key, '')), \
-                         application_version = COALESCE($5, application_version), \
-                         recovery_attempts = 0, owner_xid = NULL, \
-                         workflow_deadline_epoch_ms = NULL, deduplication_id = NULL, \
-                         started_at_epoch_ms = NULL, completed_at = NULL, \
-                         output = NULL, error = NULL, updated_at = {NOW_MS_SQL}, \
-                         suspend_key = NULL \
-                         WHERE workflow_uuid = $1 AND status = $2"
-                    )))
-                    .bind(workflow_id)
-                    .bind(status.as_str())
-                    .bind(options.queue_name)
-                    .bind(options.queue_partition_key)
-                    .bind(options.application_version)
-                    .bind(INTERNAL_QUEUE)
-                    .execute(&mut *tx)
-                    .await?
-                    .rows_affected();
-                    if updated != 1 {
-                        return Err(Error::RewindInterrupted {
-                            workflow_id: workflow_id.to_owned(),
-                            status: status.as_str().to_owned(),
-                        });
                     }
                     Ok((tx, ()))
                 },
