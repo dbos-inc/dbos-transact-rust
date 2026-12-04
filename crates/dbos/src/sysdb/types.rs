@@ -3027,7 +3027,7 @@ pub struct InitWorkflowCaller<'a> {
     /// The token the parent's execution owns it by. The child is created, and the start
     /// recorded, only while the parent is still that execution's: a stale parent starts nothing.
     pub owner_xid: &'a str,
-    /// Encodes a refused start's error for the parent's record, as a step's error is encoded.
+    /// Encodes a failed start's error for the parent's record, as a step's error is encoded.
     pub codec: &'a dyn StepCodec,
     /// Whether the caller answers [`QueueDeduplicated`](Error::QueueDeduplicated) by joining the
     /// key's holder, so the refusal is not the start's answer and is not recorded. The caller

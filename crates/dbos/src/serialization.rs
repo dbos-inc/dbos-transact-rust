@@ -906,6 +906,59 @@ fn rebuild<E: DurableError>(name: &str, data: Option<&RawValue>) -> Option<Error
     serde_json::from_str(&tagged).ok()
 }
 
+/// The names an externally tagged enum `T` is stored under, one per variant.
+///
+/// Such a value encodes as an object whose one key is its variant's name, which is how a reader
+/// tells it from another value before reading it as one. The names are serde's own, taken from the
+/// derive rather than listed by hand, so a variant added later is one of them without anyone
+/// remembering to add it.
+///
+/// # Panics
+///
+/// If `T` does not deserialize as an enum, which a unit test of each caller's type would show.
+pub(crate) fn variant_names<T: DeserializeOwned>() -> &'static [&'static str] {
+    let mut names = VariantNames(None);
+    // Refused once the derive has handed over its names; the refusal is the expected end.
+    let _ = T::deserialize(&mut names);
+    names
+        .0
+        .expect("the derive reads an externally tagged enum, naming its variants")
+}
+
+/// A deserializer that reads nothing, and keeps the variant names an enum's derived
+/// `Deserialize` hands it on the way in.
+struct VariantNames(Option<&'static [&'static str]>);
+
+impl<'de> Deserializer<'de> for &mut VariantNames {
+    type Error = serde::de::value::Error;
+
+    fn deserialize_any<V: serde::de::Visitor<'de>>(
+        self,
+        _: V,
+    ) -> std::result::Result<V::Value, Self::Error> {
+        Err(serde::de::Error::custom(
+            "reads only an enum's variant names",
+        ))
+    }
+
+    fn deserialize_enum<V: serde::de::Visitor<'de>>(
+        self,
+        _name: &'static str,
+        variants: &'static [&'static str],
+        _visitor: V,
+    ) -> std::result::Result<V::Value, Self::Error> {
+        self.0 = Some(variants);
+        Err(serde::de::Error::custom(
+            "reads only an enum's variant names",
+        ))
+    }
+
+    serde::forward_to_deserialize_any! {
+        bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string bytes byte_buf option
+        unit unit_struct newtype_struct seq tuple tuple_struct map struct identifier ignored_any
+    }
+}
+
 /// Decodes a workflow's error, stored in `encoding`, or `None` if it is not one.
 ///
 /// A native or custom one is the [`Error`] it was written as. A portable one is the error it was

@@ -1219,3 +1219,99 @@ async fn a_step_result_encoded_with_a_nul_byte_is_recorded_as_the_steps_error() 
     assert_eq!(runs.load(Ordering::SeqCst), 1, "the step ran again");
     dbos.shutdown().await;
 }
+
+/// [`Backwards`], except that it refuses a system database's backend failure: a serializer that
+/// cannot write the error an await's poll failed with, and writes the stand-in offered for it.
+#[derive(Debug)]
+struct RefusesBackendFailures;
+
+impl CustomSerializer for RefusesBackendFailures {
+    fn name(&self) -> &str {
+        NAME
+    }
+
+    fn serialize(
+        &self,
+        value: Payload<'_>,
+    ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+        let json = serde_json::to_string(&value)?;
+        if json.starts_with(r#"{"SystemDatabase":{"Backend""#) {
+            return Err("a backend failure is not to be written".into());
+        }
+        Ok(json.chars().rev().collect())
+    }
+
+    fn deserialize(
+        &self,
+        text: &str,
+        into: PayloadSlot<'_>,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        Backwards.deserialize(text, into)
+    }
+}
+
+/// **An await's failure the custom serializer refuses is answered with the stand-in recorded for
+/// it**, on the first run as on a replay, so a parent that handles it takes the same branch both
+/// times.
+#[tokio::test]
+async fn an_await_failure_the_custom_serializer_refuses_answers_with_its_stand_in() {
+    use dbos::__test_hooks::{fail_once, points};
+    use dbos::sysdb::{BackendError, BackendErrorKind};
+
+    let db = test_database().await;
+    let dbos = DBOS::new(config(
+        "custom-refuses-await",
+        &db,
+        Serializer::custom(RefusesBackendFailures),
+    ));
+    // Never started, so only the injected failure ends the wait.
+    let awaited = format!("never-started-{}", uuid::Uuid::new_v4());
+    let parent = dbos
+        .register_workflow("handles_it", {
+            let awaited = awaited.clone();
+            move |(): ()| {
+                let awaited = awaited.clone();
+                async move {
+                    let polled = dbos::retrieve_workflow::<u32, EngineOnly>(&awaited)?
+                        .result()
+                        .await;
+                    match polled {
+                        Err(Error::Serialization { what, .. }) => Ok::<_, Error>(what.into_owned()),
+                        other => Err(Error::Config(format!("not the stand-in: {other:?}"))),
+                    }
+                }
+            }
+        })
+        .unwrap();
+    dbos.launch().await.expect("launch failed");
+
+    let failing = fail_once(
+        points::AWAIT_WORKFLOW_RESULT,
+        &awaited,
+        dbos::sysdb::Error::Backend(BackendError {
+            message: "injected: canceling statement due to statement timeout".to_owned(),
+            sqlstate: Some("57014".to_owned()),
+            kind: BackendErrorKind::Permanent,
+        }),
+    );
+    let handle = parent.start(()).await.unwrap();
+    let id = handle.workflow_id().to_owned();
+    let first = tokio::time::timeout(DEADLINE, handle.result())
+        .await
+        .expect("the workflow finishes")
+        .expect("the workflow failed");
+    assert_eq!(failing.fired(), 1);
+    assert_eq!(first, "error");
+
+    // The awaited workflow never exists, so a replay that waited again would wait forever.
+    let forked = dbos
+        .fork::<String, EngineOnly>(&id, 1)
+        .await
+        .expect("fork failed");
+    let replayed = tokio::time::timeout(Duration::from_secs(10), forked.result())
+        .await
+        .expect("the replay waited again")
+        .expect("the fork failed");
+    assert_eq!(replayed, first, "the replay took a different branch");
+    dbos.shutdown().await;
+}

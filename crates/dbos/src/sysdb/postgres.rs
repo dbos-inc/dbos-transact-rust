@@ -3669,8 +3669,8 @@ impl PostgresSystemDatabase {
 
 impl PostgresSystemDatabase {
     /// Records `error` as the outcome of `caller`'s step, encoded by its codec: the record of a
-    /// refused child start or a send to a missing workflow, which goes in on its own since the
-    /// insert that was refused wrote nothing.
+    /// failed child start or a send to a missing workflow, which goes in on its own since the
+    /// failed write left nothing behind.
     ///
     /// Through [`record_step`](SystemDatabase::record_step), so the write is retried, holds the
     /// owner check, and recognises its own earlier attempt by `timing`'s completion. A failure to

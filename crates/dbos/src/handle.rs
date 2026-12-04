@@ -17,7 +17,9 @@ use crate::db_connection::DbConnection;
 use crate::error::EngineOnly;
 use crate::error::{DurableError, EncodedError, Error, Failure, Result};
 use crate::rt::JoinHandle;
-use crate::serialization::{EncodedOutput, PayloadEncoding, Serializer, decode_tagged};
+use crate::serialization::{
+    EncodedOutput, PayloadEncoding, Serializer, decode_tagged, encode_error,
+};
 use crate::sysdb::types::{Outcome, StepRecord, StepTiming, Timestamp, WorkflowStatus, step_names};
 
 /// A running — or finished — workflow, by id.
@@ -257,7 +259,7 @@ where
         // Recorded from the outcome as it arrived, before it is decoded: the child's bytes go into
         // the parent's row as the child's own row holds them, under the child's own tag, so the
         // two copies cannot disagree about what the child returned.
-        awaiting
+        let stand_in = awaiting
             .record(
                 &self.db_conn,
                 &self.workflow_id,
@@ -267,6 +269,11 @@ where
             )
             .await
             .map_err(Error::lift)?;
+        // What a replay will read back, rather than the error that could not be recorded: a parent
+        // that handles it and carries on has to take the same branch on every execution.
+        if let Some(stand_in) = stand_in {
+            return Err(stand_in.decode(&self.workflow_id));
+        }
 
         match outcome {
             Ok(output) => output.decode(),
@@ -419,6 +426,10 @@ impl ChildResultPlacement {
     /// sees. So is the error itself: a parked child surfaces as
     /// [`Error::MaxRecoveryAttemptsExceeded`], the same error a workflow gets for its own parking,
     /// whereas a cancelled child has an error of its own, [`Error::AwaitedWorkflowCancelled`].
+    ///
+    /// An error of this await's own that the configured encoding refuses is recorded as
+    /// [`EncodedError::refused`] records it, and that stand-in is returned, for the await to hand
+    /// back in the error's place. Otherwise `None`.
     async fn record(
         &self,
         db_conn: &DbConnection,
@@ -426,16 +437,17 @@ impl ChildResultPlacement {
         settled: &std::result::Result<EncodedOutput, Failure>,
         polled: bool,
         started_at: Timestamp,
-    ) -> std::result::Result<(), Error> {
+    ) -> std::result::Result<Option<EncodedError>, Error> {
         let Some(StepWriter {
             workflow_id,
             step_id,
             owner_xid,
         }) = self.0.step_writer()
         else {
-            return Ok(());
+            return Ok(None);
         };
         let failed;
+        let mut stand_in = None;
         // Under the child's own tag, whatever this executor would write: the bytes are the child's,
         // and the tag is what says how to read them.
         let (outcome, encoding) = match settled {
@@ -447,11 +459,11 @@ impl ChildResultPlacement {
             // rewritten on the way in for the same reason it is rewritten on the way out: the row
             // has to say the awaited workflow was cancelled, not this one.
             Err(Failure::Control(Error::WorkflowCancelled { workflow_id })) => {
-                failed = EncodedError::of(
-                    &Error::<EngineOnly>::AwaitedWorkflowCancelled {
+                (failed, stand_in) = encode_failure(
+                    &Error::AwaitedWorkflowCancelled {
                         workflow_id: workflow_id.clone(),
                     },
-                    db_conn.serializer().encoding(),
+                    db_conn,
                 );
                 (Outcome::Error(&failed.encoded), &failed.encoding)
             }
@@ -460,10 +472,10 @@ impl ChildResultPlacement {
                     && failure.control().is_none()
                     && !matches!(failure, Error::MaxRecoveryAttemptsExceeded { .. }) =>
             {
-                failed = EncodedError::of(failure, db_conn.serializer().encoding());
+                (failed, stand_in) = encode_failure(failure, db_conn);
                 (Outcome::Error(&failed.encoded), &failed.encoding)
             }
-            Err(Failure::Control(_)) => return Ok(()),
+            Err(Failure::Control(_)) => return Ok(None),
         };
         db_conn
             .sysdb()
@@ -480,7 +492,24 @@ impl ChildResultPlacement {
                 owner_xid,
             )
             .await
-            .map_err(Error::from_sysdb)
+            .map_err(Error::from_sysdb)?;
+        Ok(stand_in)
+    }
+}
+
+/// `error`, an await's own, as its row records it in the configured encoding, and the record
+/// again when it is a stand-in for an error the encoding refused.
+fn encode_failure(
+    error: &Error<EngineOnly>,
+    db_conn: &DbConnection,
+) -> (EncodedError, Option<EncodedError>) {
+    let encoding = db_conn.serializer().encoding();
+    match encode_error::<EngineOnly, EngineOnly>(error, &encoding) {
+        Ok(encoded) => (EncodedError { encoded, encoding }, None),
+        Err(refused) => {
+            let recorded = EncodedError::refused(error, refused, encoding, "error");
+            (recorded.clone(), Some(recorded))
+        }
     }
 }
 

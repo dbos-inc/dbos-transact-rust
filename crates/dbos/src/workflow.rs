@@ -19,7 +19,9 @@ use crate::handle::{ChildResultPlacement, WorkflowHandle};
 use crate::instance::Executor;
 use crate::registry::{QualifiedWorkflowName, WorkflowRef};
 use crate::rt::AbortHandle;
-use crate::serialization::{EncodedOutput, PayloadEncoding, SerializationFormat, encode_input};
+use crate::serialization::{
+    EncodedOutput, PayloadEncoding, SerializationFormat, encode_input, variant_names,
+};
 use crate::sysdb::types::{
     AwaitedOutcome, DatabaseTime, InitWorkflowCaller, NewWorkflow, Outcome, OutcomeWrite,
     StepCaller, Timestamp, WorkflowIdReusePolicy, WorkflowInitResult, decode_step_value,
@@ -1894,10 +1896,19 @@ impl StartPlacement {
 /// A [`sysdb::Error`](crate::sysdb::Error) is stored as an object whose one key is its variant's
 /// name, so [`check_child`](Parent::check_child) can tell a recorded start error from a plain
 /// step's error by that key, before reading it as the type.
+///
+/// A plain step's [`Error`] is stored the same way, and a few names are both types' variants. Those
+/// are read as a plain step's, so a step that became a child start is reported as that rather than
+/// replayed as the start's error. No start records one: a cancellation is never recorded, and a
+/// start neither reads a payload nor registers anything.
 fn is_recorded_start_error(value: &serde_json::Value) -> bool {
-    let names = crate::sysdb::Error::variant_names();
+    let start = variant_names::<crate::sysdb::Error>();
+    let step = variant_names::<Error>();
     value.as_object().is_some_and(|object| {
-        object.len() == 1 && object.keys().all(|key| names.contains(&key.as_str()))
+        object.len() == 1
+            && object
+                .keys()
+                .all(|key| start.contains(&key.as_str()) && !step.contains(&key.as_str()))
     })
 }
 
@@ -2562,7 +2573,8 @@ mod tests {
     }
 
     /// [`check_child`](Parent::check_child) recognises any recorded start error by its shape, a
-    /// refusal or a failure of the start's work alike, and nothing else as one.
+    /// refusal or a failure of the start's work alike, and nothing else as one: not a plain step's
+    /// error, even under a name the two types share.
     #[test]
     fn a_recorded_start_error_is_recognised_by_its_shape() {
         let recorded = [
@@ -2596,6 +2608,10 @@ mod tests {
             serde_json::json!({ "message": "card declined" }),
             serde_json::json!({ "Malformed": "m", "extra": 1 }),
             serde_json::json!("Malformed"),
+            serde_json::to_value(Error::<crate::EngineOnly>::UnknownSerialization {
+                name: "pickle".to_owned(),
+            })
+            .unwrap(),
         ];
         for value in &plain {
             assert!(!is_recorded_start_error(value), "{value}");

@@ -162,12 +162,12 @@ pub trait SystemDatabase: Send + Sync {
     /// Passing the caller closes both: the two rows commit together or neither does. `None` is a
     /// root start, which has no parent to record against.
     ///
-    /// **A refused start is recorded at the caller's step too**, in a write of its own after the
-    /// refused insert rolls back, and returned: a replay reads it back rather than trying the start
-    /// again, which another workflow's row may since let through. Which refusals, and the one a
-    /// caller that joins a key's holder keeps unrecorded, are
-    /// [`InitWorkflowCaller`]'s to say. A failure to record the refusal comes back instead, as
-    /// does any other failure of the start.
+    /// **A failed start is recorded at the caller's step too**, in a write of its own after the
+    /// failed transaction rolls back, and returned: a replay reads it back rather than trying the
+    /// start again, which another workflow's row may since let through. Which failures, and the
+    /// refusal a caller that joins a key's holder keeps unrecorded, are [`InitWorkflowCaller`]'s
+    /// to say. A failure to record it comes back instead, as does a failure the caller does not
+    /// record.
     ///
     /// This is the shape [`fork_workflows`](Self::fork_workflows) and the management calls already
     /// use — the checkpoint committing with the operation it records — reaching the one operation
