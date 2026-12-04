@@ -13,9 +13,9 @@ use dbos::__enterprise::{
     ConductorConnection, ConductorOptions, EnterpriseEngine, EnterpriseProvider, EntitlementAnswer,
     EntitlementFailure, EntitlementRequest, async_trait,
 };
-use dbos::sysdb::SystemDatabase;
 use dbos::sysdb::postgres::{PostgresSystemDatabase, Settings};
 use dbos::sysdb::types::WorkflowStatus;
+use dbos::sysdb::{BackendError, BackendErrorKind, SystemDatabase};
 use dbos::{
     Config, CustomSerializer, DBOS, Enterprise, Error, Payload, PayloadSlot, ScheduleSpec,
     ScheduledWorkflowInput, SerializationFormat, Serializer, StartOptions, WorkflowOptions,
@@ -161,6 +161,13 @@ fn with_fake(config: Config, seen: &Arc<Seen>, hangs_on_stop: bool) -> Config {
         })),
         ..config
     }
+}
+
+/// Launches an application with the fake registered, and hands back the engine it was given.
+async fn launched(dbos: DBOS, seen: &Seen) -> (DBOS, Arc<EnterpriseEngine>) {
+    dbos.launch().await.expect("launch failed");
+    let engine = seen.engine();
+    (dbos, engine)
 }
 
 /// Launch builds the client and starts it; shutdown stops it while the database is still open.
@@ -562,4 +569,195 @@ async fn the_engine_backfills_and_triggers_a_schedule() {
         "{missing:?}"
     );
     dbos.shutdown().await;
+}
+
+/// An error the retry layer would see from the database, of the given kind.
+fn backend_error(kind: BackendErrorKind) -> dbos::sysdb::Error {
+    dbos::sysdb::Error::Backend(BackendError {
+        message: "injected".to_owned(),
+        sqlstate: None,
+        kind,
+    })
+}
+
+/// The SQL the enterprise crate owns goes through the executor's pool, on tables qualified by its
+/// schema, under the system database's retry policy.
+///
+/// On a schema of its own whose name has to be quoted, so a handle that assumed the default, or
+/// left the name as it is, would show.
+#[dbos_test_support::test]
+async fn the_engine_hands_over_the_pool_the_schema_and_the_retry() {
+    use dbos::__enterprise::sqlx::{self, AssertSqlSafe};
+
+    const SCHEMA: &str = r#"Enterprise "handle""#;
+    let db = test_database().await;
+    let seen = Arc::new(Seen::default());
+    let dbos = DBOS::new(with_conductor(
+        Config {
+            schema: SCHEMA.to_owned(),
+            migrate: true,
+            ..config("enterprise-postgres-app", &db)
+        },
+        &seen,
+    ));
+    let workflow = dbos
+        .register_workflow("stepped", async |()| {
+            dbos::step("first", || async { Ok::<u32, Error>(1) }).await?;
+            dbos::step("second", || async { Ok::<u32, Error>(2) }).await?;
+            dbos::step("first", || async { Ok::<u32, Error>(3) }).await
+        })
+        .unwrap();
+    let (dbos, engine) = launched(dbos, &seen).await;
+    let id = "enterprise-postgres-stepped";
+    let handle = workflow
+        .start_with(
+            (),
+            StartOptions {
+                workflow_id: Some(id),
+                ..StartOptions::default()
+            },
+        )
+        .await
+        .expect("start failed");
+    dbos::__rt::timeout(DEADLINE, handle.result())
+        .await
+        .expect("the workflow didn't finish")
+        .expect("the workflow failed");
+
+    let postgres = engine.postgres();
+    assert_eq!(postgres.schema(), SCHEMA);
+    assert_eq!(
+        postgres.table("workflow_status"),
+        r#""Enterprise ""handle"""."workflow_status""#
+    );
+    assert_eq!(
+        postgres.table(r#"we"ird"#),
+        r#""Enterprise ""handle"""."we""ird""#
+    );
+
+    // A statement of the enterprise crate's own, straight on the pool, on a table the engine
+    // writes.
+    let count: i64 = sqlx::query_scalar(AssertSqlSafe(format!(
+        "SELECT count(*) FROM {} WHERE workflow_uuid = $1",
+        postgres.table("workflow_status")
+    )))
+    .bind(id)
+    .fetch_one(postgres.pool())
+    .await
+    .expect("the statement failed");
+    assert_eq!(count, 1);
+
+    // An aggregate over the workflow's steps, retried, as the enterprise crate runs its own.
+    let steps = engine
+        .sysdb()
+        .list_workflow_steps(id, false, None, None, None)
+        .await
+        .unwrap();
+    let step_id = |name: &str| {
+        steps
+            .iter()
+            .filter(|step| step.step_name == name)
+            .map(|step| step.step_id)
+            .max()
+    };
+    let sql = format!(
+        "SELECT MAX(function_id) FROM {} WHERE workflow_uuid = $1 AND function_name = $2",
+        postgres.table("operation_outputs")
+    );
+    let sql = &sql;
+    let pool = postgres.pool();
+    for name in ["first", "second", "never-run"] {
+        let last: Option<i32> = postgres
+            .with_retry("test step aggregate", move || async move {
+                Ok(sqlx::query_scalar(AssertSqlSafe(sql.as_str()))
+                    .bind(id)
+                    .bind(name)
+                    .fetch_one(pool)
+                    .await?)
+            })
+            .await
+            .expect("the aggregate failed");
+        assert_eq!(last, step_id(name), "the last step named {name}");
+    }
+    assert!(step_id("first") > step_id("second"));
+
+    // A conflict is replayed, anything else is returned.
+    let attempts = AtomicU32::new(0);
+    let attempts = &attempts;
+    let value = postgres
+        .with_retry("test conflict", move || async move {
+            if attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+                return Err(backend_error(BackendErrorKind::Conflict));
+            }
+            Ok(7)
+        })
+        .await
+        .expect("a conflict was not replayed");
+    assert_eq!((value, attempts.load(Ordering::SeqCst)), (7, 2));
+
+    let attempts = AtomicU32::new(0);
+    let attempts = &attempts;
+    let refused: Result<(), _> = postgres
+        .with_retry("test permanent", move || async move {
+            attempts.fetch_add(1, Ordering::SeqCst);
+            Err(backend_error(BackendErrorKind::Permanent))
+        })
+        .await;
+    assert!(refused.is_err());
+    assert_eq!(
+        attempts.load(Ordering::SeqCst),
+        1,
+        "a permanent error was retried"
+    );
+
+    dbos.shutdown().await;
+}
+
+/// The pool is closed for good at shutdown, so a handle the enterprise crate kept past it fails at
+/// once, retried or not, instead of waiting for a database that will not come back.
+#[dbos_test_support::test]
+async fn a_postgres_handle_kept_past_shutdown_fails_at_once() {
+    use dbos::__enterprise::sqlx;
+
+    let db = test_database().await;
+    let seen = Arc::new(Seen::default());
+    let dbos = DBOS::new(with_conductor(
+        config("enterprise-postgres-closed-app", &db),
+        &seen,
+    ));
+    let (dbos, engine) = launched(dbos, &seen).await;
+    let postgres = engine.postgres().clone();
+    dbos.shutdown().await;
+    // Far longer than a refusal takes. A statement that waited for the database would never end.
+    let at_once = Duration::from_secs(5);
+
+    let pool = postgres.pool();
+    let direct = dbos::__rt::timeout(
+        at_once,
+        sqlx::query_scalar::<_, i32>("SELECT 1").fetch_one(pool),
+    )
+    .await
+    .expect("a statement on the closed pool waited");
+    assert!(matches!(direct, Err(sqlx::Error::PoolClosed)), "{direct:?}");
+
+    let retried = dbos::__rt::timeout(
+        at_once,
+        postgres.with_retry("test after shutdown", move || async move {
+            Ok(sqlx::query_scalar::<_, i32>("SELECT 1")
+                .fetch_one(pool)
+                .await?)
+        }),
+    )
+    .await
+    .expect("a retried statement on the closed pool waited");
+    assert!(
+        matches!(
+            &retried,
+            Err(dbos::sysdb::Error::Backend(BackendError {
+                kind: BackendErrorKind::Permanent,
+                ..
+            }))
+        ),
+        "{retried:?}"
+    );
 }
