@@ -1889,25 +1889,15 @@ impl StartPlacement {
     }
 }
 
-/// The variants [`is_start_refusal`](crate::sysdb::types::is_start_refusal) accepts, by the name a recorded one is stored under.
+/// Whether `value`, a recorded step error, has the shape of a recorded start error.
 ///
 /// A [`sysdb::Error`](crate::sysdb::Error) is stored as an object whose one key is its variant's
 /// name, so [`check_child`](Parent::check_child) can tell a recorded start error from a plain
-/// step's error by that key, before reading it as the type. A unit test keeps this list and the
-/// predicate in step.
-const RECORDED_START_ERRORS: [&str; 3] = [
-    "QueueDeduplicated",
-    "ConflictingWorkflow",
-    "WorkflowIdInUse",
-];
-
-/// Whether `value`, a recorded step error, has the shape of a recorded start error.
+/// step's error by that key, before reading it as the type.
 fn is_recorded_start_error(value: &serde_json::Value) -> bool {
+    let names = crate::sysdb::Error::variant_names();
     value.as_object().is_some_and(|object| {
-        object.len() == 1
-            && object
-                .keys()
-                .all(|key| RECORDED_START_ERRORS.contains(&key.as_str()))
+        object.len() == 1 && object.keys().all(|key| names.contains(&key.as_str()))
     })
 }
 
@@ -1952,8 +1942,8 @@ impl Parent<'_> {
     ///   [`init_workflow`](crate::sysdb::SystemDatabase::init_workflow), which records it;
     /// - **a recorded error this build can't decode**, or a recorded start error it can't read
     ///   as one: the decode error, naming this step;
-    /// - **neither**, or an error that [`is_start_refusal`](crate::sysdb::types::is_start_refusal) doesn't name: a plain step
-    ///   wrote the row, which means the parent's code changed (`step("charge")` became a child
+    /// - **neither**, or an error not shaped as a [`sysdb::Error`](crate::sysdb::Error): a plain
+    ///   step wrote the row, which means the parent's code changed (`step("charge")` became a child
     ///   workflow named `charge`), and starting a child now would give this position two meanings
     ///   across two runs.
     async fn check_child(&self, executor: &Executor, step_name: &str) -> Result<Option<String>> {
@@ -2571,11 +2561,11 @@ mod tests {
         );
     }
 
-    /// The names [`check_child`](Parent::check_child) recognises a recorded start error by are the
-    /// variants [`is_start_refusal`](crate::sysdb::types::is_start_refusal) accepts, and no others.
+    /// [`check_child`](Parent::check_child) recognises any recorded start error by its shape, a
+    /// refusal or a failure of the start's work alike, and nothing else as one.
     #[test]
-    fn the_recorded_start_error_names_match_the_errors_that_are_recorded() {
-        let errors = [
+    fn a_recorded_start_error_is_recognised_by_its_shape() {
+        let recorded = [
             crate::sysdb::Error::QueueDeduplicated {
                 workflow_id: "w".to_owned(),
                 queue_name: "q".to_owned(),
@@ -2590,27 +2580,26 @@ mod tests {
                 status: crate::sysdb::types::WorkflowStatus::Success,
                 name: Some("n".to_owned()),
             },
-            crate::sysdb::Error::InvalidInput {
-                field: "f".into(),
-                detail: "d".to_owned(),
-            },
-            crate::sysdb::Error::NonExistentWorkflow {
-                workflow_ids: vec!["w".to_owned()],
-            },
+            crate::sysdb::Error::Backend(crate::sysdb::BackendError {
+                message: "m".to_owned(),
+                sqlstate: Some("57014".to_owned()),
+                kind: crate::sysdb::BackendErrorKind::Permanent,
+            }),
+            crate::sysdb::Error::Malformed("m".to_owned()),
         ];
-        for error in &errors {
+        for error in &recorded {
             let value = serde_json::to_value(error).unwrap();
-            assert_eq!(
-                is_recorded_start_error(&value),
-                crate::sysdb::types::is_start_refusal(error),
-                "{value}"
-            );
+            assert!(is_recorded_start_error(&value), "{value}");
         }
-        let recorded = errors
-            .iter()
-            .filter(|error| crate::sysdb::types::is_start_refusal(error))
-            .count();
-        assert_eq!(recorded, RECORDED_START_ERRORS.len());
+        let plain = [
+            serde_json::json!({ "SystemDatabase": { "Malformed": "m" } }),
+            serde_json::json!({ "message": "card declined" }),
+            serde_json::json!({ "Malformed": "m", "extra": 1 }),
+            serde_json::json!("Malformed"),
+        ];
+        for value in &plain {
+            assert!(!is_recorded_start_error(value), "{value}");
+        }
     }
 
     /// The premise the guard is built on, pinned: an async block's live locals are dropped during

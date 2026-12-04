@@ -404,6 +404,55 @@ impl Error {
             | Error::RegisteredByAnother { .. } => true,
         }
     }
+
+    /// The names an encoded `Error` can be stored under, one per variant.
+    ///
+    /// An `Error` encodes as an object whose one key is its variant's name, which is how a reader
+    /// tells a recorded `Error` from another value before reading it as one. The names are serde's
+    /// own, taken from the derive rather than listed here, so a variant added later is one of them
+    /// without anyone remembering to add it.
+    pub(crate) fn variant_names() -> &'static [&'static str] {
+        static NAMES: std::sync::OnceLock<&'static [&'static str]> = std::sync::OnceLock::new();
+        NAMES.get_or_init(|| {
+            let mut names = VariantNames(None);
+            // Refused once the derive has handed over its names; the refusal is the expected end.
+            let _ = <Error as serde::Deserialize>::deserialize(&mut names);
+            names
+                .0
+                .expect("the derive reads an externally tagged enum, naming its variants")
+        })
+    }
+}
+
+/// A deserializer that reads nothing, and keeps the variant names an enum's derived
+/// `Deserialize` hands it on the way in.
+struct VariantNames(Option<&'static [&'static str]>);
+
+impl<'de> serde::Deserializer<'de> for &mut VariantNames {
+    type Error = serde::de::value::Error;
+
+    fn deserialize_any<V: serde::de::Visitor<'de>>(self, _: V) -> Result<V::Value, Self::Error> {
+        Err(serde::de::Error::custom(
+            "reads only an enum's variant names",
+        ))
+    }
+
+    fn deserialize_enum<V: serde::de::Visitor<'de>>(
+        self,
+        _name: &'static str,
+        variants: &'static [&'static str],
+        _visitor: V,
+    ) -> Result<V::Value, Self::Error> {
+        self.0 = Some(variants);
+        Err(serde::de::Error::custom(
+            "reads only an enum's variant names",
+        ))
+    }
+
+    serde::forward_to_deserialize_any! {
+        bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string bytes byte_buf option
+        unit unit_struct newtype_struct seq tuple tuple_struct map struct identifier ignored_any
+    }
 }
 
 /// A failure the database or its driver reported.
@@ -540,5 +589,35 @@ mod tests {
             }
             .should_record()
         );
+    }
+
+    /// Each variant encodes under one of the names, and the names are only the variants'.
+    #[test]
+    fn an_encoded_error_is_stored_under_one_of_the_variant_names() {
+        let samples = [
+            backend(BackendErrorKind::Permanent),
+            Error::Malformed("unreadable".to_owned()),
+            Error::WorkflowCancelled {
+                workflow_id: "wf".to_owned(),
+            },
+            Error::ConflictingWorkflow {
+                workflow_id: "wf".to_owned(),
+                detail: "another function".to_owned(),
+            },
+            Error::QueueDeduplicated {
+                workflow_id: "wf".to_owned(),
+                queue_name: "q".to_owned(),
+                deduplication_id: "d".to_owned(),
+            },
+        ];
+        let names = Error::variant_names();
+        for sample in samples {
+            let encoded = serde_json::to_value(&sample).expect("an error encodes");
+            let object = encoded.as_object().expect("an error encodes as an object");
+            assert_eq!(object.len(), 1, "{encoded}");
+            let key = object.keys().next().expect("one key");
+            assert!(names.contains(&key.as_str()), "{key} is not in {names:?}");
+        }
+        assert!(!names.contains(&"SystemDatabase"));
     }
 }

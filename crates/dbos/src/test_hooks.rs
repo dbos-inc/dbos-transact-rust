@@ -43,6 +43,13 @@ use crate::sysdb::Error;
 /// Where each point is in the code. A hook runs *at* the point, so what it can see is what is
 /// true there.
 pub mod points {
+    /// In `init_workflow`, inside its transaction, after the parent's owner check and **before**
+    /// the insert. Scope: the workflow id.
+    ///
+    /// Failing here fails the start's own work, which a child start records at its parent's step
+    /// when the failure is not transient.
+    pub const INIT_WORKFLOW: &str = "init_workflow";
+
     /// In `init_workflow`, **after** the transaction that inserts the workflow has committed, and
     /// before the call returns. Scope: the workflow id.
     ///

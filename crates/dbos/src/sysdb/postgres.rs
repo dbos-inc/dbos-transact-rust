@@ -79,6 +79,7 @@ use super::notify::{
 };
 use super::retry::{RetryPolicy, with_retry};
 use super::{PARTITIONED_DEQUEUE_BATCH_SIZE, PARTITIONED_DEQUEUE_SWEEP_CAP};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, OnceLock};
 use std::time::Duration;
 
@@ -3739,6 +3740,14 @@ impl PostgresSystemDatabase {
     ///
     /// Two calls with one token are one logical attempt whose first commit's acknowledgement was
     /// lost, which is how a test stages that retry without losing an acknowledgement.
+    ///
+    /// **A failed start is the start's answer**, and recorded at the parent's step so a replay gets
+    /// it too, when [`InitWorkflowCaller::records`] says so and the failure is the start's own
+    /// work's: the insert, the reads of the row it returns, the refusals, and the input. The rest
+    /// is the parent's checkpoint, recorded as one: its owner check, the record of the child, and
+    /// the commit. A failure of those has no checkpoint to record, and is returned as it is. An
+    /// argument refused before the transaction opens is not recorded either, since a replay
+    /// refuses it the same.
     async fn init_workflow_as(
         &self,
         workflow: &NewWorkflow<'_>,
@@ -3791,7 +3800,13 @@ impl PostgresSystemDatabase {
             &self.pool,
         );
 
-        with_retry(&self.retry, "init_workflow", move || async move {
+        // Whether the attempt that ended the retry failed in the start's own work, rather than in
+        // the parent's checkpoint around it. Each attempt clears it first, so it speaks of the
+        // last attempt only.
+        let in_work = AtomicBool::new(false);
+        let in_work = &in_work;
+        let started = with_retry(&self.retry, "init_workflow", move || async move {
+            in_work.store(false, Ordering::Relaxed);
             // **A transaction, because the caller's record has to land with the row.**
             //
             // That is the one thing the `INSERT .. ON CONFLICT .. RETURNING` below cannot do on
@@ -3813,6 +3828,8 @@ impl PostgresSystemDatabase {
                 )
                 .await?;
             }
+            in_work.store(true, Ordering::Relaxed);
+            test_hook!(crate::test_hooks::points::INIT_WORKFLOW, workflow.workflow_id)?;
 
             // Every column a creation sets, the two debounce columns included. Columns absent
             // from it are absent deliberately: `started_at`, `completed_at`, `forked_from`,
@@ -4076,6 +4093,7 @@ impl PostgresSystemDatabase {
             // started a child either way, and the id it needs to record is the same. A failure
             // here takes the child's row down with it, so the caller's "the start failed" is true
             // rather than a lie told over a workflow that exists.
+            in_work.store(false, Ordering::Relaxed);
             if let Some(caller) = caller {
                 self.record_child_workflow_on(
                     &mut tx,
@@ -4103,7 +4121,28 @@ impl PostgresSystemDatabase {
                 creator_xid: creator_xid.to_owned(),
             })
         })
-        .await
+        .await;
+        let (Some(caller), Err(error)) = (caller, &started) else {
+            return started;
+        };
+        if !in_work.load(Ordering::Relaxed) || !caller.records(error) {
+            return started;
+        }
+        // Read once, outside the retry inside the record, so a retried write carries the same
+        // completion time and is recognised as this call's own.
+        let timing = StepTiming {
+            started_at: caller.started_at,
+            completed_at: Timestamp::now(),
+        };
+        self.record_step_error(caller.step_caller(), caller.step_name, error, timing)
+            .await?;
+        tracing::debug!(
+            parent_workflow_id = caller.parent_workflow_id,
+            step_id = caller.step_id,
+            %error,
+            "the child workflow start failed; the replay returns the same error"
+        );
+        started
     }
 
     /// One attempt of [`enqueue_workflows`](SystemDatabase::enqueue_workflows): reserves each
@@ -4325,32 +4364,8 @@ impl SystemDatabase for PostgresSystemDatabase {
         // row, which would report `should_execute: false` for a workflow this caller does in fact
         // own.
         let creator_xid = uuid::Uuid::new_v4().to_string();
-        let started = self
-            .init_workflow_as(workflow, caller, reuse_policy, &creator_xid)
-            .await;
-        // **A refusal is the start's answer**, and recorded at the parent's step so a replay gets
-        // it too. Anything else is returned as it is.
-        let (Some(caller), Err(error)) = (caller, &started) else {
-            return started;
-        };
-        if !caller.records(error) {
-            return started;
-        }
-        // Read once, outside the retry inside the record, so a retried write carries the same
-        // completion time and is recognised as this call's own.
-        let timing = StepTiming {
-            started_at: caller.started_at,
-            completed_at: Timestamp::now(),
-        };
-        self.record_step_error(caller.step_caller(), caller.step_name, error, timing)
-            .await?;
-        tracing::debug!(
-            parent_workflow_id = caller.parent_workflow_id,
-            step_id = caller.step_id,
-            %error,
-            "the child workflow start was refused; the replay returns the same refusal"
-        );
-        started
+        self.init_workflow_as(workflow, caller, reuse_policy, &creator_xid)
+            .await
     }
 
     async fn enqueue_workflows(&self, workflows: &[NewWorkflow<'_>]) -> Result<Vec<String>, Error> {
@@ -11109,9 +11124,10 @@ mod tests {
             .await
             .expect("a retried adoption adopts again");
         assert!(!retried.should_execute);
+        // At a step of its own: the refusal above is recorded at `parent-b`'s step 1.
         assert!(
             in_use(
-                sys.init_workflow_as(&child, at("parent-b", 1), reject, "other")
+                sys.init_workflow_as(&child, at("parent-b", 2), reject, "other")
                     .await
             ),
             "the adoption is the parent's alone"

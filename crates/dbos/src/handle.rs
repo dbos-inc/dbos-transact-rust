@@ -17,7 +17,7 @@ use crate::db_connection::DbConnection;
 use crate::error::EngineOnly;
 use crate::error::{DurableError, EncodedError, Error, Failure, Result};
 use crate::rt::JoinHandle;
-use crate::serialization::{EncodedOutput, PayloadEncoding, Serializer, decode_tagged, encode};
+use crate::serialization::{EncodedOutput, PayloadEncoding, Serializer, decode_tagged};
 use crate::sysdb::types::{Outcome, StepRecord, StepTiming, Timestamp, WorkflowStatus, step_names};
 
 /// A running — or finished — workflow, by id.
@@ -233,6 +233,9 @@ where
         }
 
         let started_at = Timestamp::now();
+        // Whether the outcome was read from the child's row rather than handed over by the task
+        // that ran it here, which decides whether a failure to get it is the await's answer.
+        let polled = matches!(self.provenance, Provenance::Polling { .. });
         let outcome = match self.provenance {
             Provenance::Local(task) => match task.await {
                 Ok(outcome) => outcome,
@@ -255,7 +258,13 @@ where
         // the parent's row as the child's own row holds them, under the child's own tag, so the
         // two copies cannot disagree about what the child returned.
         awaiting
-            .record(&self.db_conn, &self.workflow_id, &outcome, started_at)
+            .record(
+                &self.db_conn,
+                &self.workflow_id,
+                &outcome,
+                polled,
+                started_at,
+            )
             .await
             .map_err(Error::lift)?;
 
@@ -379,16 +388,21 @@ impl ChildResultPlacement {
         Ok(Some(recorded))
     }
 
-    /// Records a *settled* outcome, and only that.
+    /// Records the await's answer, and only that.
     ///
     /// A success, a failure and a cancellation are all things the child is finished doing and
-    /// cannot take back, so the parent may safely be replayed straight past them. What is left
+    /// cannot take back, so the parent may safely be replayed straight past them. So is a failure
+    /// to read the outcome that asking again would not change, such as a permanent database error,
+    /// a deleted row, or a tag this build cannot read, when `polled` says the await read the
+    /// child's row: that failure is the await's answer, as a step's would be. What is left
     /// unrecorded is whatever a replay must not be pinned to:
     ///
     /// - **the parent being interrupted** — shutdown aborted the task, nothing is decided, and a
     ///   recovered parent must await again, since nothing was checkpointed;
-    /// - **a system-database failure**, which is a statement about the substrate rather than about
-    ///   the child;
+    /// - **a transient system-database failure**, which a replay should meet afresh;
+    /// - **a failure of a child that ran in this process**, other than its own outcome: the task
+    ///   hands back what went wrong with running it here, such as a failed write of its outcome,
+    ///   which is the child's trouble and not an answer about it;
     /// - **the child being parked** at `MAX_RECOVERY_ATTEMPTS_EXCEEDED`, which is the one that
     ///   needs an argument, below.
     ///
@@ -410,6 +424,7 @@ impl ChildResultPlacement {
         db_conn: &DbConnection,
         child_workflow_id: &str,
         settled: &std::result::Result<EncodedOutput, Failure>,
+        polled: bool,
         started_at: Timestamp,
     ) -> std::result::Result<(), Error> {
         let Some(StepWriter {
@@ -420,8 +435,7 @@ impl ChildResultPlacement {
         else {
             return Ok(());
         };
-        let cancelled;
-        let configured;
+        let failed;
         // Under the child's own tag, whatever this executor would write: the bytes are the child's,
         // and the tag is what says how to read them.
         let (outcome, encoding) = match settled {
@@ -433,15 +447,21 @@ impl ChildResultPlacement {
             // rewritten on the way in for the same reason it is rewritten on the way out: the row
             // has to say the awaited workflow was cancelled, not this one.
             Err(Failure::Control(Error::WorkflowCancelled { workflow_id })) => {
-                configured = db_conn.serializer().encoding();
-                cancelled = encode(
+                failed = EncodedError::of(
                     &Error::<EngineOnly>::AwaitedWorkflowCancelled {
                         workflow_id: workflow_id.clone(),
                     },
-                    &configured,
-                    "error",
-                )?;
-                (Outcome::Error(&cancelled), &configured)
+                    db_conn.serializer().encoding(),
+                );
+                (Outcome::Error(&failed.encoded), &failed.encoding)
+            }
+            Err(Failure::Control(failure))
+                if polled
+                    && failure.control().is_none()
+                    && !matches!(failure, Error::MaxRecoveryAttemptsExceeded { .. }) =>
+            {
+                failed = EncodedError::of(failure, db_conn.serializer().encoding());
+                (Outcome::Error(&failed.encoded), &failed.encoding)
             }
             Err(Failure::Control(_)) => return Ok(()),
         };

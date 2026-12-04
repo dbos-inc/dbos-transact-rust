@@ -3001,12 +3001,15 @@ pub struct GetEventCaller<'a> {
 /// next round trip — leaves a window in which a crash, or merely a dropped future, produces
 /// exactly that: a workflow nothing started.
 ///
-/// **A refused start is recorded too**, at the same step, so a replay gets the same refusal rather
-/// than trying the start again, which another workflow's row may since let through. The refusals
-/// are [`QueueDeduplicated`](Error::QueueDeduplicated) (unless
-/// [`deduplication_joins`](Self::deduplication_joins)), [`ConflictingWorkflow`](Error::ConflictingWorkflow)
-/// and [`WorkflowIdInUse`](Error::WorkflowIdInUse). That record goes in on its own, since the insert that was refused wrote nothing, and its error is
-/// encoded by [`codec`](Self::codec).
+/// **A failed start is recorded too**, at the same step, so a replay gets the same error rather
+/// than trying the start again. That is any failure of the start's own work that asking again
+/// would not change: a refusal that depends on another workflow's row, which may be gone by the
+/// replay ([`QueueDeduplicated`](Error::QueueDeduplicated) unless
+/// [`deduplication_joins`](Self::deduplication_joins), [`ConflictingWorkflow`](Error::ConflictingWorkflow)
+/// and [`WorkflowIdInUse`](Error::WorkflowIdInUse)), a permanent database failure, or a row this
+/// build cannot read. Arguments refused before the work, and failures of the parent's owner check,
+/// of its record of the child or of the commit, are not recorded. The record goes in on its own,
+/// since the failed transaction wrote nothing, and its error is encoded by [`codec`](Self::codec).
 #[derive(Debug, Clone, Copy)]
 pub struct InitWorkflowCaller<'a> {
     /// The workflow doing the starting: the record is written against it, and the child's row
@@ -3033,14 +3036,35 @@ pub struct InitWorkflowCaller<'a> {
 }
 
 impl InitWorkflowCaller<'_> {
-    /// Whether `error`, which the start returned, is recorded at the parent's step as the start's
-    /// answer.
+    /// Whether `error`, which the start's own work returned, is recorded at the parent's step as
+    /// the start's answer, so a replay gets the same error rather than trying the start again.
+    ///
+    /// What [`should_record`](Error::should_record) says, as for any step, but for a
+    /// [`QueueDeduplicated`](Error::QueueDeduplicated) the caller answers by joining the key's
+    /// holder (see [`deduplication_joins`](Self::deduplication_joins)).
+    ///
+    /// The refusals are why it matters most: each depends on another workflow's row, which can be
+    /// gone by the time of a replay, and the replay would then start the child and take the other
+    /// branch from the one the parent took after the error.
+    ///
+    /// - [`QueueDeduplicated`](Error::QueueDeduplicated): the key is held only while its holder
+    ///   waits, so once the holder finishes the same start would go ahead.
+    /// - [`ConflictingWorkflow`](Error::ConflictingWorkflow): the chosen child id names a workflow
+    ///   of another function, class or config, and once that row is deleted the same start would
+    ///   go ahead.
+    /// - [`WorkflowIdInUse`](Error::WorkflowIdInUse): the start refused an id that was taken, and
+    ///   once that row is deleted the same start would go ahead.
+    ///
+    /// Only the start's own work is asked about. Its arguments are checked before the work, and a
+    /// replay refuses them the same, so [`InvalidInput`](Error::InvalidInput) never reaches here. A
+    /// failure of the parent's checkpoint around the work, its owner check, the record of the child
+    /// or the commit, has no checkpoint to record and never reaches here either.
     pub(crate) fn records(&self, error: &Error) -> bool {
-        is_start_refusal(error)
+        error.should_record()
             && !(self.deduplication_joins && matches!(error, Error::QueueDeduplicated { .. }))
     }
 
-    /// The parent's step, as a [`StepCaller`] for the record of a refused start.
+    /// The parent's step, as a [`StepCaller`] for the record of a failed start.
     pub(crate) fn step_caller(&self) -> StepCaller<'_> {
         StepCaller {
             workflow_id: self.parent_workflow_id,
@@ -3049,39 +3073,6 @@ impl InitWorkflowCaller<'_> {
             owner_xid: self.owner_xid,
         }
     }
-}
-
-/// Whether `error` is a child start's refusal, which [`init_workflow`](crate::sysdb::SystemDatabase::init_workflow)
-/// records at the parent's step, so a replay gets the same error rather than trying the start
-/// again.
-///
-/// Each of these depends on another workflow's row, which can be gone by the time of a replay:
-///
-/// - [`QueueDeduplicated`](Error::QueueDeduplicated): the key is held only while its
-///   holder waits, so once the holder finishes the same start would go ahead.
-/// - [`ConflictingWorkflow`](Error::ConflictingWorkflow): the chosen child id names a
-///   workflow of another function, class or config, and once that row is deleted the same start
-///   would go ahead.
-/// - [`WorkflowIdInUse`](Error::WorkflowIdInUse): the start refused an id that was
-///   taken, and once that row is deleted the same start would go ahead.
-///
-/// Without the record, the replay would start the child and the parent would take the other branch
-/// from the one it took after the error. Every other error a start can return is one of:
-///
-/// - an error that depends only on the start's own arguments, and so replays the same without a
-///   record: [`InvalidInput`](Error::InvalidInput), a value of the row the start refuses before
-///   anything is written. A delay is not one: the insert resolves it on the database clock and
-///   saturates, so no clock can refuse it;
-/// - database trouble, which a replay should meet afresh;
-/// - a signal about this execution (cancelled, superseded, replaying changed code), which ends the
-///   run rather than answering the start.
-pub(crate) fn is_start_refusal(error: &Error) -> bool {
-    matches!(
-        error,
-        Error::QueueDeduplicated { .. }
-            | Error::ConflictingWorkflow { .. }
-            | Error::WorkflowIdInUse { .. }
-    )
 }
 
 /// An encoded payload and the format it is encoded in.
