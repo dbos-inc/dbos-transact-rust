@@ -1414,6 +1414,63 @@ async fn polled_queue(dbos: &DBOS, name: &str, partitioned: bool) {
     .expect("registration was refused");
 }
 
+/// **Each workflow of a batch re-runs from its own start step, in place**, and with no queue
+/// given each keeps its own queue and partition key.
+#[tokio::test]
+async fn a_batch_reruns_each_workflow_from_its_own_start_step() {
+    let db = test_database().await;
+    let dbos = DBOS::new(config("batch-rewind-app", &db));
+    let runs = Runs::default();
+    let workflow = three_steps(&dbos, &runs);
+    dbos.launch().await.expect("launch failed");
+    polled_queue(&dbos, "batch-partitioned", true).await;
+    polled_queue(&dbos, "batch-plain", false).await;
+    let reader = reader(&db).await;
+
+    let (partitioned, plain) = ("batch-partitioned-run", "batch-plain-run");
+    finish(
+        &workflow,
+        partitioned,
+        "p",
+        Some(QueueRequest {
+            partition_key: Some("pk"),
+            ..QueueRequest::new("batch-partitioned")
+        }),
+    )
+    .await;
+    finish(
+        &workflow,
+        plain,
+        "q",
+        Some(QueueRequest::new("batch-plain")),
+    )
+    .await;
+
+    reader
+        .rewind_workflows(
+            &[rewind(partitioned, 1), rewind(plain, 2)],
+            &SysRewindOptions::default(),
+            None,
+        )
+        .await
+        .expect("the batch was refused");
+
+    // The same ids, and only the steps from each workflow's own start step ran again.
+    assert_eq!(result_of(&dbos, partitioned).await, [1, 2, 2]);
+    assert_eq!(result_of(&dbos, plain).await, [1, 1, 2]);
+    assert_eq!(step_ids(&reader, partitioned).await, [0, 1, 2]);
+
+    // With no queue given, each kept its own queue and partition key.
+    let row_of = row(&reader, partitioned).await;
+    assert_eq!(row_of.queue_name.as_deref(), Some("batch-partitioned"));
+    assert_eq!(row_of.queue_partition_key.as_deref(), Some("pk"));
+    let row_of = row(&reader, plain).await;
+    assert_eq!(row_of.queue_name.as_deref(), Some("batch-plain"));
+    assert_eq!(row_of.queue_partition_key, None);
+
+    dbos.shutdown().await;
+}
+
 /// **A batch with an unfinished workflow is refused, naming it, and nothing changes** — not even
 /// for the finished workflow beside it.
 #[tokio::test]
@@ -1533,6 +1590,74 @@ async fn a_batch_with_a_missing_workflow_is_refused() {
     dbos.shutdown().await;
 }
 
+/// **Without overrides each workflow keeps its own version**, so one on a version nothing runs
+/// stays `ENQUEUED`; **with a version, a queue and a partition key given, all three apply to every
+/// workflow of the batch.**
+#[tokio::test]
+async fn a_batch_keeps_or_overrides_version_and_queue() {
+    let db = test_database().await;
+    let app = "batch-rewind-override-app";
+    let dbos = DBOS::new(config(app, &db));
+    let runs = Runs::default();
+    let workflow = three_steps(&dbos, &runs);
+    dbos.launch().await.expect("launch failed");
+    polled_queue(&dbos, "batch-override", true).await;
+    let reader = reader(&db).await;
+    let running_version = app_version(app);
+
+    let (elsewhere, here) = ("elsewhere", "here");
+    finish(&workflow, elsewhere, elsewhere, None).await;
+    finish(&workflow, here, here, None).await;
+    // Stamp one workflow with a version nothing runs, so it stays ENQUEUED.
+    sqlx::query(
+        "UPDATE dbos.workflow_status SET application_version = 'not-this-deployment' \
+         WHERE workflow_uuid = $1",
+    )
+    .bind(elsewhere)
+    .execute(&db.pool().await)
+    .await
+    .expect("seeding the version failed");
+
+    // Given no version, each keeps its own: only the other one runs again.
+    reader
+        .rewind_workflows(
+            &[rewind(elsewhere, 2), rewind(here, 2)],
+            &SysRewindOptions::default(),
+            None,
+        )
+        .await
+        .expect("the batch was refused");
+    assert_eq!(result_of(&dbos, here).await, [1, 1, 2]);
+    let parked = row(&reader, elsewhere).await;
+    assert_eq!(parked.app_version.as_deref(), Some("not-this-deployment"));
+    assert_eq!(parked.status, WorkflowStatus::Enqueued);
+    dbos.cancel(elsewhere).await.expect("cancel failed");
+
+    // A version and a queue given apply to every workflow of the batch.
+    reader
+        .rewind_workflows(
+            &[rewind(elsewhere, 2), rewind(here, 2)],
+            &SysRewindOptions {
+                application_version: Some(&running_version),
+                queue_name: Some("batch-override"),
+                queue_partition_key: Some("repair"),
+            },
+            None,
+        )
+        .await
+        .expect("the batch was refused");
+    assert_eq!(result_of(&dbos, elsewhere).await, [1, 1, 2]);
+    assert_eq!(result_of(&dbos, here).await, [1, 1, 3]);
+    for workflow_id in [elsewhere, here] {
+        let rerun = row(&reader, workflow_id).await;
+        assert_eq!(rerun.app_version.as_deref(), Some(running_version.as_str()));
+        assert_eq!(rerun.queue_name.as_deref(), Some("batch-override"));
+        assert_eq!(rerun.queue_partition_key.as_deref(), Some("repair"));
+    }
+
+    dbos.shutdown().await;
+}
+
 /// **An empty batch does nothing, a negative start step refuses the batch before anything
 /// changes, and a workflow listed twice is rewound once, from its first listing's step.**
 #[tokio::test]
@@ -1579,6 +1704,70 @@ async fn a_batch_validates_and_dedupes_its_inputs() {
         .await
         .expect("the batch was refused");
     assert_eq!(result_of(&dbos, id).await, [1, 2, 2]);
+
+    dbos.shutdown().await;
+}
+
+/// **A legacy row** — its outcome in `workflow_status.output` and `error`, and no queue recorded
+/// as an empty name — **is rewound onto the internal queue with both columns cleared.**
+#[tokio::test]
+async fn a_batch_rewinds_a_legacy_row() {
+    let db = test_database().await;
+    let dbos = DBOS::new(config("batch-rewind-legacy-app", &db));
+    let runs = Runs::default();
+    let workflow = three_steps(&dbos, &runs);
+    dbos.launch().await.expect("launch failed");
+    let reader = reader(&db).await;
+
+    let id = "legacy";
+    finish(&workflow, id, id, None).await;
+    sqlx::query(
+        "UPDATE dbos.workflow_status SET output = 'stale', error = 'stale', queue_name = '' \
+         WHERE workflow_uuid = $1",
+    )
+    .bind(id)
+    .execute(&db.pool().await)
+    .await
+    .expect("seeding the legacy row failed");
+
+    // Onto a version no executor runs, so the row stays as the rewind left it: the re-run's own
+    // outcome would clear both columns too.
+    reader
+        .rewind_workflows(
+            &[rewind(id, 0)],
+            &SysRewindOptions {
+                application_version: Some("not-this-deployment"),
+                ..SysRewindOptions::default()
+            },
+            None,
+        )
+        .await
+        .expect("the batch was refused");
+    let parked = row(&reader, id).await;
+    assert_eq!(parked.status, WorkflowStatus::Enqueued);
+    assert_eq!(parked.queue_name.as_deref(), Some(INTERNAL_QUEUE));
+    let legacy: (Option<String>, Option<String>) =
+        sqlx::query_as("SELECT output, error FROM dbos.workflow_status WHERE workflow_uuid = $1")
+            .bind(id)
+            .fetch_one(&db.pool().await)
+            .await
+            .expect("reading the legacy columns failed");
+    assert_eq!(legacy, (None, None), "a legacy column survived the rewind");
+
+    // Moved back onto this executor's version, it runs again from the beginning.
+    dbos.cancel(id).await.expect("cancel failed");
+    reader
+        .rewind_workflows(
+            &[rewind(id, 0)],
+            &SysRewindOptions {
+                application_version: Some(&app_version("batch-rewind-legacy-app")),
+                ..SysRewindOptions::default()
+            },
+            None,
+        )
+        .await
+        .expect("the batch was refused");
+    assert_eq!(result_of(&dbos, id).await, [2, 2, 2]);
 
     dbos.shutdown().await;
 }

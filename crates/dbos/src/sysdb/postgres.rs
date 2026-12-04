@@ -1097,6 +1097,112 @@ impl PostgresSystemDatabase {
         }
     }
 
+    /// One workflow's rewind, on the transaction of the batch it is part of, for a workflow read to
+    /// be in `status` and checked rewindable.
+    ///
+    /// Ends with the re-enqueue, guarded on `status`: [`Error::RewindInterrupted`] if the row has
+    /// moved since the read, which fails the batch and rolls back every workflow in it.
+    async fn rewind_workflow_on(
+        &self,
+        conn: &mut sqlx::PgConnection,
+        rewind: Rewind<'_>,
+        status: &WorkflowStatus,
+        options: &RewindOptions<'_>,
+    ) -> Result<(), Error> {
+        let Rewind {
+            workflow_id,
+            start_step,
+        } = rewind;
+        let tables = &self.tables;
+        let workflow_table = tables.workflow_status.as_str();
+        let events_table = tables.workflow_events.as_str();
+        let history_table = tables.workflow_events_history.as_str();
+        let streams_table = tables.streams.as_str();
+        let steps_table = tables.operation_outputs.as_str();
+        let notifications_table = tables.notifications.as_str();
+        let output_table = tables.workflow_output.as_str();
+
+        // Events first, while the history past the cut that both statements read is
+        // still there. A key published at or past the cut is deleted, then restored
+        // from its last value below the cut, if it had one. A key the discarded steps
+        // never published is left alone.
+        let published_past_cut = format!(
+            "SELECT key FROM {history_table} \
+             WHERE workflow_uuid = $1 AND function_id >= $2"
+        );
+        sqlx::query(AssertSqlSafe(format!(
+            "DELETE FROM {events_table} \
+             WHERE workflow_uuid = $1 AND key IN ({published_past_cut})"
+        )))
+        .bind(workflow_id)
+        .bind(start_step)
+        .execute(&mut *conn)
+        .await?;
+        sqlx::query(AssertSqlSafe(format!(
+            "INSERT INTO {events_table} (workflow_uuid, key, value, serialization) \
+             SELECT workflow_uuid, key, value, serialization FROM ( \
+               SELECT h.workflow_uuid, h.key, h.value, h.serialization, \
+                      row_number() OVER (PARTITION BY h.key \
+                                         ORDER BY h.function_id DESC) AS rn \
+               FROM {history_table} h \
+               WHERE h.workflow_uuid = $1 AND h.function_id < $2 \
+                 AND h.key IN ({published_past_cut}) \
+             ) latest WHERE rn = 1"
+        )))
+        .bind(workflow_id)
+        .bind(start_step)
+        .execute(&mut *conn)
+        .await?;
+
+        // Only the close — the pair `is_stream_closed` tests, which is what a reader
+        // ends on. Every other entry stays where a reader may already have found it,
+        // and the replay appends after it.
+        sqlx::query(AssertSqlSafe(format!(
+            "DELETE FROM {streams_table} \
+             WHERE workflow_uuid = $1 AND function_id >= $2 \
+               AND value = $3 AND serialization = $4"
+        )))
+        .bind(workflow_id)
+        .bind(start_step)
+        .bind(STREAM_CLOSED)
+        .bind(PORTABLE_JSON)
+        .execute(&mut *conn)
+        .await?;
+
+        for table in [steps_table, history_table] {
+            sqlx::query(AssertSqlSafe(format!(
+                "DELETE FROM {table} WHERE workflow_uuid = $1 AND function_id >= $2"
+            )))
+            .bind(workflow_id)
+            .bind(start_step)
+            .execute(&mut *conn)
+            .await?;
+        }
+
+        // A message consumed below the cut stays consumed, since its recv replays. One
+        // still unconsumed goes whenever it was sent, so the replayed recv cannot take
+        // a message meant for the run being discarded.
+        sqlx::query(AssertSqlSafe(format!(
+            "DELETE FROM {notifications_table} \
+             WHERE destination_uuid = $1 \
+               AND (consumed_by_function_id >= $2 OR consumed = FALSE)"
+        )))
+        .bind(workflow_id)
+        .bind(start_step)
+        .execute(&mut *conn)
+        .await?;
+
+        sqlx::query(AssertSqlSafe(format!(
+            "DELETE FROM {output_table} WHERE workflow_uuid = $1"
+        )))
+        .bind(workflow_id)
+        .execute(&mut *conn)
+        .await?;
+
+        tracing::debug!(workflow_id, start_step, "rewound workflow");
+        Ok(())
+    }
+
     /// Runs `work` as a durable step, on a transaction the step's checkpoint shares.
     ///
     /// The shape every system-database call needs when it must be atomic with the step recording
@@ -5590,7 +5696,6 @@ impl SystemDatabase for PostgresSystemDatabase {
             .collect();
         let workflow_ids: Vec<&str> = targets.iter().map(|target| target.workflow_id).collect();
         let (targets, workflow_ids) = (targets.as_slice(), workflow_ids.as_slice());
-        let tables = &self.tables;
         let workflow_table = self.tables.workflow_status.as_str();
         let started_at = Timestamp::now();
 
@@ -5600,13 +5705,6 @@ impl SystemDatabase for PostgresSystemDatabase {
                 step_names::REWIND_WORKFLOW,
                 started_at,
                 |mut tx| async move {
-                    let events_table = tables.workflow_events.as_str();
-                    let history_table = tables.workflow_events_history.as_str();
-                    let streams_table = tables.streams.as_str();
-                    let steps_table = tables.operation_outputs.as_str();
-                    let notifications_table = tables.notifications.as_str();
-                    let output_table = tables.workflow_output.as_str();
-
                     // Reached only with a caller, whose step is recorded all the same.
                     if targets.is_empty() {
                         return Ok((tx, ()));
@@ -5648,82 +5746,10 @@ impl SystemDatabase for PostgresSystemDatabase {
                         statuses.push(status);
                     }
 
-                    // Events first, while the history past the cut that both statements read is
-                    // still there. A key published at or past the cut is deleted, then restored
-                    // from its last value below the cut, if it had one. A key the discarded steps
-                    // never published is left alone.
-                    let published_past_cut = format!(
-                        "SELECT key FROM {history_table} \
-                         WHERE workflow_uuid = $1 AND function_id >= $2"
-                    );
-                    sqlx::query(AssertSqlSafe(format!(
-                        "DELETE FROM {events_table} \
-                         WHERE workflow_uuid = $1 AND key IN ({published_past_cut})"
-                    )))
-                    .bind(workflow_id)
-                    .bind(start_step)
-                    .execute(&mut *tx)
-                    .await?;
-                    sqlx::query(AssertSqlSafe(format!(
-                        "INSERT INTO {events_table} (workflow_uuid, key, value, serialization) \
-                         SELECT workflow_uuid, key, value, serialization FROM ( \
-                           SELECT h.workflow_uuid, h.key, h.value, h.serialization, \
-                                  row_number() OVER (PARTITION BY h.key \
-                                                     ORDER BY h.function_id DESC) AS rn \
-                           FROM {history_table} h \
-                           WHERE h.workflow_uuid = $1 AND h.function_id < $2 \
-                             AND h.key IN ({published_past_cut}) \
-                         ) latest WHERE rn = 1"
-                    )))
-                    .bind(workflow_id)
-                    .bind(start_step)
-                    .execute(&mut *tx)
-                    .await?;
-
-                    // Only the close — the pair `is_stream_closed` tests, which is what a reader
-                    // ends on. Every other entry stays where a reader may already have found it,
-                    // and the replay appends after it.
-                    sqlx::query(AssertSqlSafe(format!(
-                        "DELETE FROM {streams_table} \
-                         WHERE workflow_uuid = $1 AND function_id >= $2 \
-                           AND value = $3 AND serialization = $4"
-                    )))
-                    .bind(workflow_id)
-                    .bind(start_step)
-                    .bind(STREAM_CLOSED)
-                    .bind(PORTABLE_JSON)
-                    .execute(&mut *tx)
-                    .await?;
-
-                    for table in [steps_table, history_table] {
-                        sqlx::query(AssertSqlSafe(format!(
-                            "DELETE FROM {table} WHERE workflow_uuid = $1 AND function_id >= $2"
-                        )))
-                        .bind(workflow_id)
-                        .bind(start_step)
-                        .execute(&mut *tx)
-                        .await?;
+                    for (target, status) in targets.iter().zip(&statuses) {
+                        self.rewind_workflow_on(&mut tx, *target, status, options)
+                            .await?;
                     }
-
-                    // A message consumed below the cut stays consumed, since its recv replays. One
-                    // still unconsumed goes whenever it was sent, so the replayed recv cannot take
-                    // a message meant for the run being discarded.
-                    sqlx::query(AssertSqlSafe(format!(
-                        "DELETE FROM {notifications_table} \
-                         WHERE destination_uuid = $1 \
-                           AND (consumed_by_function_id >= $2 OR consumed = FALSE)"
-                    )))
-                    .bind(workflow_id)
-                    .bind(start_step)
-                    .execute(&mut *tx)
-                    .await?;
-
-                    sqlx::query(AssertSqlSafe(format!(
-                        "DELETE FROM {output_table} WHERE workflow_uuid = $1"
-                    )))
-                    .bind(workflow_id)
-                    .execute(&mut *tx)
-                    .await?;
 
                     // Guarded on the status read above: if anything moved the row since, the
                     // rewind would be re-enqueuing a workflow in a state it never checked. The
@@ -5757,8 +5783,6 @@ impl SystemDatabase for PostgresSystemDatabase {
                             status: status.as_str().to_owned(),
                         });
                     }
-
-                    tracing::debug!(workflow_id, start_step, "rewound workflow");
                     Ok((tx, ()))
                 },
             )
