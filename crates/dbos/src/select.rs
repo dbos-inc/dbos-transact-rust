@@ -317,14 +317,22 @@ pub async fn record_select<E: DurableError>(recording: Recording, winner: usize)
         .map_err(Error::lift)
 }
 
-/// Takes a control signal out of the winning branch's slot, if that is what it holds.
+/// Takes a control signal, or code that no longer matches the history, out of the winning
+/// branch's slot, if that is what it holds.
 ///
 /// **A control signal is not the race's decision.** A step that ends in a cancellation, an
-/// interruption or a database failure records nothing — [`step`](crate::step()) hands it back with
-/// the row untouched, so the workflow stays pending and is recovered — and the race it won has to
-/// do the same. Recording that branch as the winner would pin every recovery to a branch that never
-/// ran its body and never race the others again; and a control signal tends to arrive *fast*, one
-/// failed round trip ahead of any branch doing real work, so it would win exactly when it matters.
+/// interruption or a transient database failure records nothing — [`step`](crate::step()) hands
+/// it back with the row untouched, so the workflow stays pending and is recovered — and the race
+/// it won has to do the same. Recording that branch as the
+/// winner would pin every recovery to a branch that never ran its body and never race the others
+/// again; and a control signal tends to arrive *fast*, one failed round trip ahead of any branch
+/// doing real work, so it would win exactly when it matters.
+///
+/// **Nor is code that no longer matches the history.** A branch that meets an unexpected step
+/// recorded nothing either, and handing it to the arm would let a workflow that has diverged carry
+/// on past the race. It is returned as it is, and the workflow ends `ERROR` with it. Only this
+/// workflow's own, though: an awaited child that diverged ended with that as its outcome, which the
+/// await recorded, so it is the branch's answer and goes to the arm like any other.
 ///
 /// An application error is different and is left where it is: the branch recorded it under its own
 /// id, so recording it as the winner is a faithful account and a replay reproduces it.
@@ -332,7 +340,14 @@ pub async fn record_select<E: DurableError>(recording: Recording, winner: usize)
 /// Answers `None` where the slot holds anything else, leaving it in place for the arm.
 pub fn control_error<T, E>(slot: &mut Option<Result<T, E>>) -> Option<Error<E>> {
     match slot {
-        Some(Err(failure)) if failure.control().is_some() => slot.take().and_then(Result::err),
+        Some(Err(failure))
+            if failure.control().is_some()
+                || crate::context::Ctx::with_current(|ctx| {
+                    ctx.is_some_and(|ctx| failure.is_nondeterminism_error_from(ctx.workflow_id()))
+                }) =>
+        {
+            slot.take().and_then(Result::err)
+        }
         _ => None,
     }
 }
@@ -919,6 +934,36 @@ mod tests {
         .await;
 
         assert!(answer.unwrap(), "the branch that finished first succeeded");
+
+        dbos.shutdown().await;
+    }
+
+    /// **Only this workflow's own nondeterminism is held back from the arm.** An awaited child
+    /// that diverged ended with that as its recorded outcome, so it is the branch's answer.
+    #[tokio::test]
+    async fn only_the_workflows_own_nondeterminism_is_held_back() {
+        let id = format!("wf-own-divergence-{}", uuid::Uuid::new_v4());
+        let (dbos, _db) = workflow(&id).await;
+        let diverged = |workflow_id: &str| -> crate::Result<()> {
+            Err(Error::SystemDatabase(crate::sysdb::Error::UnexpectedStep {
+                workflow_id: workflow_id.to_owned(),
+                step_id: 0,
+                expected: "a step".to_owned(),
+                recorded: "another step".to_owned(),
+            }))
+        };
+
+        let (own, childs) = Ctx::scope(ctx(&dbos, &id), async {
+            let mut own = Some(diverged(&id));
+            let mut childs = Some(diverged("a-child"));
+            (control_error(&mut own), control_error(&mut childs))
+        })
+        .await;
+        assert!(own.is_some(), "this workflow's own divergence is held back");
+        assert!(
+            childs.is_none(),
+            "a child's recorded divergence goes to the arm"
+        );
 
         dbos.shutdown().await;
     }

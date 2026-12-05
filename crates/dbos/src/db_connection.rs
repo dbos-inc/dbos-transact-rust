@@ -116,7 +116,7 @@ impl DbConnection {
             },
         })
         .await
-        .map_err(Error::SystemDatabase)?;
+        .map_err(Error::from_sysdb)?;
 
         Ok(ApplicationConnection {
             postgres: PostgresAccess::of(&sysdb),
@@ -172,7 +172,7 @@ impl DbConnection {
             },
         })
         .await
-        .map_err(Error::SystemDatabase)?;
+        .map_err(Error::from_sysdb)?;
 
         tracing::info!(
             app_name = config.app_name.as_deref().unwrap_or("<none>"),

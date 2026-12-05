@@ -406,7 +406,7 @@ async fn a_foreign_error_is_converted_at_the_boundary() {
     dbos.shutdown().await;
 }
 
-/// A database failure leaves the workflow `PENDING` instead of recording it as failed.
+/// A transient database failure leaves the workflow `PENDING` instead of recording it as failed.
 ///
 /// The blip case: a connection drops while the engine checkpoints, the error propagates out
 /// through the workflow body, and the workflow had not failed — the database had. Recording ERROR
@@ -447,6 +447,50 @@ async fn a_database_failure_is_not_the_workflows_outcome() {
         "nothing terminal was written: {:?}",
         rows[0].error
     );
+
+    dbos.shutdown().await;
+}
+
+/// **Code that no longer matches the workflow's history is the workflow's outcome**: a workflow
+/// that returns it ends `ERROR`, since every recovery under the same code would fail the same way.
+#[dbos_test_support::test]
+async fn nondeterminism_ends_the_workflow() {
+    async fn diverges(_: ()) -> dbos::Result<()> {
+        Err(Error::SystemDatabase(SysdbError::StepNondeterminism {
+            workflow_id: "diverged".to_owned(),
+            step_id: 0,
+        }))
+    }
+
+    let db = test_database().await;
+    let dbos = DBOS::new(config("diverged-app", &db));
+    let diverges = dbos.register_workflow("diverges", diverges).unwrap();
+    dbos.launch().await.expect("launch failed");
+
+    let err = diverges
+        .run_with(
+            (),
+            RunOptions {
+                workflow_id: Some("diverged"),
+                ..RunOptions::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            err,
+            Error::SystemDatabase(SysdbError::StepNondeterminism { .. })
+        ),
+        "{err}"
+    );
+    let row = reader(&db)
+        .await
+        .get_workflow("diverged")
+        .await
+        .expect("read failed")
+        .expect("the workflow exists");
+    assert_eq!(row.status, WorkflowStatus::Error);
 
     dbos.shutdown().await;
 }

@@ -230,7 +230,7 @@ where
                         .await
                 }
             }
-            .map_err(Error::from_execution)
+            .map_err(Error::from_sysdb)
             .map_err(Error::lift)
         },
     )
@@ -821,10 +821,11 @@ impl ReadOf {
     /// A workflow's read also watches its own workflow, and stops if that is cancelled: the wait
     /// takes no step of its own, so nothing else would notice until the stream moved.
     ///
-    /// **A refusal that is an answer is recorded** as the step's error — a stream whose workflow
-    /// does not exist — so a workflow that catches it replays the same branch, rather than reading
-    /// live once the workflow has been created. A failure of the database is not: the read ran into
-    /// it rather than learning anything, and a replay reads again.
+    /// **A failure that is an answer is recorded** as the step's error — a stream whose workflow
+    /// does not exist, a permanent failure of the database, a value this build cannot read — so a
+    /// workflow that catches it replays the same branch, rather than reading live once the workflow
+    /// has been created or the database has been fixed. A connection loss or a conflict is not: the
+    /// read ran into it rather than learning anything, and a replay reads again.
     async fn await_values(
         &self,
         db_conn: &DbConnection,
@@ -861,7 +862,7 @@ impl ReadOf {
         };
         match awaited {
             Err(refused) if refused.should_record() => {
-                let refused = Error::SystemDatabase(refused);
+                let refused = Error::from_sysdb(refused);
                 let encoding = db_conn.serializer().encoding();
                 let encoded = encode(&refused, &encoding, "stream read refusal")?;
                 record(
@@ -875,7 +876,7 @@ impl ReadOf {
                 .await?;
                 Err(refused)
             }
-            awaited => awaited.map_err(Error::from_execution),
+            awaited => awaited.map_err(Error::from_sysdb),
         }
     }
 
@@ -1037,5 +1038,5 @@ async fn record(
             owner_xid,
         )
         .await
-        .map_err(Error::from_execution)
+        .map_err(Error::from_sysdb)
 }

@@ -109,7 +109,7 @@ where
                     owner_xid,
                 )
                 .await
-                .map_err(Error::from_execution)?;
+                .map_err(Error::from_sysdb)?;
             Ok(())
         },
     )
@@ -343,7 +343,7 @@ impl DbConnection {
             .sysdb()
             .get_event(workflow_id, key, timeout, caller)
             .await
-            .map_err(Error::from_execution)?
+            .map_err(Error::from_sysdb)?
         {
             None => Ok(None),
             Some(found) => decode_tagged(

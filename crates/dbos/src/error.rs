@@ -16,10 +16,9 @@
 //!
 //! The price is paid inside this crate rather than by its users: the blanket impl is why
 //! [`Error::SystemDatabase`] cannot also be a `#[from]` — that pair *does* overlap, at
-//! `Error<sysdb::Error>` — so engine code names the conversion: `.map_err(Error::from_execution)?`
-//! for a call a workflow's own execution makes, so a cancellation reaches it as
-//! [`Error::WorkflowCancelled`], and `.map_err(Error::SystemDatabase)?` for one that can't be
-//! cancelled.
+//! `Error<sysdb::Error>` — so engine code names the conversion, `.map_err(Error::from_sysdb)?`,
+//! one function for every call. [`Error::SystemDatabase`] is built directly only to make a
+//! particular system-database variant, never to convert a result.
 
 use crate::registry::QualifiedWorkflowName;
 use crate::serialization::{PayloadEncoding, decode_error, encode_error};
@@ -581,32 +580,30 @@ pub(crate) fn refusal_detail(field: &str, detail: &str) -> String {
 }
 
 impl<E> Error<E> {
-    /// A system-database failure, in the engine's terms.
+    /// A system-database failure, in the engine's terms: the one conversion from
+    /// [`sysdb::Error`](crate::sysdb::Error), used by every call that hands one to its caller.
     ///
-    /// An unknown tag on a checkpoint the system database read back through this process's
-    /// serializer is [`UnknownSerialization`](Self::UnknownSerialization), exactly as it is on any
-    /// other checkpoint, so a caller matching on it sees one variant and a workflow that hits it
-    /// fails the same way wherever the row was. Everything else goes through
-    /// [`from_execution`](Self::from_execution).
+    /// Two variants have engine-level counterparts and are lifted to them, so a caller matches one
+    /// variant whichever layer noticed the condition:
+    ///
+    /// - cancellation is [`WorkflowCancelled`](Self::WorkflowCancelled), so code in a workflow
+    ///   can't mistake it for the [`SystemDatabase`](Self::SystemDatabase) failures it would
+    ///   otherwise sit among;
+    /// - an unknown tag on a checkpoint read back through this process's serializer is
+    ///   [`UnknownSerialization`](Self::UnknownSerialization), exactly as it is on any other
+    ///   checkpoint, so a workflow that hits it fails the same way wherever the row was.
+    ///
+    /// Everything else stays [`SystemDatabase`](Self::SystemDatabase).
+    ///
+    /// Not a [`From`] impl: `From<E> for Error<E>` already converts an application error, and
+    /// would overlap with it when `E` is [`sysdb::Error`](crate::sysdb::Error).
     pub(crate) fn from_sysdb(error: crate::sysdb::Error) -> Self {
-        match error {
-            crate::sysdb::Error::UnknownSerialization { name } => {
-                Error::UnknownSerialization { name }
-            }
-            other => Self::from_execution(other),
-        }
-    }
-
-    /// A system-database failure met by a workflow's own execution.
-    ///
-    /// Cancellation is [`WorkflowCancelled`](Self::WorkflowCancelled), so code in a workflow matches
-    /// one variant whichever call noticed the cancel, and can't mistake it for the
-    /// [`SystemDatabase`](Self::SystemDatabase) failures it would otherwise sit among. Everything
-    /// else stays [`SystemDatabase`](Self::SystemDatabase).
-    pub(crate) fn from_execution(error: crate::sysdb::Error) -> Self {
         match error {
             crate::sysdb::Error::WorkflowCancelled { workflow_id } => {
                 Error::WorkflowCancelled { workflow_id }
+            }
+            crate::sysdb::Error::UnknownSerialization { name } => {
+                Error::UnknownSerialization { name }
             }
             other => Error::SystemDatabase(other),
         }
@@ -781,6 +778,40 @@ impl<E> Error<E> {
         }
     }
 
+    /// Whether this is code that no longer matches a workflow's history: a recovery reaching a
+    /// different step than the one recorded, or an execution recording a step twice.
+    ///
+    /// Not a control signal — a workflow that returns it ends `ERROR` — but not a call's answer
+    /// either, so the step it arose at does not record it. Another workflow's, read back from its
+    /// recorded outcome, is that workflow's outcome, and the caller's answer like any other.
+    pub(crate) fn is_nondeterminism_error(&self) -> bool {
+        matches!(
+            self,
+            Error::SystemDatabase(
+                crate::sysdb::Error::UnexpectedStep { .. }
+                    | crate::sysdb::Error::StepNondeterminism { .. }
+            )
+        )
+    }
+
+    /// Whether this is [nondeterminism](Self::is_nondeterminism_error) in `workflow_id`'s own code,
+    /// rather than another workflow's read back from its recorded outcome.
+    pub(crate) fn is_nondeterminism_error_from(&self, workflow_id: &str) -> bool {
+        match self {
+            Error::SystemDatabase(
+                crate::sysdb::Error::UnexpectedStep {
+                    workflow_id: diverged,
+                    ..
+                }
+                | crate::sysdb::Error::StepNondeterminism {
+                    workflow_id: diverged,
+                    ..
+                },
+            ) => diverged == workflow_id,
+            _ => false,
+        }
+    }
+
     /// The control signal this failure is, if it is one.
     ///
     /// A control error is not the workflow's *outcome*: a cancelled workflow recorded as having
@@ -798,21 +829,26 @@ impl<E> Error<E> {
             Error::Interrupted { workflow_id } => Some(Error::Interrupted {
                 workflow_id: workflow_id.clone(),
             }),
-            // Every system-database failure but a typed refusal. A database failure is a failure
-            // of the engine's substrate; it is never a statement about what the workflow
-            // computed, so recording it as that workflow's outcome asserts something false. A
-            // transient blip while the engine checkpoints would otherwise permanently fail a
-            // workflow that had not failed — and the row is the only copy of that fact.
+            // Code that no longer matches the workflow's history: a recovery reached a different
+            // step than the one recorded, or this execution recorded a step twice. Never recorded
+            // at the step it arose at, since it is not that call's answer, but the workflow's
+            // outcome: every recovery under the same code would fail the same way. The workflow
+            // ends `ERROR`, as `PatchNondeterminism` ends it, and a rewind or a fork runs it
+            // again. A child's, read back from its outcome, is a recorded answer and ends the
+            // workflow that returns it `ERROR` too.
+            _ if self.is_nondeterminism_error() => None,
+            // Every other system-database failure a step does not record: a connection loss or a
+            // conflict, and the signals about the execution, which are the workflow's cancellation
+            // and its loss of ownership. A transient blip says nothing about what the workflow
+            // computed, and recording it as the outcome would permanently fail a workflow that had
+            // not failed. Recovery runs it again instead.
             //
-            // A deterministic one — `UnexpectedStep`, `Malformed` — retries rather than failing
-            // fast. That is the deliberate trade: `MAX_RECOVERY_ATTEMPTS` bounds it and parks the
-            // workflow, where recording ERROR would have discarded work a fixed deployment could
-            // still have finished.
-            //
-            // A typed refusal — "already exists", "no such workflow" — is the opposite case: an
-            // answer the call gave, which its step records and every replay gives back. Waiting
-            // for a later recovery cannot change it, so a workflow that returns one has failed
-            // with it, as it would with any step's error.
+            // What a step records — a typed refusal, a permanent backend failure, a value this
+            // build cannot read — is the opposite case: an answer the call gave, which every
+            // replay gives back, so a workflow that returns one has failed with it, as it would
+            // with any step's error. The same kind of failure from the record itself ends the
+            // workflow the same way: nothing recorded it at the step, but the workflow's outcome
+            // is final, so no replay will ask.
             Error::SystemDatabase(error) if !error.should_record() => {
                 Some(Error::SystemDatabase(error.clone()))
             }
@@ -1030,7 +1066,7 @@ mod tests {
             workflow_id: "wf-1".to_owned(),
         };
         assert!(matches!(
-            Error::<CardDeclined>::from_execution(cancelled.clone()),
+            Error::<CardDeclined>::from_sysdb(cancelled.clone()),
             Error::WorkflowCancelled { workflow_id } if workflow_id == "wf-1"
         ));
         assert!(matches!(
@@ -1042,7 +1078,7 @@ mod tests {
             workflow_id: "wf-1".to_owned(),
         };
         assert!(matches!(
-            Error::<CardDeclined>::from_execution(conflict),
+            Error::<CardDeclined>::from_sysdb(conflict),
             Error::SystemDatabase(crate::sysdb::Error::WorkflowConflict { .. })
         ));
     }
@@ -1061,31 +1097,64 @@ mod tests {
         );
     }
 
+    /// What a step records is the call's answer, so a workflow returning it has failed with it,
+    /// as it has with code that no longer matches its history; a transient failure or a signal
+    /// about the execution leaves the workflow for recovery.
     #[test]
-    fn a_typed_refusal_is_an_outcome_and_database_trouble_a_signal() {
-        let refused: Error = Error::SystemDatabase(crate::sysdb::Error::AlreadyRegistered {
-            kind: "Schedule".into(),
-            name: "nightly".to_owned(),
-        });
-        assert!(
-            refused.control().is_none(),
-            "a refusal is the call's answer, so a workflow returning it has failed"
-        );
-
-        let signals: [crate::sysdb::Error; 4] = [
+    fn a_recorded_failure_is_an_outcome_and_an_unrecorded_one_a_signal() {
+        let permanent = || {
             crate::sysdb::Error::Backend(crate::sysdb::BackendError {
-                message: "relation does not exist".to_owned(),
-                sqlstate: Some("42P01".to_owned()),
+                message: "duplicate key value violates unique constraint".to_owned(),
+                sqlstate: Some("23505".to_owned()),
                 kind: crate::sysdb::BackendErrorKind::Permanent,
-            }),
-            crate::sysdb::Error::WorkflowCancelled {
-                workflow_id: "wf-1".to_owned(),
+            })
+        };
+        let outcomes = [
+            crate::sysdb::Error::AlreadyRegistered {
+                kind: "Schedule".into(),
+                name: "nightly".to_owned(),
+            },
+            permanent(),
+            crate::sysdb::Error::Malformed("unreadable".to_owned()),
+            crate::sysdb::Error::UnknownSerialization {
+                name: "pickle".to_owned(),
             },
             crate::sysdb::Error::StepNondeterminism {
                 workflow_id: "wf-1".to_owned(),
                 step_id: 0,
             },
-            crate::sysdb::Error::Malformed("unreadable".to_owned()),
+            crate::sysdb::Error::UnexpectedStep {
+                workflow_id: "wf-1".to_owned(),
+                step_id: 0,
+                expected: "a".to_owned(),
+                recorded: "b".to_owned(),
+            },
+        ];
+        for outcome in outcomes {
+            let error: Error = Error::SystemDatabase(outcome);
+            assert!(error.control().is_none(), "{error} is an outcome");
+        }
+        // As `from_sysdb` hands an unreadable tag to the caller.
+        assert!(
+            Error::<EngineOnly>::from_sysdb(crate::sysdb::Error::UnknownSerialization {
+                name: "pickle".to_owned(),
+            })
+            .control()
+            .is_none()
+        );
+
+        let signals = [
+            crate::sysdb::Error::Backend(crate::sysdb::BackendError {
+                message: "connection reset".to_owned(),
+                sqlstate: None,
+                kind: crate::sysdb::BackendErrorKind::Connection,
+            }),
+            crate::sysdb::Error::WorkflowCancelled {
+                workflow_id: "wf-1".to_owned(),
+            },
+            crate::sysdb::Error::WorkflowConflict {
+                workflow_id: "wf-1".to_owned(),
+            },
         ];
         for signal in signals {
             let error: Error = Error::SystemDatabase(signal);

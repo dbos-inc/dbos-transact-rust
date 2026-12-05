@@ -9,9 +9,9 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use dbos::sysdb::SystemDatabase;
 use dbos::sysdb::postgres::{PostgresSystemDatabase, Settings};
 use dbos::sysdb::types::{WorkflowFilter, WorkflowStatus};
+use dbos::sysdb::{self, SystemDatabase};
 use dbos::{
     Children, Client, ClientConfig, Config, DBOS, EngineOnly, Error, Fork, ForkOptions,
     ListWorkflowStepsOptions, QueueRequest, ResumeOptions, StartOptions,
@@ -841,6 +841,153 @@ async fn forking_from_a_chosen_step_replays_the_steps_below_it() {
             .collect::<Vec<_>>(),
         ["one", "two", "three"],
     );
+
+    dbos.shutdown().await;
+}
+
+/// **A management call that fails permanently inside a workflow is recorded as its step's
+/// outcome**, so a replay gives the failure back rather than making the call again once its cause
+/// is gone, and a workflow that returns the failure ends `ERROR` rather than waiting for recovery.
+///
+/// The failure is a check constraint the cancel breaks: SQLSTATE 23514, which no retry clears.
+/// Outside a workflow the same cancel fails the same way.
+///
+/// The constraint and the workflow it guards are named for this run alone, so a constraint left
+/// behind by a failed assertion holds no other test's rows, on this lease or a later one.
+#[tokio::test]
+async fn a_permanent_failure_of_a_management_call_is_recorded_and_replayed() {
+    let db = test_database().await;
+    let dbos = DBOS::new(config("permanent-failure-app", &db));
+    let run = uuid::Uuid::new_v4().simple().to_string();
+    let victim = format!("victim-{run}");
+    let constraint = format!("victim_stays_{run}");
+    let parked = dbos
+        .register_workflow("parked", |()| async { Ok::<u32, Error>(0) })
+        .unwrap();
+    let canceller = dbos
+        .register_workflow("canceller", |victim: String| async move {
+            let cancelled = dbos::cancel_workflow::<EngineOnly>(&victim).await;
+            Ok::<String, Error>(match cancelled {
+                Ok(()) => "cancelled".to_owned(),
+                Err(error) => format!("refused: {error}"),
+            })
+        })
+        .unwrap();
+    let propagator = dbos
+        .register_workflow("propagator", |victim: String| async move {
+            dbos::cancel_workflow::<EngineOnly>(&victim).await?;
+            Ok::<(), Error>(())
+        })
+        .unwrap();
+    dbos.launch().await.expect("launch failed");
+
+    parked
+        .start_with(
+            (),
+            StartOptions {
+                workflow_id: Some(&victim),
+                queue: Some(QueueRequest::new("a-queue-with-no-row")),
+                ..StartOptions::default()
+            },
+        )
+        .await
+        .expect("enqueue failed");
+    let mut admin = db.admin_connection().await;
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "ALTER TABLE dbos.workflow_status ADD CONSTRAINT {constraint} CHECK \
+         (workflow_uuid <> '{victim}' OR status <> 'CANCELLED') NOT VALID"
+    )))
+    .execute(&mut admin)
+    .await
+    .unwrap();
+
+    let refused = canceller
+        .run_with(
+            victim.clone(),
+            dbos::RunOptions {
+                workflow_id: Some("the-canceller"),
+                ..dbos::RunOptions::default()
+            },
+        )
+        .await
+        .expect("the canceller failed");
+    assert!(
+        refused.starts_with("refused: ") && refused.contains("23514"),
+        "{refused}"
+    );
+    let steps = dbos
+        .list_workflow_steps("the-canceller")
+        .await
+        .expect("listing failed");
+    assert!(
+        steps.first().is_some_and(|step| step.error.is_some()),
+        "the failure is recorded: {steps:?}"
+    );
+
+    let outside = dbos.cancel(&victim).await;
+    assert!(
+        matches!(
+            &outside,
+            Err(Error::SystemDatabase(sysdb::Error::Backend(sysdb::BackendError {
+                sqlstate: Some(sqlstate),
+                kind: sysdb::BackendErrorKind::Permanent,
+                ..
+            }))) if sqlstate == "23514"
+        ),
+        "outside a workflow: {outside:?}"
+    );
+
+    // Returned, it is the workflow's outcome: no recovery could change the recorded answer.
+    let returned = propagator
+        .run_with(
+            victim.clone(),
+            dbos::RunOptions {
+                workflow_id: Some("the-propagator"),
+                ..dbos::RunOptions::default()
+            },
+        )
+        .await;
+    assert!(
+        matches!(
+            &returned,
+            Err(Error::SystemDatabase(sysdb::Error::Backend(sysdb::BackendError {
+                sqlstate: Some(sqlstate),
+                kind: sysdb::BackendErrorKind::Permanent,
+                ..
+            }))) if sqlstate == "23514"
+        ),
+        "{returned:?}"
+    );
+    let row = reader(&db)
+        .await
+        .get_workflow("the-propagator")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.status, WorkflowStatus::Error);
+
+    // With the cause gone, a replay still gives back the recorded failure and cancels nothing.
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "ALTER TABLE dbos.workflow_status DROP CONSTRAINT {constraint}"
+    )))
+    .execute(&mut admin)
+    .await
+    .unwrap();
+    let replayed = dbos
+        .fork::<String, EngineOnly>("the-canceller", 1)
+        .await
+        .expect("fork failed")
+        .result()
+        .await
+        .expect("the fork failed");
+    assert_eq!(replayed, refused);
+    let victim = reader(&db)
+        .await
+        .get_workflow(&victim)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(victim.status, WorkflowStatus::Enqueued);
 
     dbos.shutdown().await;
 }

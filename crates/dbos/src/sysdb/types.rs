@@ -3000,7 +3000,18 @@ pub struct GetEventCaller<'a> {
 /// with nothing pointing at it. The alternative — the caller writing the record itself, on the
 /// next round trip — leaves a window in which a crash, or merely a dropped future, produces
 /// exactly that: a workflow nothing started.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+///
+/// **A failed start is recorded too**, at the same step, so a replay gets the same error rather
+/// than trying the start again. That is any failure of the start's own work that asking again
+/// would not change: a refusal that depends on another workflow's row, which may be gone by the
+/// replay ([`QueueDeduplicated`](Error::QueueDeduplicated) unless
+/// [`deduplication_joins`](Self::deduplication_joins), [`ConflictingWorkflow`](Error::ConflictingWorkflow)
+/// and [`WorkflowIdInUse`](Error::WorkflowIdInUse)), a permanent database failure, or a row this
+/// build cannot read. Arguments refused before the work, and failures of the parent's owner check,
+/// of its record of the child or of the commit, are not recorded. The record goes in on its own,
+/// since the failed transaction wrote nothing, and its error is encoded by [`codec`](Self::codec)
+/// under [`CHILD_START_FAILED`].
+#[derive(Debug, Clone, Copy)]
 pub struct InitWorkflowCaller<'a> {
     /// The workflow doing the starting: the record is written against it, and the child's row
     /// points back at it.
@@ -3017,6 +3028,93 @@ pub struct InitWorkflowCaller<'a> {
     /// The token the parent's execution owns it by. The child is created, and the start
     /// recorded, only while the parent is still that execution's: a stale parent starts nothing.
     pub owner_xid: &'a str,
+    /// Encodes a failed start's error for the parent's record, as a step's error is encoded.
+    pub codec: &'a dyn StepCodec,
+    /// Whether the caller answers [`QueueDeduplicated`](Error::QueueDeduplicated) by joining the
+    /// key's holder, so the refusal is not the start's answer and is not recorded. The caller
+    /// records the holder it joined instead.
+    ///
+    /// The engine's starts set it in one place, from the duplication policy, where the join is
+    /// made; whatever a start passes is overwritten there.
+    pub deduplication_joins: bool,
+}
+
+impl InitWorkflowCaller<'_> {
+    /// Whether `error`, which the start's own work returned, is recorded at the parent's step as
+    /// the start's answer, so a replay gets the same error rather than trying the start again.
+    ///
+    /// What [`should_record`](Error::should_record) says, as for any step, but for a
+    /// [`QueueDeduplicated`](Error::QueueDeduplicated) the caller answers by joining the key's
+    /// holder (see [`deduplication_joins`](Self::deduplication_joins)).
+    ///
+    /// The refusals are why it matters most: each depends on another workflow's row, which can be
+    /// gone by the time of a replay, and the replay would then start the child and take the other
+    /// branch from the one the parent took after the error.
+    ///
+    /// - [`QueueDeduplicated`](Error::QueueDeduplicated): the key is held only while its holder
+    ///   waits, so once the holder finishes the same start would go ahead.
+    /// - [`ConflictingWorkflow`](Error::ConflictingWorkflow): the chosen child id names a workflow
+    ///   of another function, class or config, and once that row is deleted the same start would
+    ///   go ahead.
+    /// - [`WorkflowIdInUse`](Error::WorkflowIdInUse): the start refused an id that was taken, and
+    ///   once that row is deleted the same start would go ahead.
+    ///
+    /// Only the start's own work is asked about. Its arguments are checked before the work, and a
+    /// replay refuses them the same, so [`InvalidInput`](Error::InvalidInput) never reaches here. A
+    /// failure of the parent's checkpoint around the work, its owner check, the record of the child
+    /// or the commit, has no checkpoint to record and never reaches here either.
+    pub(crate) fn records(&self, error: &Error) -> bool {
+        error.should_record()
+            && !(self.deduplication_joins && matches!(error, Error::QueueDeduplicated { .. }))
+    }
+
+    /// The parent's step, as a [`StepCaller`] for the record of a failed start.
+    pub(crate) fn step_caller(&self) -> StepCaller<'_> {
+        StepCaller {
+            workflow_id: self.parent_workflow_id,
+            step_id: self.step_id,
+            codec: self.codec,
+            owner_xid: self.owner_xid,
+        }
+    }
+}
+
+/// The key a failed child start's error is recorded under at the parent's step, as
+/// `{"ChildStartFailed": error}`.
+///
+/// **The record says what it is, because the step's name cannot.** A child start is recorded
+/// under the child workflow's bare name, which a plain step of the parent may share, so a replay
+/// that finds an error at that step tells a failed start from a plain step's failure by this key.
+/// No error type of this crate has a variant of this name, so no other recorded error, an object
+/// keyed by its variant, carries it.
+pub const CHILD_START_FAILED: &str = "ChildStartFailed";
+
+/// A failed child start's error, as the parent's step records it: under [`CHILD_START_FAILED`].
+pub(crate) struct ChildStartFailed<'a>(pub(crate) &'a Error);
+
+impl ChildStartFailed<'_> {
+    /// The error inside `value`, still to be read as an [`Error`], if `value` is the record of a
+    /// failed child start, and `None` if it is any other step's.
+    pub(crate) fn recorded_error(value: &serde_json::Value) -> Option<&serde_json::Value> {
+        let object = value.as_object().filter(|object| object.len() == 1)?;
+        object.get(CHILD_START_FAILED)
+    }
+}
+
+impl serde::Serialize for ChildStartFailed<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut map = serializer.serialize_map(Some(1))?;
+        map.serialize_entry(CHILD_START_FAILED, self.0)?;
+        map.end()
+    }
+}
+
+/// The error it holds, as the log of a record names it.
+impl fmt::Display for ChildStartFailed<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.fmt(f)
+    }
 }
 
 /// An encoded payload and the format it is encoded in.
@@ -3374,8 +3472,8 @@ impl RewindOptions<'_> {
 /// `DBOS.getResult`.
 ///
 /// **Renaming one breaks replay.** A replay compares each recorded name exactly, so a workflow
-/// recorded under the old name fails under the new one with [`Error::UnexpectedStep`] and is
-/// eventually parked: its step names must read the same in every release that may recover it.
+/// recorded under the old name fails under the new one with [`Error::UnexpectedStep`] and ends
+/// `ERROR`: its step names must read the same in every release that may recover it.
 ///
 /// **Public because a caller may legitimately need to name one** — filtering a step listing to the
 /// engine's own operations, or grouping by them — and retyping a string the engine already owns is

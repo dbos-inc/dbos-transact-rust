@@ -43,12 +43,27 @@ use crate::sysdb::Error;
 /// Where each point is in the code. A hook runs *at* the point, so what it can see is what is
 /// true there.
 pub mod points {
+    /// In `init_workflow`, inside its transaction, after the parent's owner check and **before**
+    /// the insert. Scope: the workflow id.
+    ///
+    /// Failing here fails the start's own work, which a child start records at its parent's step
+    /// when the failure is not transient.
+    pub const INIT_WORKFLOW: &str = "init_workflow";
+
     /// In `init_workflow`, **after** the transaction that inserts the workflow has committed, and
     /// before the call returns. Scope: the workflow id.
     ///
     /// Failing here with a retryable error loses the acknowledgement of a commit that landed: the
     /// retry presents the same creator token, finds its own row, and must not be refused.
     pub const INIT_WORKFLOW_COMMIT: &str = "init_workflow_commit";
+
+    /// In `send_message` and `send_messages`, inside the send's transaction, after the owner
+    /// check and the replay check and **before** the insert. Scope: each message's destination
+    /// id.
+    ///
+    /// Failing here fails the send's own work, which a send from a workflow records at its step
+    /// when the failure is not transient.
+    pub const SEND_MESSAGES: &str = "send_messages";
 
     /// In `enqueue_workflows`, inside the batch's transaction, **after** it has inserted its rows
     /// and **before** it commits. Scope: each workflow id of the batch. Failing here rolls the
@@ -67,15 +82,42 @@ pub mod points {
     /// again and must find it identical rather than call it nondeterminism.
     pub const STEP_COMMIT: &str = "step_commit";
 
-    /// In `rewind_workflows`, inside the batch's transaction, **after** the status read has passed
-    /// every workflow of the batch and **before** this workflow's statements run. Scope: the
-    /// workflow id, hit once per workflow, in id order.
+    /// In `record_workflow_outcome`, **after** the outcome is written and **before** its
+    /// transaction commits. Scope: the workflow id. Failing here rolls the outcome back, so the
+    /// workflow stays `PENDING`.
+    pub const WORKFLOW_OUTCOME: &str = "workflow_outcome";
+
+    /// In `check_step` and the step runners (`run_transactional_step`,
+    /// `run_single_statement_step`), **after** the step check and **before** anything else runs.
+    /// Scope: the calling workflow's id. Failing here stands in for the check failing.
+    pub const STEP_CHECK: &str = "step_check";
+
+    /// In the step runners, **after** the transaction that holds the work and its record has
+    /// committed, and before the call returns. Scope: the calling workflow's id. Failing here
+    /// stands in for a lost or ambiguous commit acknowledgement: the work and its record are in,
+    /// but the caller hears a failure.
+    pub const STEP_RUNNER_COMMIT: &str = "step_runner_commit";
+
+    /// In `await_first_workflow_id`, **before** each poll of the awaited set. Scope: each workflow
+    /// id awaited. Failing here stands in for the poll failing.
+    pub const AWAIT_FIRST_WORKFLOW: &str = "await_first_workflow";
+
+    /// In `write_stream`, inside its transaction, **after** the owner check and **before** the
+    /// write. Scope: the writing workflow's id. Failing here rolls the write back.
+    pub const WRITE_STREAM: &str = "write_stream";
+
+    /// In `await_workflow_result`, **before** each poll of the awaited workflow's row. Scope: the
+    /// awaited workflow's id. Failing here stands in for the poll failing.
+    pub const AWAIT_WORKFLOW_RESULT: &str = "await_workflow_result";
+
+    /// In `rewind_workflows`, inside the batch's transaction, **after** the status read has locked
+    /// and passed every workflow of the batch and **before** this workflow's statements run.
+    /// Scope: the workflow id, hit once per workflow, in id order.
     ///
-    /// The window a workflow's status can change in under the rewind: a hook that writes a later
-    /// workflow's status here makes that workflow's guarded re-enqueue miss, after the earlier
-    /// ones have been rewound inside the transaction. The read takes no locks, so a hook may write
-    /// any row of the batch that has not had its turn yet. The transaction is open and holds a
-    /// pool connection.
+    /// Failing here at a later workflow's turn fails the batch after the earlier ones have been
+    /// rewound inside the transaction. The transaction is open, holds a pool connection, and
+    /// holds every row of the batch `FOR NO KEY UPDATE`, so a hook must not write one from another
+    /// connection: it would wait on the rewind that is waiting on it.
     pub const REWIND_WORKFLOWS: &str = "rewind_workflows";
 
     /// In `start_queued_workflows`, **after** the claim has selected and locked the rows it will

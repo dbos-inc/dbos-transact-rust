@@ -23,7 +23,7 @@ use dbos::{
 };
 use sqlx::Row;
 
-use dbos_test_support::{Backend, TestDatabase, test_database};
+use dbos_test_support::{TestDatabase, test_database};
 
 /// Nothing legitimate takes this long, so a hang fails fast instead of holding CI.
 const DEADLINE: Duration = Duration::from_secs(60);
@@ -1590,21 +1590,18 @@ async fn a_batch_with_a_missing_workflow_is_refused() {
     dbos.shutdown().await;
 }
 
-/// **A batch is one transaction**: a workflow whose status changes after the batch read it fails
-/// the batch, and the rewind of the workflow before it is rolled back.
+/// **A batch is one transaction**: a failure at a later workflow's turn fails the batch, and the
+/// rewind of the workflow before it is rolled back.
 ///
-/// The status changes at the hook before the second workflow's turn, after the first workflow's
-/// rewind has run inside the transaction, as if the second were cancelled in between.
+/// The failure is injected at the hook before the second workflow's turn, after the first
+/// workflow's rewind has run inside the transaction. The batch read holds every row, so the hook
+/// cannot change the second's status from another connection, which would wait on the rewind; a
+/// concurrent rewind waits instead, as `a_rewind_waits_for_a_concurrent_one_and_is_refused` shows.
 #[tokio::test]
 async fn a_batch_is_one_transaction() {
-    use dbos::__test_hooks::{on, points};
+    use dbos::__test_hooks::{fail_once, on, points};
 
     let db = test_database().await;
-    if db.backend() == Backend::Cockroach {
-        // Under SERIALIZABLE the concurrent change is a serialization failure instead, and the
-        // retried batch reads the status it changed to.
-        return;
-    }
     let dbos = DBOS::new(config("batch-rewind-transaction-app", &db));
     let runs = Runs::default();
     let workflow = three_steps(&dbos, &runs);
@@ -1618,37 +1615,15 @@ async fn a_batch_is_one_transaction() {
     finish(&workflow, &first, "txn-first", None).await;
     finish(&workflow, &second, "txn-second", None).await;
 
-    // Each workflow's turn, in the order the batch takes them.
-    let turns: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
-    let first_hook = on(points::REWIND_WORKFLOWS, &first, {
-        let (first, turns) = (first.clone(), Arc::clone(&turns));
-        move || {
-            turns.lock().unwrap().push(first.clone());
-            async { Ok(()) }
-        }
-    });
-    let changed = Arc::new(AtomicBool::new(false));
-    let second_hook = on(points::REWIND_WORKFLOWS, &second, {
-        let (pool, second, changed) = (db.pool().await, second.clone(), Arc::clone(&changed));
-        let turns = Arc::clone(&turns);
-        move || {
-            turns.lock().unwrap().push(second.clone());
-            let (pool, second, changed) = (pool.clone(), second.clone(), Arc::clone(&changed));
-            async move {
-                if !changed.swap(true, Ordering::SeqCst) {
-                    sqlx::query(
-                        "UPDATE dbos.workflow_status SET status = 'CANCELLED' \
-                         WHERE workflow_uuid = $1",
-                    )
-                    .bind(&second)
-                    .execute(&pool)
-                    .await
-                    .expect("changing the status failed");
-                }
-                Ok(())
-            }
-        }
-    });
+    let first_hook = on(points::REWIND_WORKFLOWS, &first, || async { Ok(()) });
+    let injected = || {
+        dbos::sysdb::Error::Backend(dbos::sysdb::BackendError {
+            message: "injected at the second workflow's turn".to_owned(),
+            sqlstate: None,
+            kind: dbos::sysdb::BackendErrorKind::Permanent,
+        })
+    };
+    let second_hook = fail_once(points::REWIND_WORKFLOWS, &second, injected());
 
     let refused = reader
         .rewind_workflows(
@@ -1657,7 +1632,7 @@ async fn a_batch_is_one_transaction() {
             None,
         )
         .await
-        .expect_err("a batch whose workflow changed status was rewound");
+        .expect_err("a batch that failed part-way was rewound");
     assert_eq!(
         first_hook.fired(),
         1,
@@ -1669,29 +1644,14 @@ async fn a_batch_is_one_transaction() {
         "the second workflow's turn never came"
     );
     drop((first_hook, second_hook));
-    assert_eq!(
-        *turns.lock().unwrap(),
-        [first.clone(), second.clone()],
-        "the batch did not go in id order"
-    );
-    assert!(
-        matches!(
-            &refused,
-            dbos::sysdb::Error::RewindInterrupted { workflow_id, status }
-                if workflow_id == &second && status == "SUCCESS"
-        ),
-        "{refused:?}"
-    );
+    assert_eq!(refused, injected(), "{refused:?}");
 
     // The first workflow's rewind was rolled back with the rest.
     assert_eq!(row(&reader, &first).await.status, WorkflowStatus::Success);
     assert_eq!(step_ids(&reader, &first).await, [0, 1, 2]);
     assert_eq!(result_of(&dbos, &first).await, [1, 1, 1]);
     assert_eq!(runs.of("txn-first.b"), 1);
-    assert_eq!(
-        row(&reader, &second).await.status,
-        WorkflowStatus::Cancelled
-    );
+    assert_eq!(row(&reader, &second).await.status, WorkflowStatus::Success);
     assert_eq!(step_ids(&reader, &second).await, [0, 1, 2]);
 
     dbos.shutdown().await;

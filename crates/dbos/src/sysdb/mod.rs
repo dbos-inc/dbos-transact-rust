@@ -162,6 +162,13 @@ pub trait SystemDatabase: Send + Sync {
     /// Passing the caller closes both: the two rows commit together or neither does. `None` is a
     /// root start, which has no parent to record against.
     ///
+    /// **A failed start is recorded at the caller's step too**, in a write of its own after the
+    /// failed transaction rolls back, and returned: a replay reads it back rather than trying the
+    /// start again, which another workflow's row may since let through. Which failures, and the
+    /// refusal a caller that joins a key's holder keeps unrecorded, are [`InitWorkflowCaller`]'s
+    /// to say. A failure to record it comes back instead, as does a failure the caller does not
+    /// record.
+    ///
     /// This is the shape [`fork_workflows`](Self::fork_workflows) and the management calls already
     /// use — the checkpoint committing with the operation it records — reaching the one operation
     /// that creates a workflow.
@@ -794,12 +801,13 @@ pub trait SystemDatabase: Send + Sync {
     /// deadlocking each other.
     ///
     /// **One transaction, and every workflow is checked before any is touched.** The statuses are
-    /// read together, and the batch fails, writing nothing, on the first workflow in id order that
-    /// is missing — [`Error::NonExistentWorkflow`], naming that one — or that is `PENDING`,
-    /// `ENQUEUED`, `DELAYED`, `SUSPENDED` or a status this build does not know —
-    /// [`Error::WorkflowNotRewindable`]. A workflow whose status changes after that read fails the
-    /// batch with [`Error::RewindInterrupted`] when its turn comes, and every workflow rewound
-    /// before it is rolled back with it. In a batch that is not empty, or that has a `caller`, a
+    /// read together, locking each row in id order, and the batch fails, writing nothing, on the
+    /// first workflow in id order that is missing — [`Error::NonExistentWorkflow`], naming that one
+    /// — or that is `PENDING`, `ENQUEUED`, `DELAYED`, `SUSPENDED` or a status this build does not
+    /// know — [`Error::WorkflowNotRewindable`]. A workflow whose status changed after that read
+    /// would fail the batch with [`Error::RewindInterrupted`] when its turn came, and roll back
+    /// every workflow rewound before it, which the locks rule out in practice: a concurrent rewind
+    /// of a workflow in the batch waits for this one, then reads the status it left. In a batch that is not empty, or that has a `caller`, a
     /// negative start step or an empty string in [`RewindOptions`] is [`Error::InvalidInput`]
     /// before the database is asked anything.
     ///
@@ -837,7 +845,7 @@ pub trait SystemDatabase: Send + Sync {
         &self,
         message: &Message<'_>,
         serialization: Option<&str>,
-        caller: Option<(&str, i32)>,
+        caller: Option<StepCaller<'_>>,
         send_to_forks: bool,
         owner: Option<WorkflowOwner<'_>>,
     ) -> Result<(), Error>;
@@ -848,7 +856,8 @@ pub trait SystemDatabase: Send + Sync {
     /// included — see [`send_message`](Self::send_message) for why the name is the method rather
     /// than the count.
     ///
-    /// `caller` is the sending workflow and the step id to record against.
+    /// `caller` is the sending workflow and the step to record against, with the codec a failure
+    /// is recorded in.
     ///
     /// **Two independent kinds of idempotency, for two different callers.** `caller` makes a
     /// whole batch idempotent for a *workflow*: a replay finds the step recorded and sends
@@ -863,11 +872,19 @@ pub trait SystemDatabase: Send + Sync {
     ///
     /// Fails with [`Error::NonExistentWorkflow`] if a destination does not exist — the foreign
     /// key catches it, so a message can never be left addressed to nothing.
+    ///
+    /// **A failure of the send's own work is the send's answer**: the missing destination, or
+    /// any other failure that is neither transient nor a signal about the execution. With a
+    /// `caller`, it is recorded at the caller's step, in a write of its own after the failed
+    /// transaction rolls back, so a replay returns it rather than sending again once its cause is
+    /// gone. A failure to record it comes back instead. Not recorded: a transient failure, the
+    /// owner check's, the replay check's, the step record's or the commit's, and a key refused
+    /// before anything runs.
     async fn send_messages(
         &self,
         messages: &[Message<'_>],
         serialization: Option<&str>,
-        caller: Option<(&str, i32)>,
+        caller: Option<StepCaller<'_>>,
         send_to_forks: bool,
         owner: Option<WorkflowOwner<'_>>,
     ) -> Result<(), Error>;

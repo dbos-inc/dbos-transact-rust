@@ -7,8 +7,8 @@ use std::sync::{Arc, Mutex};
 use std::task::Poll;
 use std::time::{Duration, Instant};
 
-use serde::Serialize;
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 use tracing::Instrument;
 
 use crate::checkpoint::{PendingStep, StepPlacement};
@@ -21,9 +21,9 @@ use crate::registry::{QualifiedWorkflowName, WorkflowRef};
 use crate::rt::AbortHandle;
 use crate::serialization::{EncodedOutput, PayloadEncoding, SerializationFormat, encode_input};
 use crate::sysdb::types::{
-    AwaitedOutcome, DatabaseTime, InitWorkflowCaller, NewWorkflow, Outcome, OutcomeWrite,
-    StepCaller, StepTiming, Timestamp, WorkflowIdReusePolicy, WorkflowInitResult,
-    decode_step_value, encode_step_value, validate_positive_duration,
+    AwaitedOutcome, ChildStartFailed, DatabaseTime, InitWorkflowCaller, NewWorkflow, Outcome,
+    OutcomeWrite, StepCaller, Timestamp, WorkflowIdReusePolicy, WorkflowInitResult,
+    decode_step_value, validate_positive_duration,
 };
 
 /// Attempts before a workflow is parked as `MAX_RECOVERY_ATTEMPTS_EXCEEDED`.
@@ -634,12 +634,9 @@ fn start_refusal(queue: Option<&str>, detail: String) -> Error {
 ///
 /// Every value of the row the caller supplied and the insert refuses — an empty `workflow_id`,
 /// `deduplication_id` or `partition_key`, a duration too long to store — named as the start's API
-/// spells it, which is not always the column's name. A child start records such a refusal at its
-/// parent's step as the system database's error, so a replay reads it back in the same form and
-/// this maps it the same way. **The refusal is what replays; its wording is not recorded.** The
-/// operation and the queue in the detail come from the call making it, so a replay fails as the
-/// first run did, with the same variant, field and reason, and names its own queue if its options
-/// name a different one.
+/// spells it, which is not always the column's name. Nothing records it: it depends only on the
+/// start's own arguments, so a replay refuses them the same way. The operation and the queue in
+/// the detail come from the call making it.
 pub(crate) fn refused_start(queue: Option<&str>, error: Error) -> Error {
     match error {
         Error::SystemDatabase(crate::sysdb::Error::InvalidInput { field, detail }) => {
@@ -880,6 +877,15 @@ pub(crate) async fn init_or_join(
     reuse_policy: WorkflowIdReusePolicy,
     caller: Option<InitWorkflowCaller<'_>>,
 ) -> Result<Submitted> {
+    // **Set here, from the policy, whatever the caller passed**, because this loop is what
+    // answers a deduplication refusal by joining the key's holder. Under `ReturnExisting` the
+    // refusal is not the start's answer, so `init_workflow` must not record it at the parent's
+    // step: the caller records the holder it joined there instead, and a second outcome at one
+    // step would be nondeterminism.
+    let caller = caller.map(|caller| InitWorkflowCaller {
+        deduplication_joins: policy == DuplicationPolicy::ReturnExisting,
+        ..caller
+    });
     loop {
         match db_conn
             .sysdb()
@@ -900,7 +906,7 @@ pub(crate) async fn init_or_join(
                     .sysdb()
                     .get_deduplication_key_holder(&queue_name, &deduplication_id)
                     .await
-                    .map_err(Error::SystemDatabase)?
+                    .map_err(Error::from_sysdb)?
                 {
                     Some(holder) => {
                         tracing::debug!(
@@ -916,7 +922,7 @@ pub(crate) async fn init_or_join(
                     None => continue,
                 }
             }
-            Err(error) => return Err(Error::from_execution(error)),
+            Err(error) => return Err(Error::from_sysdb(error)),
         }
     }
 }
@@ -1531,12 +1537,13 @@ pub(crate) async fn create<R, E>(
         ..new_workflow(&workflow_id, enqueue)
     };
 
+    let duplication_policy = enqueue.map_or(DuplicationPolicy::Reject, |enqueue| {
+        enqueue.duplication_policy
+    });
     let initialized = match init_or_join(
         executor.db_connection(),
         &new,
-        enqueue.map_or(DuplicationPolicy::Reject, |enqueue| {
-            enqueue.duplication_policy
-        }),
+        duplication_policy,
         workflow_id_reuse_policy,
         // **The parent's record of the start travels with the row, so the two commit
         // together.** A start is one durable act: either this parent started this child and
@@ -1552,23 +1559,16 @@ pub(crate) async fn create<R, E>(
             step_name: key.name(),
             started_at,
             owner_xid: parent.owner_xid(),
+            codec: executor.serializer(),
+            // `init_or_join` sets it from `duplication_policy`: it is what joins.
+            deduplication_joins: Default::default(),
         }),
     )
     .await
     {
         Ok(Submitted::Created(initialized)) => initialized,
-        // **The start's error is recorded at the parent's step**, so a replay gets it too. See
-        // [`should_record_start_error`] for which errors, and why each one needs the record.
-        Err(Error::SystemDatabase(error)) if should_record_start_error(&error) => {
-            return Err(match &parent {
-                Some(parent) => {
-                    parent
-                        .record_start_error(executor, error, key.name(), started_at)
-                        .await
-                }
-                None => Error::SystemDatabase(error),
-            });
-        }
+        // Returned as it is. A refusal of the start is already recorded at the parent's step, so a
+        // replay gets it too.
         Err(error) => return Err(error),
         // **The start records the workflow that was joined**, not the id this call derived,
         // so a replay of this position resolves to the same workflow instead of trying to
@@ -1898,68 +1898,6 @@ impl StartPlacement {
     }
 }
 
-/// Whether a child start's `error` is recorded at the parent's step, so a replay gets the same
-/// error rather than trying the start again.
-///
-/// Each of these depends on another workflow's row, which can be gone by the time of a replay:
-///
-/// - [`QueueDeduplicated`](crate::sysdb::Error::QueueDeduplicated): the key is held only while its
-///   holder waits, so once the holder finishes the same start would go ahead.
-/// - [`ConflictingWorkflow`](crate::sysdb::Error::ConflictingWorkflow): the chosen child id names a
-///   workflow of another function, class or config, and once that row is deleted the same start
-///   would go ahead.
-/// - [`WorkflowIdInUse`](crate::sysdb::Error::WorkflowIdInUse): the start refused an id that was
-///   taken, and once that row is deleted the same start would go ahead.
-///
-/// One more is recorded although it depends only on the start's arguments:
-///
-/// - [`InvalidInput`](crate::sysdb::Error::InvalidInput): a value of the row the insert refuses.
-///   The replay would refuse it the same way, so recording it changes nothing, and it stays in
-///   the list so a record an earlier version wrote still reads back as a start error. A delay
-///   that once could be refused by the clock no longer can: the insert resolves it on the
-///   database clock and saturates.
-///
-/// Without the record, the replay would start the child and the parent would take the other branch
-/// from the one it took after the error. Every other error a start can return is one of:
-///
-/// - an error that depends only on the start's own arguments, and so replays the same without a
-///   record;
-/// - database trouble, which a replay should meet afresh;
-/// - a signal about this execution (cancelled, superseded, replaying changed code), which ends the
-///   run rather than answering the start.
-fn should_record_start_error(error: &crate::sysdb::Error) -> bool {
-    matches!(
-        error,
-        crate::sysdb::Error::QueueDeduplicated { .. }
-            | crate::sysdb::Error::ConflictingWorkflow { .. }
-            | crate::sysdb::Error::WorkflowIdInUse { .. }
-            | crate::sysdb::Error::InvalidInput { .. }
-    )
-}
-
-/// The variants [`should_record_start_error`] accepts, by the name a recorded one is stored under.
-///
-/// A [`sysdb::Error`](crate::sysdb::Error) is stored as an object whose one key is its variant's
-/// name, so [`check_child`](Parent::check_child) can tell a recorded start error from a plain
-/// step's error by that key, before reading it as the type. A unit test keeps this list and the
-/// predicate in step.
-const RECORDED_START_ERRORS: [&str; 4] = [
-    "QueueDeduplicated",
-    "ConflictingWorkflow",
-    "WorkflowIdInUse",
-    "InvalidInput",
-];
-
-/// Whether `value`, a recorded step error, has the shape of a recorded start error.
-fn is_recorded_start_error(value: &serde_json::Value) -> bool {
-    value.as_object().is_some_and(|object| {
-        object.len() == 1
-            && object
-                .keys()
-                .all(|key| RECORDED_START_ERRORS.contains(&key.as_str()))
-    })
-}
-
 /// The workflow a child is being started from: the context it runs in, and the step id the start
 /// occupies.
 ///
@@ -1997,11 +1935,13 @@ impl Parent<'_> {
     ///
     /// - **a child id**: the start went ahead, and the replay joins that child;
     /// - **a recorded error**: the start failed, and the replay returns the same error without
-    ///   trying the start again. See [`record_start_error`](Self::record_start_error);
+    ///   trying the start again. See
+    ///   [`init_workflow`](crate::sysdb::SystemDatabase::init_workflow), which records it;
     /// - **a recorded error this build can't decode**, or a recorded start error it can't read
     ///   as one: the decode error, naming this step;
-    /// - **neither**, or an error that [`should_record_start_error`] doesn't name: a plain step
-    ///   wrote the row, which means the parent's code changed (`step("charge")` became a child
+    /// - **neither**, or an error not recorded under
+    ///   [`CHILD_START_FAILED`](crate::sysdb::types::CHILD_START_FAILED): a plain step wrote the
+    ///   row, which means the parent's code changed (`step("charge")` became a child
     ///   workflow named `charge`), and starting a child now would give this position two meanings
     ///   across two runs.
     async fn check_child(&self, executor: &Executor, step_name: &str) -> Result<Option<String>> {
@@ -2009,7 +1949,7 @@ impl Parent<'_> {
             .sysdb()
             .check_step(self.workflow_id(), self.step_id, step_name)
             .await
-            .map_err(Error::from_execution)?
+            .map_err(Error::from_sysdb)?
         else {
             return Ok(None);
         };
@@ -2025,11 +1965,11 @@ impl Parent<'_> {
             };
             let value: serde_json::Value =
                 decode_step_value(&recorded, encoded, caller, step_name, "an error")
-                    .map_err(Error::SystemDatabase)?;
-            // Told apart by shape before the typed read, so a start error this build can't read
-            // is reported as that, naming the step, rather than as a plain step's row.
-            if is_recorded_start_error(&value) {
-                let error = serde_json::from_value::<crate::sysdb::Error>(value).map_err(|e| {
+                    .map_err(Error::from_sysdb)?;
+            // Told apart by its key before the typed read, so a start error this build can't
+            // read is reported as that, naming the step, rather than as a plain step's row.
+            if let Some(recorded) = ChildStartFailed::recorded_error(&value) {
+                let error = crate::sysdb::Error::deserialize(recorded).map_err(|e| {
                     Error::SystemDatabase(crate::sysdb::Error::Malformed(format!(
                         "workflow {} step {} ({step_name}) has an error this build cannot read: \
                          {e}",
@@ -2043,7 +1983,7 @@ impl Parent<'_> {
                     %error,
                     "the child workflow start failed; the replay returns the same error"
                 );
-                return Err(Error::SystemDatabase(error));
+                return Err(Error::from_sysdb(error));
             }
         }
         Err(Error::SystemDatabase(crate::sysdb::Error::UnexpectedStep {
@@ -2052,69 +1992,6 @@ impl Parent<'_> {
             expected: format!("a child workflow start of {step_name}"),
             recorded: format!("a plain step named {step_name}"),
         }))
-    }
-
-    /// Records a failed start's error at this position, and gives back the error the caller
-    /// should see.
-    ///
-    /// The insert that failed wrote nothing, so the record goes in on its own. A crash before
-    /// it leaves nothing recorded and nothing observed, and the replay tries the start again as a
-    /// first run would.
-    ///
-    /// - **Recorded**: the error is returned, and [`check_child`](Self::check_child)
-    ///   returns it again on a replay.
-    /// - **The record fails**: that failure is returned instead, and the position stays
-    ///   unrecorded, since the record is one transaction. A position recorded already is
-    ///   [`StepNondeterminism`](crate::sysdb::Error::StepNondeterminism), a cancelled parent is
-    ///   [`Error::WorkflowCancelled`], and a parent no longer this execution's is
-    ///   [`WorkflowConflict`](crate::sysdb::Error::WorkflowConflict). Database trouble leaves the
-    ///   parent `PENDING` rather than ending it.
-    /// - **The error can't be encoded**: a custom serializer can fail for its own reasons. The
-    ///   encoding failure is returned and the error logged, so the position stays unrecorded
-    ///   rather than the parent acting on an answer nothing recorded.
-    async fn record_start_error(
-        &self,
-        executor: &Executor,
-        error: crate::sysdb::Error,
-        step_name: &str,
-        started_at: Timestamp,
-    ) -> Error {
-        let recorded = match encode_step_value(&error, executor.serializer(), "an error") {
-            Ok(recorded) => recorded,
-            Err(encode_error) => {
-                tracing::warn!(
-                    parent_workflow_id = self.workflow_id(),
-                    step_id = self.step_id,
-                    %error,
-                    %encode_error,
-                    "the child workflow start failed, but its error could not be encoded \
-                     to record it"
-                );
-                return Error::SystemDatabase(encode_error);
-            }
-        };
-        // Read once, outside the retry inside `record_step`, so a retried write carries the same
-        // completion time and is recognised as this call's own.
-        let timing = StepTiming {
-            started_at,
-            completed_at: Timestamp::now(),
-        };
-        match executor
-            .sysdb()
-            .record_step(
-                self.workflow_id(),
-                self.step_id,
-                step_name,
-                Outcome::Error(&recorded.value),
-                recorded.serialization.as_deref(),
-                Some(timing),
-                self.owner_xid(),
-            )
-            .await
-        {
-            Ok(()) => Error::SystemDatabase(error),
-            Err(record_error) => Error::from_execution(record_error),
-        }
     }
 
     /// Records the start, so the replay above finds it — for the **joined** case alone.
@@ -2153,7 +2030,7 @@ impl Parent<'_> {
                 self.owner_xid(),
             )
             .await
-            .map_err(Error::from_execution)
+            .map_err(Error::from_sysdb)
     }
 }
 
@@ -2425,7 +2302,7 @@ async fn execute(
         }
         // A control signal is not the workflow's outcome, so this execution writes nothing
         // terminal. Where that leaves the row depends on the signal — PENDING for a later executor
-        // after a shutdown or a failed write — so the line reports what this
+        // after a shutdown or a lost connection — so the line reports what this
         // execution did and does not claim a status it has not read. Warned rather than
         // debug-logged, because the caller may have dropped its future: this can be the only
         // evidence.
@@ -2448,7 +2325,10 @@ async fn execute(
             error = %error,
             "could not record the workflow's outcome: the row stays PENDING"
         );
-        Failure::Control(Error::SystemDatabase(error))
+        // Not this workflow's outcome, since none was written. A parent awaiting it in the same
+        // process gets the failure too, unrecorded at its await, and ends with it unless it is
+        // transient.
+        Failure::Control(Error::from_sysdb(error))
     })?;
 
     match write {
@@ -2517,7 +2397,7 @@ impl DbConnection {
                     crate::sysdb::Error::NonExistentWorkflow { .. } => Error::WorkflowNotFound {
                         workflow_id: workflow_id.to_owned(),
                     },
-                    other => Error::SystemDatabase(other),
+                    other => Error::from_sysdb(other),
                 })
             })?;
         // The row's tag says how to read the outcome, whoever wrote it; one this SDK cannot read is
@@ -2679,11 +2559,13 @@ mod tests {
         );
     }
 
-    /// The names [`check_child`](Parent::check_child) recognises a recorded start error by are the
-    /// variants [`should_record_start_error`] records, and no others.
+    /// [`check_child`](Parent::check_child) recognises a failed start by the key it is recorded
+    /// under, a refusal or a failure of the start's work alike, and reads the error back as it was.
+    /// Nothing else is one: not a bare error of either type, under any name, nor a record with
+    /// the key and more.
     #[test]
-    fn the_recorded_start_error_names_match_the_errors_that_are_recorded() {
-        let errors = [
+    fn a_failed_start_is_recognised_by_its_record() {
+        let recorded = [
             crate::sysdb::Error::QueueDeduplicated {
                 workflow_id: "w".to_owned(),
                 queue_name: "q".to_owned(),
@@ -2698,27 +2580,40 @@ mod tests {
                 status: crate::sysdb::types::WorkflowStatus::Success,
                 name: Some("n".to_owned()),
             },
-            crate::sysdb::Error::InvalidInput {
-                field: "f".into(),
-                detail: "d".to_owned(),
-            },
-            crate::sysdb::Error::NonExistentWorkflow {
-                workflow_ids: vec!["w".to_owned()],
+            crate::sysdb::Error::Backend(crate::sysdb::BackendError {
+                message: "m".to_owned(),
+                sqlstate: Some("57014".to_owned()),
+                kind: crate::sysdb::BackendErrorKind::Permanent,
+            }),
+            crate::sysdb::Error::Malformed("m".to_owned()),
+            crate::sysdb::Error::UnknownSerialization {
+                name: "pickle".to_owned(),
             },
         ];
-        for error in &errors {
-            let value = serde_json::to_value(error).unwrap();
+        for error in &recorded {
+            let value = serde_json::to_value(ChildStartFailed(error)).unwrap();
+            let inner = ChildStartFailed::recorded_error(&value)
+                .unwrap_or_else(|| panic!("{value} is not recognised"));
             assert_eq!(
-                is_recorded_start_error(&value),
-                should_record_start_error(error),
+                &crate::sysdb::Error::deserialize(inner).unwrap(),
+                error,
                 "{value}"
             );
         }
-        let recorded = errors
-            .iter()
-            .filter(|error| should_record_start_error(error))
-            .count();
-        assert_eq!(recorded, RECORDED_START_ERRORS.len());
+        let plain = [
+            serde_json::to_value(crate::sysdb::Error::Malformed("m".to_owned())).unwrap(),
+            serde_json::json!({ "SystemDatabase": { "Malformed": "m" } }),
+            serde_json::json!({ "message": "card declined" }),
+            serde_json::json!({ "ChildStartFailed": { "Malformed": "m" }, "extra": 1 }),
+            serde_json::json!("ChildStartFailed"),
+            serde_json::to_value(Error::<crate::EngineOnly>::UnknownSerialization {
+                name: "pickle".to_owned(),
+            })
+            .unwrap(),
+        ];
+        for value in &plain {
+            assert!(ChildStartFailed::recorded_error(value).is_none(), "{value}");
+        }
     }
 
     /// The premise the guard is built on, pinned: an async block's live locals are dropped during

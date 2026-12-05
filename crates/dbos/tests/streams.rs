@@ -1027,3 +1027,62 @@ async fn a_waiting_workflow_read_stops_when_its_workflow_is_cancelled() {
 
     dbos.shutdown().await;
 }
+
+/// **A stream write that fails inside a step is the step's failure**, which the step records like
+/// any other: the write took no step of its own.
+#[tokio::test]
+async fn a_failed_write_inside_a_step_is_recorded_as_the_steps_error() {
+    use dbos::__test_hooks::{fail_once, points};
+    use dbos::sysdb::{BackendError, BackendErrorKind};
+
+    let db = test_database().await;
+    let dbos = DBOS::new(config("stream-write-in-step-app", &db));
+    let wf = dbos
+        .register_workflow("writes-in-a-step", |()| async {
+            let written = dbos::step("writes", || async {
+                dbos::write_stream::<_, EngineOnly>("out", &1_u32).await
+            })
+            .await;
+            Ok::<String, Error>(format!("{written:?}"))
+        })
+        .unwrap();
+    dbos.launch().await.expect("launch failed");
+
+    let id = format!("stream-write-in-step-{}", uuid::Uuid::new_v4());
+    let failing = fail_once(
+        points::WRITE_STREAM,
+        &id,
+        dbos::sysdb::Error::Backend(BackendError {
+            message: "injected: canceling statement due to statement timeout".to_owned(),
+            sqlstate: Some("57014".to_owned()),
+            kind: BackendErrorKind::Permanent,
+        }),
+    );
+    let written = tokio::time::timeout(
+        DEADLINE,
+        wf.run_with(
+            (),
+            dbos::RunOptions {
+                workflow_id: Some(&id),
+                ..Default::default()
+            },
+        ),
+    )
+    .await
+    .expect("the workflow never finished")
+    .expect("the workflow failed");
+    assert_eq!(failing.fired(), 1);
+    assert!(written.contains("57014"), "{written}");
+
+    let steps = reader(&db)
+        .await
+        .list_workflow_steps(&id, true, None, None, None)
+        .await
+        .expect("read failed");
+    assert!(
+        matches!(steps.as_slice(), [step] if step.step_name == "writes" && step.error.is_some()),
+        "the step records the write's failure as its error: {steps:?}"
+    );
+
+    dbos.shutdown().await;
+}

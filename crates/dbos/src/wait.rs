@@ -793,7 +793,7 @@ impl DbConnection {
             .sysdb()
             .await_first_workflow_id(workflow_ids, self.outcome_poll_interval())
             .await
-            .map_err(Error::SystemDatabase)?;
+            .map_err(Error::from_sysdb)?;
 
         let encoded = encode(
             &winner,
@@ -824,6 +824,6 @@ impl DbConnection {
         self.sysdb()
             .await_workflow_ids(workflow_ids, self.outcome_poll_interval())
             .await
-            .map_err(Error::SystemDatabase)
+            .map_err(Error::from_sysdb)
     }
 }
