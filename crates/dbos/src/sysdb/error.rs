@@ -357,7 +357,8 @@ impl Error {
     /// - **The typed refusals** — "already exists", "no such workflow", "nothing to fork from" —
     ///   where asking again in the same state gets the same reply.
     /// - **A permanent [`Backend`](Error::Backend) failure**: a constraint the write breaks, a
-    ///   statement or lock timeout, a missing grant, a schema behind the build.
+    ///   statement timeout, a missing grant, a schema behind the build. A lock wait cut short is a
+    ///   conflict, not one of these.
     /// - **A value this build cannot read**, [`Malformed`](Error::Malformed) or
     ///   [`UnknownSerialization`](Error::UnknownSerialization).
     ///
