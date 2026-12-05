@@ -12,15 +12,18 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::Duration;
 
 use dbos::sysdb::postgres::{PostgresSystemDatabase, Settings};
-use dbos::sysdb::types::{WorkflowRecord, WorkflowStatus};
+use dbos::sysdb::types::{
+    Rewind, RewindOptions as SysRewindOptions, WorkflowRecord, WorkflowStatus,
+};
 use dbos::sysdb::{INTERNAL_QUEUE, SystemDatabase};
 use dbos::{
-    Client, ClientConfig, Config, DBOS, EngineOnly, Error, QueueRequest, ResumeOptions,
-    RewindOptions, RunOptions, StartOptions, WorkflowIdReusePolicy,
+    Client, ClientConfig, Config, DBOS, EngineOnly, Error, QueueConflict, QueueOptions,
+    QueueRequest, ResumeOptions, RewindOptions, RunOptions, StartOptions, WorkflowIdReusePolicy,
+    WorkflowRef,
 };
 use sqlx::Row;
 
-use dbos_test_support::{TestDatabase, test_database};
+use dbos_test_support::{Backend, TestDatabase, test_database};
 
 /// Nothing legitimate takes this long, so a hang fails fast instead of holding CI.
 const DEADLINE: Duration = Duration::from_secs(60);
@@ -1301,5 +1304,577 @@ async fn a_client_can_rewind_a_workflow() {
     );
 
     client.close().await;
+    dbos.shutdown().await;
+}
+
+// A batch of rewinds, as the system database takes it: each workflow from its own start step,
+// all of them in one transaction.
+
+/// How many times each counted step has run, by `<run name>.<step>`, across every workflow of a
+/// test.
+#[derive(Clone, Default)]
+struct Runs(Arc<std::sync::Mutex<std::collections::HashMap<String, u32>>>);
+
+impl Runs {
+    /// Counts one more run of `key`, and returns the count.
+    fn bump(&self, key: &str) -> u32 {
+        let mut runs = self.0.lock().unwrap();
+        let count = runs.entry(key.to_owned()).or_default();
+        *count += 1;
+        *count
+    }
+
+    fn of(&self, key: &str) -> u32 {
+        self.0.lock().unwrap().get(key).copied().unwrap_or(0)
+    }
+}
+
+/// Registers `three-steps`: steps `a`, `b` and `c`, each returning how many times it has run for
+/// the run named by the input. The workflow returns the three counts, so `[1, 2, 2]` is a re-run
+/// that replayed step 0 and ran steps 1 and 2 again.
+fn three_steps(dbos: &DBOS, runs: &Runs) -> WorkflowRef<String, Vec<u32>> {
+    dbos.register_workflow("three-steps", {
+        let runs = runs.clone();
+        move |name: String| {
+            let runs = runs.clone();
+            async move {
+                let mut counts = Vec::new();
+                for part in ["a", "b", "c"] {
+                    let key = format!("{name}.{part}");
+                    let runs = runs.clone();
+                    let count = dbos::step(part, move || {
+                        let (runs, key) = (runs.clone(), key.clone());
+                        async move { Ok::<u32, Error>(runs.bump(&key)) }
+                    })
+                    .await?;
+                    counts.push(count);
+                }
+                Ok::<Vec<u32>, Error>(counts)
+            }
+        }
+    })
+    .unwrap()
+}
+
+/// Runs `three-steps` as `name` under `workflow_id`, on `queue` if given, to its end.
+async fn finish(
+    workflow: &WorkflowRef<String, Vec<u32>>,
+    workflow_id: &str,
+    name: &str,
+    queue: Option<QueueRequest<'_>>,
+) {
+    let handle = workflow
+        .start_with(
+            name.to_owned(),
+            StartOptions {
+                workflow_id: Some(workflow_id),
+                queue,
+                ..StartOptions::default()
+            },
+        )
+        .await
+        .expect("start failed");
+    tokio::time::timeout(DEADLINE, handle.result())
+        .await
+        .unwrap_or_else(|_| panic!("{workflow_id} never finished"))
+        .expect("the first run failed");
+}
+
+/// What `workflow_id` returns once it has finished, re-run or not.
+async fn result_of(dbos: &DBOS, workflow_id: &str) -> Vec<u32> {
+    let handle = dbos
+        .retrieve_workflow::<Vec<u32>, EngineOnly>(workflow_id)
+        .expect("retrieve failed");
+    tokio::time::timeout(DEADLINE, handle.result())
+        .await
+        .unwrap_or_else(|_| panic!("{workflow_id} never finished"))
+        .expect("the workflow failed")
+}
+
+/// `workflow_id` rewound from `start_step`, one entry of a batch.
+fn rewind(workflow_id: &str, start_step: i32) -> Rewind<'_> {
+    Rewind {
+        workflow_id,
+        start_step,
+    }
+}
+
+/// Registers a queue this executor polls, every 100ms so a test does not wait on it.
+async fn polled_queue(dbos: &DBOS, name: &str, partitioned: bool) {
+    dbos.register_queue(
+        name,
+        QueueOptions {
+            partition_concurrency: partitioned.then_some(1),
+            polling_interval: Duration::from_millis(100),
+            ..QueueOptions::default()
+        },
+        QueueConflict::UpdateIfLatestVersion,
+    )
+    .await
+    .expect("registration was refused");
+}
+
+/// **Each workflow of a batch re-runs from its own start step, in place**, and with no queue
+/// given each keeps its own queue and partition key.
+#[tokio::test]
+async fn a_batch_reruns_each_workflow_from_its_own_start_step() {
+    let db = test_database().await;
+    let dbos = DBOS::new(config("batch-rewind-app", &db));
+    let runs = Runs::default();
+    let workflow = three_steps(&dbos, &runs);
+    dbos.launch().await.expect("launch failed");
+    polled_queue(&dbos, "batch-partitioned", true).await;
+    polled_queue(&dbos, "batch-plain", false).await;
+    let reader = reader(&db).await;
+
+    let (partitioned, plain) = ("batch-partitioned-run", "batch-plain-run");
+    finish(
+        &workflow,
+        partitioned,
+        "p",
+        Some(QueueRequest {
+            partition_key: Some("pk"),
+            ..QueueRequest::new("batch-partitioned")
+        }),
+    )
+    .await;
+    finish(
+        &workflow,
+        plain,
+        "q",
+        Some(QueueRequest::new("batch-plain")),
+    )
+    .await;
+
+    reader
+        .rewind_workflows(
+            &[rewind(partitioned, 1), rewind(plain, 2)],
+            &SysRewindOptions::default(),
+            None,
+        )
+        .await
+        .expect("the batch was refused");
+
+    // The same ids, and only the steps from each workflow's own start step ran again.
+    assert_eq!(result_of(&dbos, partitioned).await, [1, 2, 2]);
+    assert_eq!(result_of(&dbos, plain).await, [1, 1, 2]);
+    assert_eq!(step_ids(&reader, partitioned).await, [0, 1, 2]);
+
+    // With no queue given, each kept its own queue and partition key.
+    let row_of = row(&reader, partitioned).await;
+    assert_eq!(row_of.queue_name.as_deref(), Some("batch-partitioned"));
+    assert_eq!(row_of.queue_partition_key.as_deref(), Some("pk"));
+    let row_of = row(&reader, plain).await;
+    assert_eq!(row_of.queue_name.as_deref(), Some("batch-plain"));
+    assert_eq!(row_of.queue_partition_key, None);
+
+    dbos.shutdown().await;
+}
+
+/// **A batch with an unfinished workflow is refused, naming it, and nothing changes** — not even
+/// for the finished workflow beside it.
+#[tokio::test]
+async fn a_batch_with_an_unfinished_workflow_is_refused() {
+    let db = test_database().await;
+    let dbos = DBOS::new(config("batch-rewind-unfinished-app", &db));
+    let runs = Runs::default();
+    let workflow = three_steps(&dbos, &runs);
+    dbos.launch().await.expect("launch failed");
+    let reader = reader(&db).await;
+    let pool = db.pool().await;
+
+    for unfinished_status in ["PENDING", "ENQUEUED", "DELAYED", "SUSPENDED"] {
+        let finished = format!("finished-{unfinished_status}");
+        let unfinished = format!("unfinished-{unfinished_status}");
+        finish(&workflow, &finished, &finished, None).await;
+        finish(&workflow, &unfinished, &unfinished, None).await;
+        // A delay that never comes due, so nothing moves a delayed or suspended row on.
+        sqlx::query(
+            "UPDATE dbos.workflow_status SET status = $2, delay_until_epoch_ms = $3 \
+             WHERE workflow_uuid = $1",
+        )
+        .bind(&unfinished)
+        .bind(unfinished_status)
+        .bind(i64::MAX)
+        .execute(&pool)
+        .await
+        .expect("seeding the status failed");
+
+        let refused = reader
+            .rewind_workflows(
+                &[rewind(&finished, 0), rewind(&unfinished, 0)],
+                &SysRewindOptions::default(),
+                None,
+            )
+            .await
+            .expect_err("a batch with an unfinished workflow was rewound");
+        assert!(
+            matches!(
+                &refused,
+                dbos::sysdb::Error::WorkflowNotRewindable { workflow_id, status }
+                    if workflow_id == &unfinished && status == unfinished_status
+            ),
+            "{refused:?}"
+        );
+
+        // Nothing changed, not even for the finished workflow.
+        assert_eq!(
+            row(&reader, &finished).await.status,
+            WorkflowStatus::Success
+        );
+        assert_eq!(step_ids(&reader, &finished).await, [0, 1, 2]);
+        assert_eq!(runs.of(&format!("{finished}.a")), 1);
+        assert_eq!(
+            row(&reader, &unfinished).await.status.as_str(),
+            unfinished_status
+        );
+        assert_eq!(step_ids(&reader, &unfinished).await, [0, 1, 2]);
+    }
+
+    // With two offenders, each listed after the other one, the refusal names the one first in id
+    // order, whichever kind each is.
+    let unfinished = "unfinished-SUSPENDED";
+    for (listed_first, listed_second) in [("zz-missing", unfinished), (unfinished, "a-missing")] {
+        let refused = reader
+            .rewind_workflows(
+                &[rewind(listed_first, 0), rewind(listed_second, 0)],
+                &SysRewindOptions::default(),
+                None,
+            )
+            .await
+            .expect_err("a batch with two offenders was rewound");
+        let named = match &refused {
+            dbos::sysdb::Error::NonExistentWorkflow { workflow_ids } => workflow_ids[0].as_str(),
+            dbos::sysdb::Error::WorkflowNotRewindable { workflow_id, .. } => workflow_id.as_str(),
+            other => panic!("unexpected refusal {other:?}"),
+        };
+        assert_eq!(named, listed_second, "{refused:?}");
+    }
+
+    dbos.shutdown().await;
+}
+
+/// **A batch with a missing workflow is refused, naming it, and nothing changes.**
+#[tokio::test]
+async fn a_batch_with_a_missing_workflow_is_refused() {
+    let db = test_database().await;
+    let dbos = DBOS::new(config("batch-rewind-missing-app", &db));
+    let runs = Runs::default();
+    let workflow = three_steps(&dbos, &runs);
+    dbos.launch().await.expect("launch failed");
+    let reader = reader(&db).await;
+
+    let (finished, missing) = ("finished-missing", "never-existed");
+    finish(&workflow, finished, finished, None).await;
+
+    let refused = reader
+        .rewind_workflows(
+            &[rewind(finished, 1), rewind(missing, 1)],
+            &SysRewindOptions::default(),
+            None,
+        )
+        .await
+        .expect_err("a batch with a missing workflow was rewound");
+    assert!(
+        matches!(
+            &refused,
+            dbos::sysdb::Error::NonExistentWorkflow { workflow_ids } if workflow_ids == &[missing]
+        ),
+        "{refused:?}"
+    );
+
+    assert_eq!(row(&reader, finished).await.status, WorkflowStatus::Success);
+    assert_eq!(step_ids(&reader, finished).await, [0, 1, 2]);
+    assert_eq!(runs.of("finished-missing.b"), 1);
+
+    dbos.shutdown().await;
+}
+
+/// **A batch is one transaction**: a workflow whose status changes after the batch read it fails
+/// the batch, and the rewind of the workflow before it is rolled back.
+///
+/// The status changes at the hook before the second workflow's turn, after the first workflow's
+/// rewind has run inside the transaction, as if the second were cancelled in between.
+#[tokio::test]
+async fn a_batch_is_one_transaction() {
+    use dbos::__test_hooks::{on, points};
+
+    let db = test_database().await;
+    if db.backend() == Backend::Cockroach {
+        // Under SERIALIZABLE the concurrent change is a serialization failure instead, and the
+        // retried batch reads the status it changed to.
+        return;
+    }
+    let dbos = DBOS::new(config("batch-rewind-transaction-app", &db));
+    let runs = Runs::default();
+    let workflow = three_steps(&dbos, &runs);
+    dbos.launch().await.expect("launch failed");
+    let reader = reader(&db).await;
+
+    // A scope of its own, as hooks are per process; and the batch goes in id order, so the first
+    // workflow is rewound before the second's turn.
+    let suffix = uuid::Uuid::new_v4();
+    let (first, second) = (format!("a-{suffix}"), format!("z-{suffix}"));
+    finish(&workflow, &first, "txn-first", None).await;
+    finish(&workflow, &second, "txn-second", None).await;
+
+    // Each workflow's turn, in the order the batch takes them.
+    let turns: Arc<std::sync::Mutex<Vec<String>>> = Arc::default();
+    let first_hook = on(points::REWIND_WORKFLOWS, &first, {
+        let (first, turns) = (first.clone(), Arc::clone(&turns));
+        move || {
+            turns.lock().unwrap().push(first.clone());
+            async { Ok(()) }
+        }
+    });
+    let changed = Arc::new(AtomicBool::new(false));
+    let second_hook = on(points::REWIND_WORKFLOWS, &second, {
+        let (pool, second, changed) = (db.pool().await, second.clone(), Arc::clone(&changed));
+        let turns = Arc::clone(&turns);
+        move || {
+            turns.lock().unwrap().push(second.clone());
+            let (pool, second, changed) = (pool.clone(), second.clone(), Arc::clone(&changed));
+            async move {
+                if !changed.swap(true, Ordering::SeqCst) {
+                    sqlx::query(
+                        "UPDATE dbos.workflow_status SET status = 'CANCELLED' \
+                         WHERE workflow_uuid = $1",
+                    )
+                    .bind(&second)
+                    .execute(&pool)
+                    .await
+                    .expect("changing the status failed");
+                }
+                Ok(())
+            }
+        }
+    });
+
+    let refused = reader
+        .rewind_workflows(
+            &[rewind(&second, 1), rewind(&first, 1)],
+            &SysRewindOptions::default(),
+            None,
+        )
+        .await
+        .expect_err("a batch whose workflow changed status was rewound");
+    assert_eq!(
+        first_hook.fired(),
+        1,
+        "the first workflow's turn never came"
+    );
+    assert_eq!(
+        second_hook.fired(),
+        1,
+        "the second workflow's turn never came"
+    );
+    drop((first_hook, second_hook));
+    assert_eq!(
+        *turns.lock().unwrap(),
+        [first.clone(), second.clone()],
+        "the batch did not go in id order"
+    );
+    assert!(
+        matches!(
+            &refused,
+            dbos::sysdb::Error::RewindInterrupted { workflow_id, status }
+                if workflow_id == &second && status == "SUCCESS"
+        ),
+        "{refused:?}"
+    );
+
+    // The first workflow's rewind was rolled back with the rest.
+    assert_eq!(row(&reader, &first).await.status, WorkflowStatus::Success);
+    assert_eq!(step_ids(&reader, &first).await, [0, 1, 2]);
+    assert_eq!(result_of(&dbos, &first).await, [1, 1, 1]);
+    assert_eq!(runs.of("txn-first.b"), 1);
+    assert_eq!(
+        row(&reader, &second).await.status,
+        WorkflowStatus::Cancelled
+    );
+    assert_eq!(step_ids(&reader, &second).await, [0, 1, 2]);
+
+    dbos.shutdown().await;
+}
+
+/// **Without overrides each workflow keeps its own version**, so one on a version nothing runs
+/// stays `ENQUEUED`; **with a version, a queue and a partition key given, all three apply to every
+/// workflow of the batch.**
+#[tokio::test]
+async fn a_batch_keeps_or_overrides_version_and_queue() {
+    let db = test_database().await;
+    let app = "batch-rewind-override-app";
+    let dbos = DBOS::new(config(app, &db));
+    let runs = Runs::default();
+    let workflow = three_steps(&dbos, &runs);
+    dbos.launch().await.expect("launch failed");
+    polled_queue(&dbos, "batch-override", true).await;
+    let reader = reader(&db).await;
+    let running_version = app_version(app);
+
+    let (elsewhere, here) = ("elsewhere", "here");
+    finish(&workflow, elsewhere, elsewhere, None).await;
+    finish(&workflow, here, here, None).await;
+    // Stamp one workflow with a version nothing runs, so it stays ENQUEUED.
+    sqlx::query(
+        "UPDATE dbos.workflow_status SET application_version = 'not-this-deployment' \
+         WHERE workflow_uuid = $1",
+    )
+    .bind(elsewhere)
+    .execute(&db.pool().await)
+    .await
+    .expect("seeding the version failed");
+
+    // Given no version, each keeps its own: only the other one runs again.
+    reader
+        .rewind_workflows(
+            &[rewind(elsewhere, 2), rewind(here, 2)],
+            &SysRewindOptions::default(),
+            None,
+        )
+        .await
+        .expect("the batch was refused");
+    assert_eq!(result_of(&dbos, here).await, [1, 1, 2]);
+    let parked = row(&reader, elsewhere).await;
+    assert_eq!(parked.app_version.as_deref(), Some("not-this-deployment"));
+    assert_eq!(parked.status, WorkflowStatus::Enqueued);
+    dbos.cancel(elsewhere).await.expect("cancel failed");
+
+    // A version and a queue given apply to every workflow of the batch.
+    reader
+        .rewind_workflows(
+            &[rewind(elsewhere, 2), rewind(here, 2)],
+            &SysRewindOptions {
+                application_version: Some(&running_version),
+                queue_name: Some("batch-override"),
+                queue_partition_key: Some("repair"),
+            },
+            None,
+        )
+        .await
+        .expect("the batch was refused");
+    assert_eq!(result_of(&dbos, elsewhere).await, [1, 1, 2]);
+    assert_eq!(result_of(&dbos, here).await, [1, 1, 3]);
+    for workflow_id in [elsewhere, here] {
+        let rerun = row(&reader, workflow_id).await;
+        assert_eq!(rerun.app_version.as_deref(), Some(running_version.as_str()));
+        assert_eq!(rerun.queue_name.as_deref(), Some("batch-override"));
+        assert_eq!(rerun.queue_partition_key.as_deref(), Some("repair"));
+    }
+
+    dbos.shutdown().await;
+}
+
+/// **An empty batch does nothing, a negative start step refuses the batch before anything
+/// changes, and a workflow listed twice is rewound once, from its first listing's step.**
+#[tokio::test]
+async fn a_batch_validates_and_dedupes_its_inputs() {
+    let db = test_database().await;
+    let dbos = DBOS::new(config("batch-rewind-inputs-app", &db));
+    let runs = Runs::default();
+    let workflow = three_steps(&dbos, &runs);
+    dbos.launch().await.expect("launch failed");
+    let reader = reader(&db).await;
+
+    let id = "inputs";
+    finish(&workflow, id, id, None).await;
+
+    // An empty batch changes nothing.
+    reader
+        .rewind_workflows(&[], &SysRewindOptions::default(), None)
+        .await
+        .expect("an empty batch was refused");
+
+    // A negative start step refuses the batch before anything changes, in a listing the
+    // deduplication would have dropped too.
+    for rewinds in [&[rewind(id, -1)][..], &[rewind(id, 1), rewind(id, -1)][..]] {
+        let refused = reader
+            .rewind_workflows(rewinds, &SysRewindOptions::default(), None)
+            .await
+            .expect_err("a negative start step was accepted");
+        assert!(
+            matches!(&refused, dbos::sysdb::Error::InvalidInput { field, .. } if field == "start_step"),
+            "{refused:?}"
+        );
+    }
+    assert_eq!(row(&reader, id).await.status, WorkflowStatus::Success);
+    assert_eq!(step_ids(&reader, id).await, [0, 1, 2]);
+    assert_eq!(runs.of("inputs.a"), 1);
+
+    // A workflow listed twice is rewound once, from its first listing's step.
+    reader
+        .rewind_workflows(
+            &[rewind(id, 1), rewind(id, 2)],
+            &SysRewindOptions::default(),
+            None,
+        )
+        .await
+        .expect("the batch was refused");
+    assert_eq!(result_of(&dbos, id).await, [1, 2, 2]);
+
+    dbos.shutdown().await;
+}
+
+/// **A legacy row** — its outcome in `workflow_status.output` and `error`, and no queue recorded
+/// as an empty name — **is rewound onto the internal queue with both columns cleared.**
+#[tokio::test]
+async fn a_batch_rewinds_a_legacy_row() {
+    let db = test_database().await;
+    let dbos = DBOS::new(config("batch-rewind-legacy-app", &db));
+    let runs = Runs::default();
+    let workflow = three_steps(&dbos, &runs);
+    dbos.launch().await.expect("launch failed");
+    let reader = reader(&db).await;
+
+    let id = "legacy";
+    finish(&workflow, id, id, None).await;
+    sqlx::query(
+        "UPDATE dbos.workflow_status SET output = 'stale', error = 'stale', queue_name = '' \
+         WHERE workflow_uuid = $1",
+    )
+    .bind(id)
+    .execute(&db.pool().await)
+    .await
+    .expect("seeding the legacy row failed");
+
+    // Onto a version no executor runs, so the row stays as the rewind left it: the re-run's own
+    // outcome would clear both columns too.
+    reader
+        .rewind_workflows(
+            &[rewind(id, 0)],
+            &SysRewindOptions {
+                application_version: Some("not-this-deployment"),
+                ..SysRewindOptions::default()
+            },
+            None,
+        )
+        .await
+        .expect("the batch was refused");
+    let parked = row(&reader, id).await;
+    assert_eq!(parked.status, WorkflowStatus::Enqueued);
+    assert_eq!(parked.queue_name.as_deref(), Some(INTERNAL_QUEUE));
+    let legacy: (Option<String>, Option<String>) =
+        sqlx::query_as("SELECT output, error FROM dbos.workflow_status WHERE workflow_uuid = $1")
+            .bind(id)
+            .fetch_one(&db.pool().await)
+            .await
+            .expect("reading the legacy columns failed");
+    assert_eq!(legacy, (None, None), "a legacy column survived the rewind");
+
+    // Moved back onto this executor's version, it runs again from the beginning.
+    dbos.cancel(id).await.expect("cancel failed");
+    reader
+        .rewind_workflows(
+            &[rewind(id, 0)],
+            &SysRewindOptions {
+                application_version: Some(&app_version("batch-rewind-legacy-app")),
+                ..SysRewindOptions::default()
+            },
+            None,
+        )
+        .await
+        .expect("the batch was refused");
+    assert_eq!(result_of(&dbos, id).await, [2, 2, 2]);
+
     dbos.shutdown().await;
 }

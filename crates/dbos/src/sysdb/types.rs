@@ -3289,6 +3289,36 @@ impl ForkOptions<'_> {
     }
 }
 
+/// One workflow to rewind, and the step its re-run starts from.
+///
+/// Taken by [`SystemDatabase::rewind_workflows`](crate::sysdb::SystemDatabase::rewind_workflows),
+/// a struct per workflow rather than two parallel lists, so a workflow and its start step cannot
+/// disagree in length.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Rewind<'a> {
+    /// The workflow to rewind, under its own id.
+    pub workflow_id: &'a str,
+    /// The first step the re-run runs again.
+    ///
+    /// Every step *below* this replays from its checkpoint, and this one and everything after it
+    /// run again. Steps are numbered from zero, so `0` re-runs the whole workflow. Must not be
+    /// negative.
+    pub start_step: i32,
+}
+
+impl Rewind<'_> {
+    /// Refuses a negative start step, which names no step.
+    pub(crate) fn validate(&self) -> Result<(), Error> {
+        if self.start_step < 0 {
+            return Err(Error::InvalidInput {
+                field: "start_step".into(),
+                detail: format!("must not be negative, got {}", self.start_step),
+            });
+        }
+        Ok(())
+    }
+}
+
 /// Where a rewound workflow is re-enqueued.
 ///
 /// Only what is given changes: the version, the queue and its partition each keep the workflow's
