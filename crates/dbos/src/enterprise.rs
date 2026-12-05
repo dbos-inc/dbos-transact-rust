@@ -17,6 +17,9 @@ use crate::db_connection::DbConnection;
 use crate::identity::ConductorTarget;
 use crate::registry::RegistrySnapshot;
 use crate::sysdb::SystemDatabase;
+use crate::sysdb::migrations::quote_identifier;
+use crate::sysdb::postgres::PostgresSystemDatabase;
+use crate::sysdb::retry::RetryPolicy;
 use crate::{Error, Result};
 
 /// The enterprise crate's name, for the launch error.
@@ -224,6 +227,8 @@ impl std::fmt::Debug for ConductorOptions {
 /// enterprise crate builds, so that would be a cycle.
 pub struct EnterpriseEngine {
     db_conn: Arc<DbConnection>,
+    /// The same database as `db_conn`'s, as a Postgres pool.
+    postgres: PostgresAccess,
     /// The workflows this executor was launched with, which a schedule's run is encoded for.
     workflows: RegistrySnapshot,
     executor_id: String,
@@ -235,6 +240,7 @@ pub struct EnterpriseEngine {
 impl EnterpriseEngine {
     pub(crate) fn new(
         db_conn: &Arc<DbConnection>,
+        postgres: PostgresAccess,
         workflows: &RegistrySnapshot,
         executor_id: &str,
         app_name: &str,
@@ -243,6 +249,7 @@ impl EnterpriseEngine {
     ) -> Self {
         Self {
             db_conn: Arc::clone(db_conn),
+            postgres,
             workflows: Arc::clone(workflows),
             executor_id: executor_id.to_owned(),
             app_name: app_name.to_owned(),
@@ -254,6 +261,12 @@ impl EnterpriseEngine {
     /// The executor's system database.
     pub fn sysdb(&self) -> &dyn SystemDatabase {
         self.db_conn.sysdb()
+    }
+
+    /// The same database as a Postgres pool, for the SQL the [`SystemDatabase`] trait has no
+    /// method for. See [`PostgresAccess`] for when to use it, and for the rules that come with it.
+    pub fn postgres(&self) -> &PostgresAccess {
+        &self.postgres
     }
 
     /// This executor's id.
@@ -332,6 +345,98 @@ impl EnterpriseEngine {
             .trigger_schedule(name, Some(&self.workflows))
             .await?;
         Ok(handle.workflow_id().to_owned())
+    }
+}
+
+/// The system database as a Postgres pool, for the SQL the enterprise crate owns.
+///
+/// **For what [`SystemDatabase`] has no method for**: aggregates over a workflow's steps,
+/// retention's batched deletes, metrics, workflow export and import. That SQL is enterprise-only,
+/// so it lives in the enterprise crate rather than behind a trait method in this one; and it is
+/// Postgres-only in any case, so the trait's rule against driver types, which keeps a second
+/// backend possible for the engine, does not apply to it. **Everything the trait does have goes
+/// through the trait**, which is where the cascade and queue-keeping logic is.
+///
+/// The enterprise crate pins this crate's exact version, so tying its SQL to `sqlx` costs it
+/// nothing it was not already paying. [`sqlx`] is re-exported from the contract so that it names
+/// the same one, and it must not enable a `sqlx` `runtime-*` feature of its own: the runtime is
+/// this crate's to choose.
+///
+/// # Rules
+///
+/// - **The pool is the executor's own.** A statement holds one of its connections while it runs,
+///   so work that runs for minutes should hold no more than it needs, and give each back between
+///   rounds.
+/// - **A stop gives back every connection within its bound.** Shutdown closes the pool after the
+///   enterprise crate's stop, and closing a pool waits for every connection checked out of it: a
+///   connection still held once the stop's bound has passed holds up shutdown.
+/// - **A handle kept past shutdown fails at once.** The pool is closed for good then, so every
+///   statement on it, and every [`with_retry`](Self::with_retry) around one, returns an error
+///   rather than waiting for a database that will not come back.
+#[derive(Clone)]
+pub struct PostgresAccess {
+    pool: sqlx::PgPool,
+    schema: String,
+    retry: RetryPolicy,
+}
+
+impl PostgresAccess {
+    pub(crate) fn of(sysdb: &PostgresSystemDatabase) -> Self {
+        Self {
+            pool: sysdb.pool().clone(),
+            schema: sysdb.schema().to_owned(),
+            retry: sysdb.retry_policy(),
+        }
+    }
+
+    /// The executor's pool.
+    pub fn pool(&self) -> &sqlx::PgPool {
+        &self.pool
+    }
+
+    /// The system database's schema, unquoted.
+    pub fn schema(&self) -> &str {
+        &self.schema
+    }
+
+    /// A table of the system database, quoted and qualified by its schema, ready for a statement:
+    /// `"dbos"."workflow_status"`.
+    pub fn table(&self, name: &str) -> String {
+        format!(
+            "{}.{}",
+            quote_identifier(&self.schema),
+            quote_identifier(name)
+        )
+    }
+
+    /// Runs `work` until it succeeds or fails for a reason that will not pass, under the system
+    /// database's retry policy, the one the [`SystemDatabase`] methods use unless they turn
+    /// conflict replay off: a lost connection or a transaction conflict is tried again, anything
+    /// else is returned. `operation` names the call in the log.
+    ///
+    /// A `sqlx` error converts into the error this returns with `?` or `Into::into`, classified
+    /// as the trait's own statements are.
+    ///
+    /// **`work` must be safe to run again**, and its future must not borrow from the closure:
+    /// capture shared references into a `move ||` and a `move` block.
+    pub async fn with_retry<T, F, Fut>(
+        &self,
+        operation: &str,
+        work: F,
+    ) -> std::result::Result<T, crate::sysdb::Error>
+    where
+        F: FnMut() -> Fut,
+        Fut: std::future::Future<Output = std::result::Result<T, crate::sysdb::Error>> + Send,
+    {
+        crate::sysdb::retry::with_retry(&self.retry, operation, work).await
+    }
+}
+
+impl std::fmt::Debug for PostgresAccess {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PostgresAccess")
+            .field("schema", &self.schema)
+            .finish_non_exhaustive()
     }
 }
 

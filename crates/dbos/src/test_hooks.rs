@@ -110,6 +110,16 @@ pub mod points {
     /// awaited workflow's id. Failing here stands in for the poll failing.
     pub const AWAIT_WORKFLOW_RESULT: &str = "await_workflow_result";
 
+    /// In `rewind_workflows`, inside the batch's transaction, **after** the status read has locked
+    /// and passed every workflow of the batch and **before** this workflow's statements run.
+    /// Scope: the workflow id, hit once per workflow, in id order.
+    ///
+    /// Failing here at a later workflow's turn fails the batch after the earlier ones have been
+    /// rewound inside the transaction. The transaction is open, holds a pool connection, and
+    /// holds every row of the batch `FOR NO KEY UPDATE`, so a hook must not write one from another
+    /// connection: it would wait on the rewind that is waiting on it.
+    pub const REWIND_WORKFLOWS: &str = "rewind_workflows";
+
     /// In `start_queued_workflows`, **after** the claim has selected and locked the rows it will
     /// start and **before** it marks them `PENDING`. Scope: the queue name.
     ///

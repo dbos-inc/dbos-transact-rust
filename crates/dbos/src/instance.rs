@@ -7,7 +7,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::alert::AlertHandler;
 use crate::config::Config;
-use crate::db_connection::DbConnection;
+use crate::db_connection::{ApplicationConnection, DbConnection};
 use crate::enterprise::{ConductorConnection, EnterpriseEngine};
 use crate::identity::{Environment, Identity};
 use crate::registry::{Registry, RegistrySnapshot};
@@ -92,8 +92,9 @@ impl Executor {
         crate::entitlements::require(&crate::entitlements::enabled_features(config), config, &env)
             .await?;
 
-        let db_conn =
-            Arc::new(DbConnection::for_application(config, &executor_id, &app_name).await?);
+        let ApplicationConnection { db_conn, postgres } =
+            DbConnection::for_application(config, &executor_id, &app_name).await?;
+        let db_conn = Arc::new(db_conn);
 
         // Everything that can fail after the connect goes through this one block, so there is one
         // error path and it closes the handle. `connect` has already spawned the listener and the
@@ -108,6 +109,7 @@ impl Executor {
                 Some((enterprise, options)) => Some(enterprise.provider().conductor(
                     EnterpriseEngine::new(
                         &db_conn,
+                        postgres,
                         &workflows,
                         &executor_id,
                         &app_name,

@@ -65,7 +65,7 @@
 mod listener;
 mod notifier;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use async_trait::async_trait;
 use sqlx::postgres::{PgDatabaseError, PgPoolOptions, PgSeverity};
@@ -91,7 +91,7 @@ use super::types::{
     Dequeued, EncodedValue, EventRecord, Fork, ForkOptions, ForkPoint, GetEventCaller,
     IdleTransactionTimeout, InitWorkflowCaller, Message, NewQueue, NewSchedule, NewWorkflow,
     NotificationRecord, OnExistingQueue, Outcome, PollingConcurrency, QueueRecord, QueueUpdate,
-    RateLimit, RenameBatching, RenameFrom, RewindOptions, ScheduleFilter, ScheduleRecord,
+    RateLimit, RenameBatching, RenameFrom, Rewind, RewindOptions, ScheduleFilter, ScheduleRecord,
     ScheduleStatus, ScheduleUpdate, StepCaller, StepCodec, StepRecord, StepTiming, StreamRead,
     StreamRecord, Timestamp, UpdatedQueue, UpsertedQueue, VersionInfo, WakeTime, WorkflowDelay,
     WorkflowFilter, WorkflowIdReusePolicy, WorkflowOwner, WorkflowRecord, WorkflowStatus,
@@ -798,6 +798,27 @@ impl PostgresSystemDatabase {
         self.listener.is_delivering()
     }
 
+    /// The pool this handle runs its statements on, for a caller that writes SQL of its own.
+    ///
+    /// This and the next two are read only by the enterprise crate's handle, which is part of the
+    /// engine.
+    #[cfg(feature = "engine")]
+    pub(crate) fn pool(&self) -> &PgPool {
+        &self.pool
+    }
+
+    /// The schema this handle addresses, unquoted.
+    #[cfg(feature = "engine")]
+    pub(crate) fn schema(&self) -> &str {
+        &self.schema
+    }
+
+    /// How this handle retries a statement that failed for a reason that will pass.
+    #[cfg(feature = "engine")]
+    pub(crate) fn retry_policy(&self) -> RetryPolicy {
+        self.retry
+    }
+
     /// Wraps an existing pool, assuming the schema is already migrated.
     ///
     /// **Nothing is checked**, a sharded schema included: this constructor makes no query, so it
@@ -1138,6 +1159,145 @@ impl PostgresSystemDatabase {
                 _ => return Ok(roots.join(", ")),
             }
         }
+    }
+
+    /// One workflow's rewind, on the transaction of the batch it is part of, for a workflow read to
+    /// be in `status` and checked rewindable.
+    ///
+    /// Ends with the re-enqueue, guarded on `status`: [`Error::RewindInterrupted`] if the row has
+    /// moved since the read, which fails the batch and rolls back every workflow in it.
+    async fn rewind_workflow_on(
+        &self,
+        conn: &mut sqlx::PgConnection,
+        rewind: Rewind<'_>,
+        status: &WorkflowStatus,
+        options: &RewindOptions<'_>,
+    ) -> Result<(), Error> {
+        let Rewind {
+            workflow_id,
+            start_step,
+        } = rewind;
+        let tables = &self.tables;
+        let workflow_table = tables.workflow_status.as_str();
+        let events_table = tables.workflow_events.as_str();
+        let history_table = tables.workflow_events_history.as_str();
+        let streams_table = tables.streams.as_str();
+        let steps_table = tables.operation_outputs.as_str();
+        let notifications_table = tables.notifications.as_str();
+        let output_table = tables.workflow_output.as_str();
+
+        // Events first, while the history past the cut that both statements read is
+        // still there. A key published at or past the cut is deleted, then restored
+        // from its last value below the cut, if it had one. A key the discarded steps
+        // never published is left alone.
+        let published_past_cut = format!(
+            "SELECT key FROM {history_table} \
+             WHERE workflow_uuid = $1 AND function_id >= $2"
+        );
+        sqlx::query(AssertSqlSafe(format!(
+            "DELETE FROM {events_table} \
+             WHERE workflow_uuid = $1 AND key IN ({published_past_cut})"
+        )))
+        .bind(workflow_id)
+        .bind(start_step)
+        .execute(&mut *conn)
+        .await?;
+        sqlx::query(AssertSqlSafe(format!(
+            "INSERT INTO {events_table} (workflow_uuid, key, value, serialization) \
+             SELECT workflow_uuid, key, value, serialization FROM ( \
+               SELECT h.workflow_uuid, h.key, h.value, h.serialization, \
+                      row_number() OVER (PARTITION BY h.key \
+                                         ORDER BY h.function_id DESC) AS rn \
+               FROM {history_table} h \
+               WHERE h.workflow_uuid = $1 AND h.function_id < $2 \
+                 AND h.key IN ({published_past_cut}) \
+             ) latest WHERE rn = 1"
+        )))
+        .bind(workflow_id)
+        .bind(start_step)
+        .execute(&mut *conn)
+        .await?;
+
+        // Only the close — the pair `is_stream_closed` tests, which is what a reader
+        // ends on. Every other entry stays where a reader may already have found it,
+        // and the replay appends after it.
+        sqlx::query(AssertSqlSafe(format!(
+            "DELETE FROM {streams_table} \
+             WHERE workflow_uuid = $1 AND function_id >= $2 \
+               AND value = $3 AND serialization = $4"
+        )))
+        .bind(workflow_id)
+        .bind(start_step)
+        .bind(STREAM_CLOSED)
+        .bind(PORTABLE_JSON)
+        .execute(&mut *conn)
+        .await?;
+
+        for table in [steps_table, history_table] {
+            sqlx::query(AssertSqlSafe(format!(
+                "DELETE FROM {table} WHERE workflow_uuid = $1 AND function_id >= $2"
+            )))
+            .bind(workflow_id)
+            .bind(start_step)
+            .execute(&mut *conn)
+            .await?;
+        }
+
+        // A message consumed below the cut stays consumed, since its recv replays. One
+        // still unconsumed goes whenever it was sent, so the replayed recv cannot take
+        // a message meant for the run being discarded.
+        sqlx::query(AssertSqlSafe(format!(
+            "DELETE FROM {notifications_table} \
+             WHERE destination_uuid = $1 \
+               AND (consumed_by_function_id >= $2 OR consumed = FALSE)"
+        )))
+        .bind(workflow_id)
+        .bind(start_step)
+        .execute(&mut *conn)
+        .await?;
+
+        sqlx::query(AssertSqlSafe(format!(
+            "DELETE FROM {output_table} WHERE workflow_uuid = $1"
+        )))
+        .bind(workflow_id)
+        .execute(&mut *conn)
+        .await?;
+
+        // Guarded on the status the batch read: if anything moved the row since, the
+        // rewind would be re-enqueuing a workflow in a state it never checked. The
+        // legacy `output` and `error` columns are cleared with the payload row, as
+        // `record_workflow_outcome` clears them. The timeout is kept so the dequeue
+        // derives a fresh deadline.
+        let updated = sqlx::query(AssertSqlSafe(format!(
+            "UPDATE {workflow_table} SET status = 'ENQUEUED', \
+             queue_name = COALESCE($3, NULLIF(queue_name, ''), $6), \
+             queue_partition_key = COALESCE($4, NULLIF(queue_partition_key, '')), \
+             application_version = COALESCE($5, application_version), \
+             recovery_attempts = 0, owner_xid = NULL, \
+             workflow_deadline_epoch_ms = NULL, deduplication_id = NULL, \
+             started_at_epoch_ms = NULL, completed_at = NULL, \
+             output = NULL, error = NULL, updated_at = {NOW_MS_SQL}, \
+             suspend_key = NULL \
+             WHERE workflow_uuid = $1 AND status = $2"
+        )))
+        .bind(workflow_id)
+        .bind(status.as_str())
+        .bind(options.queue_name)
+        .bind(options.queue_partition_key)
+        .bind(options.application_version)
+        .bind(INTERNAL_QUEUE)
+        .execute(&mut *conn)
+        .await?
+        .rows_affected();
+        if updated != 1 {
+            return Err(Error::RewindInterrupted {
+                workflow_id: workflow_id.to_owned(),
+                status: status.as_str().to_owned(),
+            });
+        }
+
+        tracing::debug!(workflow_id, start_step, "rewound workflow");
+        Ok(())
     }
 
     /// Runs `work` as a durable step, on a transaction the step's checkpoint shares.
@@ -5699,179 +5859,109 @@ impl SystemDatabase for PostgresSystemDatabase {
             .await
     }
 
-    async fn rewind_workflow(
+    async fn rewind_workflows(
         &self,
-        workflow_id: &str,
-        start_step: i32,
+        rewinds: &[Rewind<'_>],
         options: &RewindOptions<'_>,
         caller: Option<StepCaller<'_>>,
     ) -> Result<(), Error> {
-        if start_step < 0 {
-            return Err(Error::InvalidInput {
-                field: "start_step".into(),
-                detail: format!("must not be negative, got {start_step}"),
-            });
+        // Empty and uncheckpointed, so there is nothing to record and nothing to run: see
+        // `cancel_workflows` for why the caller decides this.
+        if rewinds.is_empty() && caller.is_none() {
+            return Ok(());
+        }
+        // Every pair is checked, a repeated one included, so a batch is refused for what it was
+        // given rather than for what is left of it once the repeats are dropped.
+        for rewind in rewinds {
+            rewind.validate()?;
         }
         options.validate()?;
-        let tables = &self.tables;
+
+        // Once per workflow, its first listing winning: a second rewind of a workflow in the same
+        // transaction would find the status the first one wrote rather than the one read for it,
+        // and refuse the batch. In id order, which is the order the rows are written and so
+        // locked, so two batches that share workflows cannot deadlock each other.
+        let mut first_listing: BTreeMap<&str, i32> = BTreeMap::new();
+        for rewind in rewinds {
+            first_listing
+                .entry(rewind.workflow_id)
+                .or_insert(rewind.start_step);
+        }
+        let targets: Vec<Rewind<'_>> = first_listing
+            .into_iter()
+            .map(|(workflow_id, start_step)| Rewind {
+                workflow_id,
+                start_step,
+            })
+            .collect();
+        let workflow_ids: Vec<&str> = targets.iter().map(|target| target.workflow_id).collect();
+        let (targets, workflow_ids) = (targets.as_slice(), workflow_ids.as_slice());
+        let workflow_table = self.tables.workflow_status.as_str();
         let started_at = Timestamp::now();
 
-        with_retry(&self.retry, "rewind_workflow", move || async move {
+        with_retry(&self.retry, "rewind_workflows", move || async move {
             self.run_transactional_step(
                 caller,
                 step_names::REWIND_WORKFLOW,
                 started_at,
                 |mut tx| async move {
-                    let workflow_table = tables.workflow_status.as_str();
-                    let events_table = tables.workflow_events.as_str();
-                    let history_table = tables.workflow_events_history.as_str();
-                    let streams_table = tables.streams.as_str();
-                    let steps_table = tables.operation_outputs.as_str();
-                    let notifications_table = tables.notifications.as_str();
-                    let output_table = tables.workflow_output.as_str();
-
-                    // Locked, so that two rewinds of one workflow run one after the other. The
-                    // second then reads the status the first left, `ENQUEUED`, and is refused
-                    // for it. Unlocked, both would pass the check below, and the second's event
-                    // restore would collide with the first's: an integrity violation, recorded
-                    // as a calling workflow's answer. `FOR NO KEY UPDATE`, as the owner check
-                    // takes it, so inserts that reference the row, such as a message sent to the
-                    // workflow, don't wait on the rewind.
-                    let status: Option<String> = sqlx::query_scalar(AssertSqlSafe(format!(
-                        "SELECT status FROM {workflow_table} WHERE workflow_uuid = $1 \
-                         FOR NO KEY UPDATE"
-                    )))
-                    .bind(workflow_id)
-                    .fetch_optional(&mut *tx)
-                    .await?;
-                    let Some(status) = status else {
-                        return Err(Error::NonExistentWorkflow {
-                            workflow_ids: vec![workflow_id.to_owned()],
-                        });
-                    };
-                    // Only a terminal workflow is rewound. One that may be running is refused: its
-                    // own execution replays from the history this would delete, and a status this
-                    // build does not know may be running too. `MAX_RECOVERY_ATTEMPTS_EXCEEDED` is
-                    // terminal and passes, deliberately — see the trait method.
-                    let status = WorkflowStatus::from(status);
-                    if !status.is_terminal() {
-                        return Err(Error::WorkflowNotRewindable {
-                            workflow_id: workflow_id.to_owned(),
-                            status: status.as_str().to_owned(),
-                        });
+                    // Reached only with a caller, whose step is recorded all the same.
+                    if targets.is_empty() {
+                        return Ok((tx, ()));
                     }
 
-                    // Events first, while the history past the cut that both statements read is
-                    // still there. A key published at or past the cut is deleted, then restored
-                    // from its last value below the cut, if it had one. A key the discarded steps
-                    // never published is left alone.
-                    let published_past_cut = format!(
-                        "SELECT key FROM {history_table} \
-                         WHERE workflow_uuid = $1 AND function_id >= $2"
-                    );
-                    sqlx::query(AssertSqlSafe(format!(
-                        "DELETE FROM {events_table} \
-                         WHERE workflow_uuid = $1 AND key IN ({published_past_cut})"
+                    // One read for the batch, locking every row. Locked, so two rewinds that
+                    // share a workflow run one after the other: the second waits, then reads the
+                    // status the first left, `ENQUEUED`, and is refused for it. Unlocked, both
+                    // would pass the check below, and the second's event restore would collide
+                    // with the first's: an integrity violation, recorded as a calling workflow's
+                    // answer. In id order, so two batches that share workflows take their locks in
+                    // the same order rather than deadlocking. `FOR NO KEY UPDATE`, as the owner
+                    // check takes it, so inserts that reference a row, such as a message sent to
+                    // the workflow, don't wait on the rewind. Each re-enqueue is still guarded on
+                    // the status read here.
+                    let rows: Vec<(String, String)> = sqlx::query_as(AssertSqlSafe(format!(
+                        "SELECT workflow_uuid, status FROM {workflow_table} \
+                         WHERE workflow_uuid = ANY($1) \
+                         ORDER BY workflow_uuid FOR NO KEY UPDATE"
                     )))
-                    .bind(workflow_id)
-                    .bind(start_step)
-                    .execute(&mut *tx)
+                    .bind(workflow_ids)
+                    .fetch_all(&mut *tx)
                     .await?;
-                    sqlx::query(AssertSqlSafe(format!(
-                        "INSERT INTO {events_table} (workflow_uuid, key, value, serialization) \
-                         SELECT workflow_uuid, key, value, serialization FROM ( \
-                           SELECT h.workflow_uuid, h.key, h.value, h.serialization, \
-                                  row_number() OVER (PARTITION BY h.key \
-                                                     ORDER BY h.function_id DESC) AS rn \
-                           FROM {history_table} h \
-                           WHERE h.workflow_uuid = $1 AND h.function_id < $2 \
-                             AND h.key IN ({published_past_cut}) \
-                         ) latest WHERE rn = 1"
-                    )))
-                    .bind(workflow_id)
-                    .bind(start_step)
-                    .execute(&mut *tx)
-                    .await?;
+                    let mut found: HashMap<String, String> = rows.into_iter().collect();
 
-                    // Only the close — the pair `is_stream_closed` tests, which is what a reader
-                    // ends on. Every other entry stays where a reader may already have found it,
-                    // and the replay appends after it.
-                    sqlx::query(AssertSqlSafe(format!(
-                        "DELETE FROM {streams_table} \
-                         WHERE workflow_uuid = $1 AND function_id >= $2 \
-                           AND value = $3 AND serialization = $4"
-                    )))
-                    .bind(workflow_id)
-                    .bind(start_step)
-                    .bind(STREAM_CLOSED)
-                    .bind(PORTABLE_JSON)
-                    .execute(&mut *tx)
-                    .await?;
-
-                    for table in [steps_table, history_table] {
-                        sqlx::query(AssertSqlSafe(format!(
-                            "DELETE FROM {table} WHERE workflow_uuid = $1 AND function_id >= $2"
-                        )))
-                        .bind(workflow_id)
-                        .bind(start_step)
-                        .execute(&mut *tx)
-                        .await?;
+                    // Every workflow is checked before any is touched, so the refusal names the
+                    // first offender in id order whatever the others are.
+                    let mut statuses = Vec::with_capacity(targets.len());
+                    for target in targets {
+                        let Some(status) = found.remove(target.workflow_id) else {
+                            return Err(Error::NonExistentWorkflow {
+                                workflow_ids: vec![target.workflow_id.to_owned()],
+                            });
+                        };
+                        // Only a terminal workflow is rewound. One that may be running is refused:
+                        // its own execution replays from the history this would delete, and a
+                        // status this build does not know may be running too.
+                        // `MAX_RECOVERY_ATTEMPTS_EXCEEDED` is terminal and passes, deliberately —
+                        // see the trait method.
+                        let status = WorkflowStatus::from(status);
+                        if !status.is_terminal() {
+                            return Err(Error::WorkflowNotRewindable {
+                                workflow_id: target.workflow_id.to_owned(),
+                                status: status.as_str().to_owned(),
+                            });
+                        }
+                        statuses.push(status);
                     }
 
-                    // A message consumed below the cut stays consumed, since its recv replays. One
-                    // still unconsumed goes whenever it was sent, so the replayed recv cannot take
-                    // a message meant for the run being discarded.
-                    sqlx::query(AssertSqlSafe(format!(
-                        "DELETE FROM {notifications_table} \
-                         WHERE destination_uuid = $1 \
-                           AND (consumed_by_function_id >= $2 OR consumed = FALSE)"
-                    )))
-                    .bind(workflow_id)
-                    .bind(start_step)
-                    .execute(&mut *tx)
-                    .await?;
-
-                    sqlx::query(AssertSqlSafe(format!(
-                        "DELETE FROM {output_table} WHERE workflow_uuid = $1"
-                    )))
-                    .bind(workflow_id)
-                    .execute(&mut *tx)
-                    .await?;
-
-                    // Guarded on the status read above as well as locked by it: if anything moved
-                    // the row since, the rewind would be re-enqueuing a workflow in a state it
-                    // never checked. The legacy `output` and `error` columns are cleared with the
-                    // payload row, as `record_workflow_outcome` clears them. The timeout is kept
-                    // so the dequeue derives a fresh deadline.
-                    let updated = sqlx::query(AssertSqlSafe(format!(
-                        "UPDATE {workflow_table} SET status = 'ENQUEUED', \
-                         queue_name = COALESCE($3, NULLIF(queue_name, ''), $6), \
-                         queue_partition_key = COALESCE($4, NULLIF(queue_partition_key, '')), \
-                         application_version = COALESCE($5, application_version), \
-                         recovery_attempts = 0, owner_xid = NULL, \
-                         workflow_deadline_epoch_ms = NULL, deduplication_id = NULL, \
-                         started_at_epoch_ms = NULL, completed_at = NULL, \
-                         output = NULL, error = NULL, updated_at = {NOW_MS_SQL}, \
-                         suspend_key = NULL \
-                         WHERE workflow_uuid = $1 AND status = $2"
-                    )))
-                    .bind(workflow_id)
-                    .bind(status.as_str())
-                    .bind(options.queue_name)
-                    .bind(options.queue_partition_key)
-                    .bind(options.application_version)
-                    .bind(INTERNAL_QUEUE)
-                    .execute(&mut *tx)
-                    .await?
-                    .rows_affected();
-                    if updated != 1 {
-                        return Err(Error::RewindInterrupted {
-                            workflow_id: workflow_id.to_owned(),
-                            status: status.as_str().to_owned(),
-                        });
+                    for (target, status) in targets.iter().zip(&statuses) {
+                        test_hook!(
+                            crate::test_hooks::points::REWIND_WORKFLOWS,
+                            target.workflow_id
+                        )?;
+                        self.rewind_workflow_on(&mut tx, *target, status, options)
+                            .await?;
                     }
-
-                    tracing::debug!(workflow_id, start_step, "rewound workflow");
                     Ok((tx, ()))
                 },
             )

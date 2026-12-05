@@ -7,7 +7,7 @@ use dbos::sysdb::types::{
     DebounceRequest, DequeueStop, Dequeued, EncodedValue, Fork, ForkOptions, ForkPoint,
     GetEventCaller, InitWorkflowCaller, Message, NewQueue, NewSchedule, NewWorkflow,
     OnExistingQueue, Outcome, OutcomeWrite, PollingConcurrency, QualifiedWorkflowName, QueueRecord,
-    QueueUpdate, RateLimit, RenameBatching, RenameFrom, RewindOptions, ScheduleFilter,
+    QueueUpdate, RateLimit, RenameBatching, RenameFrom, Rewind, RewindOptions, ScheduleFilter,
     ScheduleStatus, ScheduleUpdate, StepCaller, StepCodec, StepTiming, Timestamp, WorkflowDelay,
     WorkflowFilter, WorkflowIdReusePolicy, WorkflowRecord, WorkflowStatus, WrittenBy,
 };
@@ -2415,9 +2415,16 @@ async fn management_keeps_the_queue_a_workflow_was_on() {
     sys.cancel_workflows(&["wf-rewound"], false, None, None)
         .await
         .unwrap();
-    sys.rewind_workflow("wf-rewound", 0, &RewindOptions::default(), None)
-        .await
-        .unwrap();
+    sys.rewind_workflows(
+        &[Rewind {
+            workflow_id: "wf-rewound",
+            start_step: 0,
+        }],
+        &RewindOptions::default(),
+        None,
+    )
+    .await
+    .unwrap();
     assert_eq!(
         queue_columns(&sys, "wf-rewound").await,
         columns("keep-queue", "p0", 3)
@@ -2426,9 +2433,11 @@ async fn management_keeps_the_queue_a_workflow_was_on() {
     sys.cancel_workflows(&["wf-rewound"], false, None, None)
         .await
         .unwrap();
-    sys.rewind_workflow(
-        "wf-rewound",
-        0,
+    sys.rewind_workflows(
+        &[Rewind {
+            workflow_id: "wf-rewound",
+            start_step: 0,
+        }],
         &RewindOptions {
             queue_partition_key: Some("p2"),
             ..RewindOptions::default()
@@ -2445,9 +2454,11 @@ async fn management_keeps_the_queue_a_workflow_was_on() {
     sys.cancel_workflows(&["wf-rewound"], false, None, None)
         .await
         .unwrap();
-    sys.rewind_workflow(
-        "wf-rewound",
-        0,
+    sys.rewind_workflows(
+        &[Rewind {
+            workflow_id: "wf-rewound",
+            start_step: 0,
+        }],
         &RewindOptions {
             queue_name: Some("other-queue"),
             ..RewindOptions::default()
@@ -10072,9 +10083,16 @@ async fn a_rewind_keeps_stream_entries_and_the_rerun_appends_after_them() {
     let (sys, db) = sysdb().await;
     finished_stream_writer(&sys, "wf-rewind-stream", &["\"a\"", "\"b\""], false).await;
 
-    sys.rewind_workflow("wf-rewind-stream", 0, &RewindOptions::default(), None)
-        .await
-        .unwrap();
+    sys.rewind_workflows(
+        &[Rewind {
+            workflow_id: "wf-rewind-stream",
+            start_step: 0,
+        }],
+        &RewindOptions::default(),
+        None,
+    )
+    .await
+    .unwrap();
     assert_eq!(
         stream_values(&sys, "wf-rewind-stream", "progress").await,
         ["\"a\"", "\"b\""],
@@ -10114,9 +10132,16 @@ async fn a_rewind_past_a_close_reopens_the_stream() {
         ["\"a\"", dbos::sysdb::STREAM_CLOSED],
     );
 
-    sys.rewind_workflow("wf-reopened", 0, &RewindOptions::default(), None)
-        .await
-        .unwrap();
+    sys.rewind_workflows(
+        &[Rewind {
+            workflow_id: "wf-reopened",
+            start_step: 0,
+        }],
+        &RewindOptions::default(),
+        None,
+    )
+    .await
+    .unwrap();
     assert_eq!(
         stream_values(&sys, "wf-reopened", "progress").await,
         ["\"a\""],
@@ -10148,9 +10173,16 @@ async fn a_rewind_above_a_close_keeps_it() {
     finished_stream_writer(&sys, "wf-still-closed", &["\"a\""], true).await;
 
     // The close is step 1, so a cut at 2 is above it.
-    sys.rewind_workflow("wf-still-closed", 2, &RewindOptions::default(), None)
-        .await
-        .unwrap();
+    sys.rewind_workflows(
+        &[Rewind {
+            workflow_id: "wf-still-closed",
+            start_step: 2,
+        }],
+        &RewindOptions::default(),
+        None,
+    )
+    .await
+    .unwrap();
     assert_eq!(
         stream_values(&sys, "wf-still-closed", "progress").await,
         ["\"a\"", dbos::sysdb::STREAM_CLOSED],
@@ -10188,9 +10220,16 @@ async fn a_rewind_deletes_only_a_close_labelled_as_one() {
     .await
     .unwrap();
 
-    sys.rewind_workflow("wf-lookalike", 0, &RewindOptions::default(), None)
-        .await
-        .unwrap();
+    sys.rewind_workflows(
+        &[Rewind {
+            workflow_id: "wf-lookalike",
+            start_step: 0,
+        }],
+        &RewindOptions::default(),
+        None,
+    )
+    .await
+    .unwrap();
     assert_eq!(
         stream_values(&sys, "wf-lookalike", "progress").await,
         [dbos::sysdb::STREAM_CLOSED],
@@ -10206,9 +10245,11 @@ async fn a_rewind_refuses_an_empty_option() {
     finished_stream_writer(&sys, "wf-empty-option", &[], false).await;
 
     let refused = sys
-        .rewind_workflow(
-            "wf-empty-option",
-            0,
+        .rewind_workflows(
+            &[Rewind {
+                workflow_id: "wf-empty-option",
+                start_step: 0,
+            }],
             &RewindOptions {
                 application_version: Some(""),
                 ..RewindOptions::default()
@@ -10222,7 +10263,14 @@ async fn a_rewind_refuses_an_empty_option() {
         "{refused:?}"
     );
     let refused = sys
-        .rewind_workflow("wf-empty-option", -1, &RewindOptions::default(), None)
+        .rewind_workflows(
+            &[Rewind {
+                workflow_id: "wf-empty-option",
+                start_step: -1,
+            }],
+            &RewindOptions::default(),
+            None,
+        )
         .await
         .unwrap_err();
     assert!(
@@ -10270,8 +10318,15 @@ async fn a_rewind_waits_for_a_concurrent_one_and_is_refused() {
     let rewinding = {
         let sys = std::sync::Arc::clone(&sys);
         tokio::spawn(async move {
-            sys.rewind_workflow(id, 0, &RewindOptions::default(), None)
-                .await
+            sys.rewind_workflows(
+                &[Rewind {
+                    workflow_id: id,
+                    start_step: 0,
+                }],
+                &RewindOptions::default(),
+                None,
+            )
+            .await
         })
     };
     let mut waiting = false;
@@ -17583,7 +17638,14 @@ async fn a_suspended_workflow_is_active() {
     );
 
     let err = sys
-        .rewind_workflow("wf-suspended", 0, &RewindOptions::default(), None)
+        .rewind_workflows(
+            &[Rewind {
+                workflow_id: "wf-suspended",
+                start_step: 0,
+            }],
+            &RewindOptions::default(),
+            None,
+        )
         .await
         .expect_err("a suspended workflow was rewound");
     let Error::WorkflowNotRewindable { status, .. } = err else {
@@ -17720,7 +17782,14 @@ async fn an_unknown_status_reads_as_its_stored_string() {
     assert_eq!(awaited, AwaitedStream::TimedOut, "the stream read as ended");
 
     let err = sys
-        .rewind_workflow("wf-newer", 0, &RewindOptions::default(), None)
+        .rewind_workflows(
+            &[Rewind {
+                workflow_id: "wf-newer",
+                start_step: 0,
+            }],
+            &RewindOptions::default(),
+            None,
+        )
         .await
         .expect_err("a workflow in an unknown status was rewound");
     let Error::WorkflowNotRewindable { status, .. } = err else {
@@ -18000,9 +18069,16 @@ async fn cancel_resume_and_rewind_clear_suspend_key() {
     .execute(&db.pool().await)
     .await
     .unwrap();
-    sys.rewind_workflow("wf-rewound", 0, &RewindOptions::default(), None)
-        .await
-        .unwrap();
+    sys.rewind_workflows(
+        &[Rewind {
+            workflow_id: "wf-rewound",
+            start_step: 0,
+        }],
+        &RewindOptions::default(),
+        None,
+    )
+    .await
+    .unwrap();
     assert_eq!(suspend_key(&db, "wf-rewound").await, None, "rewind kept it");
 
     suspend(&sys, &db, "wf-source", "approvals", LATER).await;
