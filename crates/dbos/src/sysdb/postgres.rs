@@ -156,6 +156,7 @@ fn empty_to_none<S: AsRef<str>>(value: Option<S>) -> Option<S> {
 /// | `57…` | operator intervention — shutdown, cannot connect now | connection |
 /// | `53…` | insufficient resources — out of memory, too many connections | connection |
 /// | `40001`, `40P01` | serialization failure, deadlock detected | conflict |
+/// | `55P03` | lock not available — a `NOWAIT` lock, or a wait past `lock_timeout` | conflict |
 /// | `25P03` | the session sat idle in a transaction too long, and was ended | connection |
 /// | `08P01` at `ERROR` | protocol violation — a malformed request | permanent |
 /// | `57014` | statement cancelled — but see CockroachDB's drain below | permanent |
@@ -173,6 +174,13 @@ fn empty_to_none<S: AsRef<str>>(value: Option<S>) -> Option<S> {
 /// is a rejection like any other; `40003`, statement completion unknown, is how CockroachDB reports
 /// an ambiguous result, where the transaction may have committed and a replay could apply it
 /// twice. Both are permanent, so they reach the caller.
+///
+/// **`55P03` is a conflict too, by exact code.** Another transaction holds the lock and will let
+/// go of it, and the statement that waited aborted its own transaction, so a replay starts clean.
+/// Refused, it would be recorded as a durable call's answer, and every replay would return a lock
+/// wait that ended long ago. The rest of class `55` says an object is not in a state the request
+/// needs, which is no contention, and stays permanent. A caller that expects to lose a lock to a
+/// peer, such as a queue claim's `NOWAIT`, turns conflict replay off and sees it at once.
 ///
 /// **Two codes are carved out of the connection classes**, because asking again cannot help.
 /// `57014` is a statement cancelled while the connection stayed healthy, by `statement_timeout`
@@ -241,7 +249,7 @@ fn classify_sqlstate(
     severity: Option<PgSeverity>,
     message: Option<&str>,
 ) -> BackendErrorKind {
-    if matches!(code, "40001" | "40P01") {
+    if matches!(code, "40001" | "40P01" | "55P03") {
         return BackendErrorKind::Conflict;
     }
     // Inside the connection classes, but nothing a reconnect cures; see [`classify`].
@@ -9570,19 +9578,20 @@ mod tests {
         );
     }
 
-    /// Only the two codes that mean "rolled back so a peer could commit" are conflicts. The rest
-    /// of class 40 is refused like any other error: `40002` failed a constraint at commit, and
-    /// `40003` may have committed, so replaying either would be wrong.
+    /// Only the codes that mean "lost to a peer, and rolled back" are conflicts: a serialization
+    /// failure, a deadlock and a lock not available. The rest of class 40 is refused like any
+    /// other error: `40002` failed a constraint at commit, and `40003` may have committed, so
+    /// replaying either would be wrong. The rest of class 55 is no contention.
     #[test]
-    fn only_serialization_failures_and_deadlocks_are_conflicts() {
-        for code in ["40001", "40P01"] {
+    fn only_lost_races_are_conflicts() {
+        for code in ["40001", "40P01", "55P03"] {
             assert_eq!(
                 classify_sqlstate(code, Some(PgSeverity::Error), None),
                 BackendErrorKind::Conflict,
                 "{code}"
             );
         }
-        for code in ["40000", "40002", "40003"] {
+        for code in ["40000", "40002", "40003", "55000", "55006"] {
             assert_eq!(
                 classify_sqlstate(code, Some(PgSeverity::Error), None),
                 BackendErrorKind::Permanent,

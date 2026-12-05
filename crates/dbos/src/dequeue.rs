@@ -830,10 +830,9 @@ async fn dispatch(
 
 /// How a dequeue lost a race to a peer, as opposed to failing.
 ///
-/// Both kinds reach the poll loop as they happened: the dequeue replays neither. A lock conflict is
-/// [`BackendErrorKind::Permanent`](crate::sysdb::BackendErrorKind::Permanent) to the retry layer,
-/// and the dequeue turns conflict replay off, so a serialization failure is returned on the first
-/// attempt. Asking again later is exactly what this caller does, and it is the caller that knows
+/// Both kinds reach the poll loop as they happened: the dequeue replays neither. Both are
+/// [`BackendErrorKind::Conflict`](crate::sysdb::BackendErrorKind::Conflict) to the retry layer,
+/// and the dequeue turns conflict replay off, so each is returned on the first attempt. Asking again later is exactly what this caller does, and it is the caller that knows
 /// how much later.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Contention {
@@ -960,7 +959,7 @@ mod tests {
     /// lengthens the polling interval.
     #[test]
     fn only_a_serialization_failure_backs_off() {
-        let locked = contention(&backend("55P03", BackendErrorKind::Permanent));
+        let locked = contention(&backend("55P03", BackendErrorKind::Conflict));
         assert_eq!(locked, Some(Contention::LockNotAvailable));
         assert!(!locked.unwrap().backs_off());
 

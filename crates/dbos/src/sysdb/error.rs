@@ -437,8 +437,8 @@ pub enum BackendErrorKind {
     /// Retried by default. A caller that would rather see the failure than block can opt out
     /// with [`super::retry::RetryPolicy::retry_connection_errors`].
     Connection,
-    /// A transaction conflict the database has already rolled back: a serialization failure or a
-    /// deadlock.
+    /// A transaction conflict the database has already rolled back: a serialization failure, a
+    /// deadlock, or a lock another transaction held (`NOWAIT`, or a wait past `lock_timeout`).
     ///
     /// The database is working; it asked this transaction to step aside so another could commit.
     /// Replaying it is safe because nothing of it was kept. Replayed by default; a caller can opt

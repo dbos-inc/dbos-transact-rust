@@ -1035,8 +1035,8 @@ mod tests {
             points::STEP_CHECK,
             &id,
             crate::sysdb::Error::Backend(BackendError {
-                message: "injected: canceling statement due to lock timeout".to_owned(),
-                sqlstate: Some("55P03".to_owned()),
+                message: "injected: canceling statement due to statement timeout".to_owned(),
+                sqlstate: Some("57014".to_owned()),
                 kind: BackendErrorKind::Permanent,
             }),
         );
@@ -1062,7 +1062,7 @@ mod tests {
             matches!(
                 &failed,
                 Error::SystemDatabase(crate::sysdb::Error::Backend(BackendError { sqlstate, .. }))
-                    if sqlstate.as_deref() == Some("55P03")
+                    if sqlstate.as_deref() == Some("57014")
             ),
             "{failed:?}"
         );
