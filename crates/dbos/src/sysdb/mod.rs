@@ -679,14 +679,15 @@ pub trait SystemDatabase: Send + Sync {
     /// [`fork_workflows`](Self::fork_workflows), which explains what that buys and why this whole
     /// surface takes it.
     ///
-    /// The descendants are collected *before* the transaction, unlike
-    /// [`cancel_workflows`](Self::cancel_workflows)'s cascade, because there is no race a
-    /// transaction could close: a parent stops spawning when its row goes, which is after the walk
-    /// rather than during it, and moving the walk inside would not change that at READ COMMITTED. A
-    /// child committed between the walk and the delete survives its parent, with
-    /// `parent_workflow_id` naming a row that is gone — nothing constrains that column. Deleting a
-    /// tree that is still running is inherently that: [`cancel_workflows`](Self::cancel_workflows)
-    /// first is what makes it a tree that has stopped.
+    /// **The descendants are collected inside the step**, after its replay check, as is the
+    /// refusal of a workflow deleting itself or a tree it is inside: a failure of either is the
+    /// delete's recorded answer, and a replay reads it back rather than walking the tree again.
+    /// The walk closes no race by being in the transaction: a parent stops spawning when its row
+    /// goes, and at READ COMMITTED each read sees what has committed by then. A child committed
+    /// between the walk and the delete survives its parent, with `parent_workflow_id` naming a row
+    /// that is gone — nothing constrains that column. Deleting a tree that is still running is
+    /// inherently that: [`cancel_workflows`](Self::cancel_workflows) first is what makes it a tree
+    /// that has stopped.
     async fn delete_workflows(
         &self,
         workflow_ids: &[&str],

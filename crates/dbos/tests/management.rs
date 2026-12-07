@@ -3377,6 +3377,68 @@ async fn a_refused_self_cancel_is_recorded_and_replayed() {
     dbos.shutdown().await;
 }
 
+/// **A refused self-delete is the delete's recorded answer too**, decided inside the step from a
+/// walk taken there. A fork from the step after it replays the refusal: the fork is a different
+/// workflow, so deciding afresh would let it delete the original.
+#[tokio::test]
+async fn a_refused_self_delete_is_recorded_and_replayed() {
+    let db = test_database().await;
+    let dbos = DBOS::new(config("delete-refusal-replay-app", &db));
+    let workflow = dbos
+        .register_workflow("delete-refused-then-on", {
+            let dbos = dbos.clone();
+            move |own_id: String| {
+                let dbos = dbos.clone();
+                async move {
+                    let refused = dbos
+                        .delete_all(&[&own_id], Children::Include)
+                        .await
+                        .expect_err("the workflow deleted itself")
+                        .to_string();
+                    let after = dbos::step("after", || async { Ok::<_, Error>(7u32) }).await?;
+                    Ok::<_, Error>((refused, after))
+                }
+            }
+        })
+        .unwrap();
+    dbos.launch().await.expect("launch failed");
+
+    let id = "delete-refused-and-recorded";
+    let original = workflow
+        .run_with(
+            id.to_owned(),
+            dbos::RunOptions {
+                workflow_id: Some(id),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("the workflow failed");
+    assert!(original.0.contains("cannot delete itself"), "{original:?}");
+    let steps = dbos.list_workflow_steps(id).await.unwrap();
+    assert_eq!(steps.len(), 2, "{steps:?}");
+    assert!(
+        steps[0].error.is_some(),
+        "the refusal is recorded: {steps:?}"
+    );
+
+    let forked = dbos
+        .fork::<(String, u32), Error>(id, 1)
+        .await
+        .expect("fork failed");
+    let replayed = tokio::time::timeout(Duration::from_secs(10), forked.result())
+        .await
+        .expect("the fork never finished")
+        .expect("the fork failed");
+    assert_eq!(replayed, original, "the fork replays the recorded refusal");
+    assert!(
+        reader(&db).await.get_workflow(id).await.unwrap().is_some(),
+        "the fork deleted the original"
+    );
+
+    dbos.shutdown().await;
+}
+
 /// **The cascade is refused from further down too**, through a grandparent, from inside a step,
 /// and when the caller is one of several ids named. Each refusal comes before anything moves, so
 /// the other ids named alongside are left as they were: one held `DELAYED`, which a cancel would

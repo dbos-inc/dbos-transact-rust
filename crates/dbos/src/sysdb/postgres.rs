@@ -3328,6 +3328,46 @@ impl PostgresSystemDatabase {
         .await?;
         Ok(children)
     }
+
+    /// Every descendant of `workflow_id`, level by level, on `conn`: the walk behind
+    /// [`get_workflow_children`](SystemDatabase::get_workflow_children), and the one
+    /// `delete_workflows` takes inside its step.
+    async fn descendants_on(
+        &self,
+        conn: &mut sqlx::PgConnection,
+        workflow_id: &str,
+    ) -> Result<Vec<String>, Error> {
+        // `descendants` owns every id and the frontier is a *range* into it, because each level
+        // is appended in order — so an id is allocated twice, once by the driver and once for the
+        // dedup set, rather than three times. The root is excluded by comparison rather than by
+        // seeding `seen` with a copy of it, which also states the contract: a workflow is not its
+        // own descendant.
+        let mut seen = std::collections::HashSet::new();
+        let mut descendants: Vec<String> = Vec::new();
+        let mut absorb = |into: &mut Vec<String>, children: Vec<String>| {
+            for child in children {
+                if child != workflow_id && seen.insert(child.clone()) {
+                    into.push(child);
+                }
+            }
+        };
+
+        absorb(
+            &mut descendants,
+            self.direct_children(conn, &[workflow_id]).await?,
+        );
+
+        // Level by level. Terminates because `seen` only grows, so a cycle — which the data
+        // should not contain — stops rather than looping.
+        let mut start = 0;
+        while start < descendants.len() {
+            let end = descendants.len();
+            let children = self.direct_children(conn, &descendants[start..end]).await?;
+            start = end;
+            absorb(&mut descendants, children);
+        }
+        Ok(descendants)
+    }
 }
 
 /// Every column of `operation_outputs` [`step_from_row`] reads, except `workflow_uuid`.
@@ -4883,45 +4923,13 @@ impl SystemDatabase for PostgresSystemDatabase {
     }
 
     async fn get_workflow_children(&self, workflow_id: &str) -> Result<Vec<String>, Error> {
-        // The retry wraps the whole walk, and the accumulators sit inside it. Unlike the
-        // cascade in `cancel_workflows`, every statement here is a read, so restarting from the
-        // root reproduces the same answer — there is nothing a failed attempt did that a later
-        // one needs to know about.
+        // The retry wraps the whole walk. Unlike the cascade in `cancel_workflows`, every
+        // statement here is a read, so restarting from the root reproduces the same answer —
+        // there is nothing a failed attempt did that a later one needs to know about.
         with_retry(&self.retry, "get_workflow_children", move || async move {
-            // `descendants` owns every id and the frontier is a *range* into it, because each
-            // level is appended in order — so an id is allocated twice, once by the driver and
-            // once for the dedup set, rather than three times. The root is excluded by
-            // comparison rather than by seeding `seen` with a copy of it, which also states the
-            // contract: a workflow is not its own descendant.
             // One connection for the whole walk, rather than one per level from the pool.
             let mut conn = self.pool.acquire().await?;
-            let mut seen = std::collections::HashSet::new();
-            let mut descendants: Vec<String> = Vec::new();
-            let mut absorb = |into: &mut Vec<String>, children: Vec<String>| {
-                for child in children {
-                    if child != workflow_id && seen.insert(child.clone()) {
-                        into.push(child);
-                    }
-                }
-            };
-
-            absorb(
-                &mut descendants,
-                self.direct_children(&mut conn, &[workflow_id]).await?,
-            );
-
-            // Level by level. Terminates because `seen` only grows, so a cycle —
-            // which the data should not contain — stops rather than looping.
-            let mut start = 0;
-            while start < descendants.len() {
-                let end = descendants.len();
-                let children = self
-                    .direct_children(&mut conn, &descendants[start..end])
-                    .await?;
-                start = end;
-                absorb(&mut descendants, children);
-            }
-            Ok(descendants)
+            self.descendants_on(&mut conn, workflow_id).await
         })
         .await
     }
@@ -5709,57 +5717,7 @@ impl SystemDatabase for PostgresSystemDatabase {
         if workflow_ids.is_empty() && caller.is_none() {
             return Ok(0);
         }
-        // Descendants arrive owned from the database and are kept alive here; the roots stay
-        // borrowed, so `targets` copies pointers rather than strings.
-        //
-        // Collected before the transaction rather than inside it, unlike the cascade in
-        // `cancel_workflows`: this is a read, and moving it inside would close no race. A parent
-        // stops spawning when its row goes, which is after the walk either way, and at READ
-        // COMMITTED a statement inside the transaction sees concurrent commits just as one
-        // outside does. A child born between the walk and the delete outlives its parent —
-        // `parent_workflow_id` has no constraint on it — which is what cancelling first avoids.
-        //
-        // What the placement costs is that a replay walks the tree again before finding its
-        // checkpoint and throwing the answer away — reads, and only when a workflow is the one
-        // deleting.
-        let mut children: Vec<String> = Vec::new();
-        if delete_children {
-            for id in workflow_ids {
-                children.extend(self.get_workflow_children(id).await?);
-            }
-        }
-        let mut targets: Vec<&str> = workflow_ids.to_vec();
-        targets.extend(children.iter().map(String::as_str));
-        targets.sort_unstable();
-        targets.dedup();
-
-        // A workflow cannot delete itself, and cannot delete an ancestor whose tree it is inside.
-        // The checkpoint for this step is written to `operation_outputs` in the same transaction as
-        // the delete, so it would land as an orphan of the status row the delete just removed, and
-        // the workflow would go on running with no row to record its outcome on. (Before migration
-        // 112 dropped the foreign key, the same insert failed outright and took the delete down
-        // with it.) Refused here, before anything runs, so the caller hears why.
-        //
-        // Only the caller's own id is checked, not its ancestry: an ancestor is a target only when
-        // it was named with `delete_children`, and then the walk above has already put the caller
-        // in `targets`. A parent deleted on its own leaves this workflow's row alone.
-        if let Some(StepCaller {
-            workflow_id: caller_id,
-            ..
-        }) = caller
-            && targets.contains(&caller_id)
-        {
-            return Err(Error::InvalidInput {
-                field: "workflow_ids".into(),
-                detail: format!(
-                    "workflow {caller_id} cannot delete itself: the step checkpoint for the delete \
-                     is written in the same transaction and would outlive the row it references"
-                ),
-            });
-        }
-
         let tables = &self.tables;
-        let targets = targets.as_slice();
         let started_at = Timestamp::now();
 
         with_retry(&self.retry, "delete_workflows", move || async move {
@@ -5768,6 +5726,55 @@ impl SystemDatabase for PostgresSystemDatabase {
                 step_names::DELETE_WORKFLOW,
                 started_at,
                 |mut tx| async move {
+                    // **The walk and the refusal are the step's work**, after its replay check, so
+                    // the runner records a failure of either as the delete's answer and a replay
+                    // reads that back rather than walking a tree that may have changed since.
+                    //
+                    // Descendants arrive owned from the database and are kept alive here; the
+                    // roots stay borrowed, so `targets` copies pointers rather than strings. A
+                    // child born between the walk and the delete outlives its parent —
+                    // `parent_workflow_id` has no constraint on it — which is what cancelling
+                    // first avoids.
+                    let mut children: Vec<String> = Vec::new();
+                    if delete_children {
+                        for id in workflow_ids {
+                            children.extend(self.descendants_on(&mut tx, id).await?);
+                        }
+                    }
+                    let mut targets: Vec<&str> = workflow_ids.to_vec();
+                    targets.extend(children.iter().map(String::as_str));
+                    targets.sort_unstable();
+                    targets.dedup();
+                    let targets = targets.as_slice();
+
+                    // A workflow cannot delete itself, and cannot delete an ancestor whose tree it
+                    // is inside. The checkpoint for this step is written to `operation_outputs` in
+                    // the same transaction as the delete, so it would land as an orphan of the
+                    // status row the delete just removed, and the workflow would go on running
+                    // with no row to record its outcome on. (Before migration 112 dropped the
+                    // foreign key, the same insert failed outright and took the delete down with
+                    // it.) Refused before anything is deleted, so the caller hears why.
+                    //
+                    // Only the caller's own id is checked, not its ancestry: an ancestor is a
+                    // target only when it was named with `delete_children`, and then the walk
+                    // above has already put the caller in `targets`. A parent deleted on its own
+                    // leaves this workflow's row alone.
+                    if let Some(StepCaller {
+                        workflow_id: caller_id,
+                        ..
+                    }) = caller
+                        && targets.contains(&caller_id)
+                    {
+                        return Err(Error::InvalidInput {
+                            field: "workflow_ids".into(),
+                            detail: format!(
+                                "workflow {caller_id} cannot delete itself: the step checkpoint \
+                                 for the delete is written in the same transaction and would \
+                                 outlive the row it references"
+                            ),
+                        });
+                    }
+
                     // Steps and the two payload tables are deleted by id. None of the three has a
                     // foreign key to `workflow_status` any more — the payload tables never had one,
                     // and migration 112 dropped the steps' — so the status delete no longer takes
