@@ -167,7 +167,9 @@ pub trait SystemDatabase: Send + Sync {
     /// start again, which another workflow's row may since let through. Which failures, and the
     /// refusal a caller that joins a key's holder keeps unrecorded, are [`InitWorkflowCaller`]'s
     /// to say. A failure to record it comes back instead, as does a failure the caller does not
-    /// record.
+    /// record. Of those, a failure of the caller's checkpoint — the record, or the transaction
+    /// around the start failing outside the start's own work — comes back as
+    /// [`Error::Unrecorded`] when it would otherwise read as the start's answer.
     ///
     /// This is the shape [`fork_workflows`](Self::fork_workflows) and the management calls already
     /// use — the checkpoint committing with the operation it records — reaching the one operation
@@ -245,6 +247,10 @@ pub trait SystemDatabase: Send + Sync {
     /// `owner_xid` is the token of the execution recording it, which must still own the workflow:
     /// one that has been handed off gets `AlreadyFinished` too, and adopts the new owner's outcome.
     /// The write clears the owner.
+    ///
+    /// **The workflow's last checkpoint**, so a failure of it is never the caller's answer: one
+    /// that would otherwise read as an answer comes back as [`Error::Unrecorded`], a signal, since
+    /// nothing recorded it.
     async fn record_workflow_outcome(
         &self,
         workflow_id: &str,
@@ -879,7 +885,9 @@ pub trait SystemDatabase: Send + Sync {
     /// transaction rolls back, so a replay returns it rather than sending again once its cause is
     /// gone. A failure to record it comes back instead. Not recorded: a transient failure, the
     /// owner check's, the replay check's, the step record's or the commit's, and a key refused
-    /// before anything runs.
+    /// before anything runs. Of those, a failure of the caller's checkpoint — the record, either
+    /// check, the step record or the commit — comes back as [`Error::Unrecorded`] when it would
+    /// otherwise read as the send's answer.
     async fn send_messages(
         &self,
         messages: &[Message<'_>],
@@ -1019,6 +1027,10 @@ pub trait SystemDatabase: Send + Sync {
     ///   `step_id` is just a counter, so if the workflow's code changed between runs, step 3
     ///   of the replay is not step 3 of the original — and using its result would be silently
     ///   wrong rather than merely stale.
+    ///
+    /// **A checkpoint**, so a failure of it is never the caller's answer: one that would
+    /// otherwise read as an answer comes back as [`Error::Unrecorded`], a signal, since nothing
+    /// recorded it.
     async fn check_step(
         &self,
         workflow_id: &str,
@@ -1068,6 +1080,10 @@ pub trait SystemDatabase: Send + Sync {
     ///
     /// `owner_xid` is the recording execution's token: the record lands only while the workflow is
     /// still that execution's (see [`WorkflowOwner`]).
+    ///
+    /// **A checkpoint**, so a failure of it is never the caller's answer: one that would
+    /// otherwise read as an answer comes back as [`Error::Unrecorded`], a signal, since nothing
+    /// recorded it.
     #[allow(clippy::too_many_arguments)]
     async fn record_step(
         &self,
@@ -1900,6 +1916,10 @@ pub trait SystemDatabase: Send + Sync {
     /// would stamp a new one — while the child id it is recording is necessarily the same. A
     /// *different* child at the same position is nondeterminism in the parent, and is reported
     /// as [`Error::StepNondeterminism`].
+    ///
+    /// **A checkpoint**, so a failure of it is never the caller's answer: one that would
+    /// otherwise read as an answer comes back as [`Error::Unrecorded`], a signal, since nothing
+    /// recorded it.
     async fn record_child_workflow(
         &self,
         parent_workflow_id: &str,
@@ -1946,6 +1966,10 @@ pub trait SystemDatabase: Send + Sync {
     /// [`GET_RESULT`](crate::sysdb::types::step_names::GET_RESULT), which is the name
     /// [`check_child_result`](Self::check_child_result) reads back, so a caller that could choose
     /// would only be choosing wrong.
+    ///
+    /// **A checkpoint**, so a failure of it is never the caller's answer: one that would
+    /// otherwise read as an answer comes back as [`Error::Unrecorded`], a signal, since nothing
+    /// recorded it.
     #[allow(clippy::too_many_arguments)]
     async fn record_child_result(
         &self,

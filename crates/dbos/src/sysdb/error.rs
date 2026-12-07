@@ -219,6 +219,16 @@ pub enum Error {
         /// The application that tried to take it, if it had a name.
         claimant: Option<String>,
     },
+    /// A failure of a durable call's checkpoint, which nothing recorded: the read that asks
+    /// whether the call already ran, the check that this execution still owns its workflow, or
+    /// the write or commit of the call's answer.
+    ///
+    /// The failure it carries would otherwise read as an answer, but the call's answer is unknown:
+    /// a replay may find one recorded, or run the call and get another. So it is a signal, as a
+    /// connection loss is: a workflow that returns it is left for recovery rather than ended with
+    /// it, and a race never takes it as its winner. Only a failure that a step would otherwise
+    /// record is wrapped; any other is a signal already, and is left as it is.
+    Unrecorded(Box<Error>),
 }
 
 impl std::fmt::Display for Error {
@@ -342,6 +352,8 @@ impl std::fmt::Display for Error {
                 }
                 Ok(())
             }
+            // The failure's own words: what went wrong is the same, only what it means differs.
+            Error::Unrecorded(error) => error.fmt(f),
         }
     }
 }
@@ -374,13 +386,14 @@ impl Error {
     /// - **Signals about the calling execution** — cancelled, no longer the workflow's owner, or
     ///   replaying code that has changed — which end the run rather than answer the call.
     ///
-    /// A failure of the record itself — checking for it, encoding it, writing or committing it —
-    /// can't be recorded either, whatever its kind. It reaches the caller as it is.
+    /// - **A failure of the checkpoint itself** — checking for a record, checking ownership,
+    ///   writing or committing the record — whatever its kind. A failure this would otherwise
+    ///   accept reaches the caller as [`Unrecorded`](Error::Unrecorded), which says so.
     ///
-    /// A workflow that returns a failure this accepts ends with it as its outcome, whether a step
-    /// recorded it or the record itself failed with it. One that returns a connection loss, a
-    /// conflict or a signal is left for recovery; one that returns code that no longer matches its
-    /// history ends `ERROR`. See `crate::Error::control`.
+    /// A workflow that returns a failure this accepts ends with it as its outcome. One that returns
+    /// a connection loss, a conflict, an unrecorded failure or a signal is left for recovery; one
+    /// that returns code that no longer matches its history ends `ERROR`. See
+    /// `crate::Error::control`.
     ///
     /// Exhaustive, so a new variant has to be placed on one side or the other.
     pub(crate) fn should_record(&self) -> bool {
@@ -389,7 +402,8 @@ impl Error {
             Error::WorkflowCancelled { .. }
             | Error::StepNondeterminism { .. }
             | Error::WorkflowConflict { .. }
-            | Error::UnexpectedStep { .. } => false,
+            | Error::UnexpectedStep { .. }
+            | Error::Unrecorded(_) => false,
             Error::Malformed(_)
             | Error::UnknownSerialization { .. }
             | Error::ConflictingWorkflow { .. }
@@ -403,6 +417,17 @@ impl Error {
             | Error::AlreadyRegistered { .. }
             | Error::NotRegistered { .. }
             | Error::RegisteredByAnother { .. } => true,
+        }
+    }
+
+    /// This failure, met by a durable call's checkpoint rather than its work: wrapped as
+    /// [`Unrecorded`](Error::Unrecorded) when it would otherwise read as the call's answer, and
+    /// left as it is when it is a signal already.
+    pub(crate) fn unrecorded(self) -> Self {
+        if self.should_record() {
+            Error::Unrecorded(Box::new(self))
+        } else {
+            self
         }
     }
 }

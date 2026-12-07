@@ -2326,8 +2326,8 @@ async fn execute(
             "could not record the workflow's outcome: the row stays PENDING"
         );
         // Not this workflow's outcome, since none was written. A parent awaiting it in the same
-        // process gets the failure too, unrecorded at its await, and ends with it unless it is
-        // transient.
+        // process gets the failure too, unrecorded at its await and marked as such, so the parent
+        // is left for recovery as this workflow is, and its replay reads the outcome afresh.
         Failure::Control(Error::from_sysdb(error))
     })?;
 

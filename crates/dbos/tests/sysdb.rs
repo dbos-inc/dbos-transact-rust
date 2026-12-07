@@ -3040,10 +3040,14 @@ async fn a_cancelled_workflow_refuses_to_replay_steps() {
         other => panic!("expected a cancellation error, got {other:?}"),
     }
 
-    // A workflow that never existed is a different error, not the same one.
+    // A workflow that never existed is a different error, not the same one. The check is a
+    // checkpoint, so it comes back unrecorded: no step of a missing workflow can record it.
     match sys.check_step("wf-ghost", 0, "charge").await {
-        Err(Error::NonExistentWorkflow { workflow_ids }) => assert_eq!(workflow_ids, ["wf-ghost"]),
-        other => panic!("expected a non-existent-workflow error, got {other:?}"),
+        Err(Error::Unrecorded(inner)) => match *inner {
+            Error::NonExistentWorkflow { workflow_ids } => assert_eq!(workflow_ids, ["wf-ghost"]),
+            other => panic!("expected a non-existent-workflow error, got {other:?}"),
+        },
+        other => panic!("expected an unrecorded non-existent-workflow error, got {other:?}"),
     }
 }
 
@@ -3410,7 +3414,8 @@ async fn a_child_workflow_is_recorded_against_its_step() {
         other => panic!("expected a conflicting child to be rejected, got {other:?}"),
     }
 
-    // An empty child id would wedge the parent on replay, so it is refused.
+    // An empty child id would wedge the parent on replay, so it is refused, as a failure of the
+    // checkpoint rather than an answer.
     match sys
         .record_child_workflow(
             "wf-parent",
@@ -3422,7 +3427,10 @@ async fn a_child_workflow_is_recorded_against_its_step() {
         )
         .await
     {
-        Err(Error::InvalidInput { field, .. }) => assert_eq!(field, "child_workflow_id"),
+        Err(Error::Unrecorded(inner)) => match *inner {
+            Error::InvalidInput { field, .. } => assert_eq!(field, "child_workflow_id"),
+            other => panic!("expected an empty child id to be rejected, got {other:?}"),
+        },
         other => panic!("expected an empty child id to be rejected, got {other:?}"),
     }
 

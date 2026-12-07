@@ -321,9 +321,9 @@ pub async fn record_select<E: DurableError>(recording: Recording, winner: usize)
 /// branch's slot, if that is what it holds.
 ///
 /// **A control signal is not the race's decision.** A step that ends in a cancellation, an
-/// interruption or a transient database failure records nothing — [`step`](crate::step()) hands
-/// it back with the row untouched, so the workflow stays pending and is recovered — and the race
-/// it won has to do the same. Recording that branch as the
+/// interruption, a transient database failure or a failure of its own checkpoint records nothing
+/// — [`step`](crate::step()) hands it back with the row untouched, so the workflow stays pending
+/// and is recovered — and the race it won has to do the same. Recording that branch as the
 /// winner would pin every recovery to a branch that never ran its body and never race the others
 /// again; and a control signal tends to arrive *fast*, one failed round trip ahead of any branch
 /// doing real work, so it would win exactly when it matters.
@@ -934,6 +934,74 @@ mod tests {
         .await;
 
         assert!(answer.unwrap(), "the branch that finished first succeeded");
+
+        dbos.shutdown().await;
+    }
+
+    /// **A branch whose checkpoint fails is not the race's decision.** The quick branch's record
+    /// lands, but its acknowledgement is lost to a permanent failure, so the step hands back a
+    /// failure that nothing recorded while a replay would read the step's output. The race records
+    /// no winner and runs no arm: the failure leaves it as a control signal, for recovery to run
+    /// the race again.
+    #[tokio::test]
+    async fn a_branch_whose_checkpoint_fails_records_no_winner() {
+        use crate::sysdb::{BackendError, BackendErrorKind};
+
+        // Unique, because hooks are process-wide and tests run side by side.
+        let id = format!("wf-unrecorded-branch-{}", uuid::Uuid::new_v4());
+        let (dbos, _db) = workflow(&id).await;
+        let failing = crate::test_hooks::fail_once(
+            crate::test_hooks::points::STEP_COMMIT,
+            &id,
+            crate::sysdb::Error::Backend(BackendError {
+                message: "injected: canceling statement due to statement timeout".to_owned(),
+                sqlstate: Some("57014".to_owned()),
+                kind: BackendErrorKind::Permanent,
+            }),
+        );
+        let arm_ran = Arc::new(AtomicU32::new(0));
+
+        let answer: crate::Result<u32> = Ctx::scope(ctx(&dbos, &id), {
+            let arm_ran = Arc::clone(&arm_ran);
+            async move {
+                crate::select_step! {
+                    quick = step("quick", || async { Ok::<_, crate::Error>(7u32) }) => {
+                        arm_ran.fetch_add(1, Ordering::SeqCst);
+                        quick?
+                    }
+                    slow = step("slow", || async {
+                        std::future::pending::<()>().await;
+                        Ok::<_, crate::Error>(0u32)
+                    }) => slow?
+                }
+            }
+        })
+        .await;
+
+        assert_eq!(failing.fired(), 1);
+        let failed = answer.unwrap_err();
+        assert!(
+            matches!(
+                &failed,
+                Error::SystemDatabase(crate::sysdb::Error::Unrecorded(inner))
+                    if matches!(
+                        &**inner,
+                        crate::sysdb::Error::Backend(BackendError { sqlstate, .. })
+                            if sqlstate.as_deref() == Some("57014")
+                    )
+            ),
+            "{failed:?}"
+        );
+        assert!(
+            failed.control().is_some(),
+            "an unrecorded failure is a signal"
+        );
+        assert_eq!(arm_ran.load(Ordering::SeqCst), 0, "no arm ran");
+        assert_eq!(
+            steps(&dbos, &id).await,
+            [(0, "quick".to_owned())],
+            "the branch's own record, and no winner"
+        );
 
         dbos.shutdown().await;
     }

@@ -843,12 +843,15 @@ impl<E> Error<E> {
             // computed, and recording it as the outcome would permanently fail a workflow that had
             // not failed. Recovery runs it again instead.
             //
+            // A failure of a call's checkpoint, which nothing recorded, is one of these too: it
+            // arrives wrapped as `Unrecorded`, which `should_record` refuses. A replay may find
+            // an answer recorded, or run the call and get another, so it is no more the
+            // workflow's outcome than a connection loss is.
+            //
             // What a step records — a typed refusal, a permanent backend failure, a value this
             // build cannot read — is the opposite case: an answer the call gave, which every
             // replay gives back, so a workflow that returns one has failed with it, as it would
-            // with any step's error. The same kind of failure from the record itself ends the
-            // workflow the same way: nothing recorded it at the step, but the workflow's outcome
-            // is final, so no replay will ask.
+            // with any step's error.
             Error::SystemDatabase(error) if !error.should_record() => {
                 Some(Error::SystemDatabase(error.clone()))
             }
@@ -1098,8 +1101,9 @@ mod tests {
     }
 
     /// What a step records is the call's answer, so a workflow returning it has failed with it,
-    /// as it has with code that no longer matches its history; a transient failure or a signal
-    /// about the execution leaves the workflow for recovery.
+    /// as it has with code that no longer matches its history; a transient failure, a failure of
+    /// a checkpoint that nothing recorded, or a signal about the execution leaves the workflow for
+    /// recovery.
     #[test]
     fn a_recorded_failure_is_an_outcome_and_an_unrecorded_one_a_signal() {
         let permanent = || {
@@ -1155,11 +1159,21 @@ mod tests {
             crate::sysdb::Error::WorkflowConflict {
                 workflow_id: "wf-1".to_owned(),
             },
+            permanent().unrecorded(),
+            crate::sysdb::Error::Malformed("unreadable".to_owned()).unrecorded(),
         ];
         for signal in signals {
             let error: Error = Error::SystemDatabase(signal);
             assert!(error.control().is_some(), "{error} is a signal");
         }
+
+        // A checkpoint failure that is a signal already is left as it is, not wrapped.
+        let lost = crate::sysdb::Error::Backend(crate::sysdb::BackendError {
+            message: "connection reset".to_owned(),
+            sqlstate: None,
+            kind: crate::sysdb::BackendErrorKind::Connection,
+        });
+        assert_eq!(lost.clone().unrecorded(), lost);
     }
 
     /// An application error that cannot be written as JSON: `serde_json` has no spelling for a

@@ -3008,11 +3008,12 @@ async fn a_child_start_whose_work_fails_records_the_failure() {
     dbos.shutdown().await;
 }
 
-/// **A child start that fails permanently ends the parent `ERROR`** when the parent returns the
-/// failure: here a commit whose acknowledgement was lost. The commit is the parent's checkpoint,
-/// not the start's work, so the failure is not recorded at the parent's step.
+/// **A child start whose commit fails leaves the parent for recovery**: here a commit whose
+/// acknowledgement was lost. The commit is the parent's checkpoint, not the start's work, so the
+/// failure is not recorded at the parent's step, and it reaches the parent marked as unrecorded.
+/// A parent that returns it stays `PENDING`, for a recovery that finds the child it started.
 #[tokio::test]
-async fn a_child_start_that_fails_ends_the_parent_with_the_failure() {
+async fn a_child_start_whose_commit_fails_leaves_the_parent_for_recovery() {
     use dbos::__test_hooks::{fail_once, points};
     use dbos::sysdb::{BackendError, BackendErrorKind};
 
@@ -3055,8 +3056,12 @@ async fn a_child_start_that_fails_ends_the_parent_with_the_failure() {
     assert!(
         matches!(
             &failed,
-            Error::SystemDatabase(dbos::sysdb::Error::Backend(BackendError { sqlstate, .. }))
-                if sqlstate.as_deref() == Some("40003")
+            Error::SystemDatabase(dbos::sysdb::Error::Unrecorded(inner))
+                if matches!(
+                    &**inner,
+                    dbos::sysdb::Error::Backend(BackendError { sqlstate, .. })
+                        if sqlstate.as_deref() == Some("40003")
+                )
         ),
         "{failed:?}"
     );
@@ -3067,7 +3072,7 @@ async fn a_child_start_that_fails_ends_the_parent_with_the_failure() {
         .await
         .expect("read failed")
         .expect("the parent exists");
-    assert_eq!(row.status, WorkflowStatus::Error);
+    assert_eq!(row.status, WorkflowStatus::Pending);
 
     dbos.shutdown().await;
 }
@@ -3153,11 +3158,12 @@ async fn an_await_whose_poll_fails_records_the_failure() {
     dbos.shutdown().await;
 }
 
-/// **A child that cannot record its outcome stays `PENDING`.** The child's outcome write fails
-/// permanently and rolls back. The parent awaiting it in the same process gets the write's
-/// failure, records nothing at its await, and ends `ERROR` with it.
+/// **A child that cannot record its outcome stays `PENDING`, and so does its parent.** The child's
+/// outcome write fails permanently and rolls back. The parent awaiting it in the same process gets
+/// the write's failure marked as unrecorded, records nothing at its await, and is left for a
+/// recovery that reads the child's outcome afresh.
 #[tokio::test]
-async fn a_child_that_cannot_record_its_outcome_fails_its_parent() {
+async fn a_child_that_cannot_record_its_outcome_leaves_its_parent_for_recovery() {
     use dbos::__test_hooks::{fail_once, points};
     use dbos::sysdb::{BackendError, BackendErrorKind};
 
@@ -3200,15 +3206,19 @@ async fn a_child_that_cannot_record_its_outcome_fails_its_parent() {
     assert!(
         matches!(
             &failed,
-            Error::SystemDatabase(dbos::sysdb::Error::Backend(BackendError { sqlstate, .. }))
-                if sqlstate.as_deref() == Some("57014")
+            Error::SystemDatabase(dbos::sysdb::Error::Unrecorded(inner))
+                if matches!(
+                    &**inner,
+                    dbos::sysdb::Error::Backend(BackendError { sqlstate, .. })
+                        if sqlstate.as_deref() == Some("57014")
+                )
         ),
         "{failed:?}"
     );
 
     let reader = reader(&db).await;
     for (workflow, status) in [
-        (&id, WorkflowStatus::Error),
+        (&id, WorkflowStatus::Pending),
         (&child_id, WorkflowStatus::Pending),
     ] {
         let row = reader

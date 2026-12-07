@@ -1313,8 +1313,9 @@ impl PostgresSystemDatabase {
     /// - **Fails** — the transaction rolls back, and the failure is recorded afterwards on a
     ///   connection of its own when [`Error::should_record`] says to. See
     ///   [`record_step_failure`](Self::record_step_failure).
-    /// - **The record fails** — checking the step, recording the result or committing it: that
-    ///   failure is returned, and nothing is recorded.
+    /// - **The checkpoint fails** — checking the step, recording the result or committing it:
+    ///   that failure is returned, as [`Error::Unrecorded`] where it would otherwise read as the
+    ///   step's answer, and nothing is recorded.
     ///
     /// Without a `caller` this is just the work on its own transaction: no step is checked and
     /// none is written.
@@ -1364,7 +1365,8 @@ impl PostgresSystemDatabase {
             test_hook!(crate::test_hooks::points::STEP_CHECK, caller.workflow_id)?;
             Ok::<_, Error>((tx, recorded))
         }
-        .await?;
+        .await
+        .map_err(Error::unrecorded)?;
         if let Some(step) = recorded {
             end_replayed_read(tx, caller).await;
             return replayed_output(&step, caller, step_name);
@@ -1380,15 +1382,23 @@ impl PostgresSystemDatabase {
             }
         };
 
-        // The commit is where the work and its record land together, so a failure there is the
-        // record's: nothing of either is kept.
-        self.record_step_output(&mut tx, caller, step_name, &value, started_at)
-            .await?;
-        tx.commit().await?;
-        test_hook!(
-            crate::test_hooks::points::STEP_RUNNER_COMMIT,
-            caller.workflow_id
-        )?;
+        // Encoded before the checkpoint: a value the codec cannot encode fails the same way on
+        // every replay, so that failure is the step's answer.
+        let recorded = encode_step_value(&value, caller.codec, "an output")?;
+        // Then record, commit. The commit is where the work and its record land together, so a
+        // failure there is the record's: nothing of either is kept.
+        async {
+            self.record_step_output(&mut tx, caller, step_name, &recorded, started_at)
+                .await?;
+            tx.commit().await?;
+            test_hook!(
+                crate::test_hooks::points::STEP_RUNNER_COMMIT,
+                caller.workflow_id
+            )?;
+            Ok::<_, Error>(())
+        }
+        .await
+        .map_err(Error::unrecorded)?;
         Ok(value)
     }
 
@@ -1466,18 +1476,17 @@ impl PostgresSystemDatabase {
     /// [`run_single_statement_step`](Self::run_single_statement_step), which differ in what they
     /// run the work on and not in what they record.
     ///
-    /// The value is this layer's own, but its encoding is the caller's: it goes to the caller's
-    /// [`StepCodec`](super::types::StepCodec) as JSON data, and the row is tagged with whatever
-    /// the codec names.
-    async fn record_step_output<T: serde::Serialize>(
+    /// `recorded` is the value as the caller's [`StepCodec`](super::types::StepCodec) encoded it,
+    /// and the row is tagged with whatever the codec names. The runner encodes it first, since a
+    /// failure to encode is the step's answer and a failure here is its checkpoint's.
+    async fn record_step_output(
         &self,
         conn: &mut sqlx::PgConnection,
         caller: StepCaller<'_>,
         step_name: &str,
-        value: &T,
+        recorded: &EncodedValue,
         started_at: Timestamp,
     ) -> Result<(), Error> {
-        let recorded = encode_step_value(value, caller.codec, "an output")?;
         self.record_step_on(
             conn,
             caller.workflow_id,
@@ -1515,7 +1524,7 @@ impl PostgresSystemDatabase {
     /// - **Recorded** — the failure itself is returned, and a replay raises it again.
     /// - **The record fails** — that failure is returned instead, and the step stays unrecorded.
     ///   A connection loss or a conflict has `with_retry` run the step again from the check;
-    ///   anything else reaches the workflow as it is.
+    ///   anything else reaches the workflow as [`Error::Unrecorded`].
     /// - **The step is recorded already** — [`Error::StepNondeterminism`], exactly as when a
     ///   success finds it so.
     ///
@@ -1579,7 +1588,7 @@ impl PostgresSystemDatabase {
                 );
                 error
             }
-            Err(record_error) => record_error,
+            Err(record_error) => record_error.unrecorded(),
         }
     }
 
@@ -1626,7 +1635,8 @@ impl PostgresSystemDatabase {
             test_hook!(crate::test_hooks::points::STEP_CHECK, caller.workflow_id)?;
             Ok::<_, Error>((conn, recorded))
         }
-        .await?;
+        .await
+        .map_err(Error::unrecorded)?;
         if let Some(step) = recorded {
             // Unreachable otherwise: this arm of the function built a `Transactional` above.
             if let StepConn::Transactional(tx) = conn {
@@ -1644,18 +1654,25 @@ impl PostgresSystemDatabase {
                     .await);
             }
         };
-        self.record_step_output(&mut conn, caller, step_name, &value, started_at)
-            .await?;
-        match conn {
-            StepConn::Transactional(tx) => (*tx).commit().await?,
-            // Unreachable: this arm of the function built a `Transactional` above, and `work`
-            // hands back what it was given.
-            StepConn::Pooled(_) => {}
+        // As in `run_transactional_step`: encoded first, then the checkpoint.
+        let recorded = encode_step_value(&value, caller.codec, "an output")?;
+        async {
+            self.record_step_output(&mut conn, caller, step_name, &recorded, started_at)
+                .await?;
+            match conn {
+                StepConn::Transactional(tx) => (*tx).commit().await?,
+                // Unreachable: this arm of the function built a `Transactional` above, and `work`
+                // hands back what it was given.
+                StepConn::Pooled(_) => {}
+            }
+            test_hook!(
+                crate::test_hooks::points::STEP_RUNNER_COMMIT,
+                caller.workflow_id
+            )?;
+            Ok::<_, Error>(())
         }
-        test_hook!(
-            crate::test_hooks::points::STEP_RUNNER_COMMIT,
-            caller.workflow_id
-        )?;
+        .await
+        .map_err(Error::unrecorded)?;
         Ok(value)
     }
 
@@ -4297,8 +4314,12 @@ impl PostgresSystemDatabase {
         let (Some(caller), Err(error)) = (caller, &started) else {
             return started;
         };
-        if !in_work.load(Ordering::Relaxed) || !caller.records(error) {
+        if !caller.records(error) {
             return started;
+        }
+        // A failure of the parent's checkpoint around the start, which nothing recorded.
+        if !in_work.load(Ordering::Relaxed) {
+            return started.map_err(Error::unrecorded);
         }
         // Read once, outside the retry inside the record, so a retried write carries the same
         // completion time and is recognised as this call's own.
@@ -4312,7 +4333,8 @@ impl PostgresSystemDatabase {
             &ChildStartFailed(error),
             timing,
         )
-        .await?;
+        .await
+        .map_err(Error::unrecorded)?;
         tracing::debug!(
             parent_workflow_id = caller.parent_workflow_id,
             step_id = caller.step_id,
@@ -4949,6 +4971,7 @@ impl SystemDatabase for PostgresSystemDatabase {
             Ok(OutcomeWrite::Recorded)
         })
         .await
+        .map_err(Error::unrecorded)
     }
 
     async fn await_workflow_result(
@@ -6501,6 +6524,7 @@ impl SystemDatabase for PostgresSystemDatabase {
             Ok(found)
         })
         .await
+        .map_err(Error::unrecorded)
     }
 
     async fn check_step_at_or_after(
@@ -6593,6 +6617,7 @@ impl SystemDatabase for PostgresSystemDatabase {
             Ok(())
         })
         .await
+        .map_err(Error::unrecorded)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -6632,6 +6657,7 @@ impl SystemDatabase for PostgresSystemDatabase {
             Ok(())
         })
         .await
+        .map_err(Error::unrecorded)
     }
 
     async fn list_workflow_steps(
@@ -9374,6 +9400,7 @@ impl SystemDatabase for PostgresSystemDatabase {
             Ok(())
         })
         .await
+        .map_err(Error::unrecorded)
     }
 }
 
@@ -9617,7 +9644,11 @@ impl PostgresSystemDatabase {
         let Some(caller) = caller else {
             return Err(failed);
         };
-        if !in_work.load(Ordering::Relaxed) || !failed.should_record() {
+        // A failure of the caller's checkpoint around the send, which nothing recorded.
+        if !in_work.load(Ordering::Relaxed) {
+            return Err(failed.unrecorded());
+        }
+        if !failed.should_record() {
             return Err(failed);
         }
         // Read once, outside the retry inside the record, so a retried write carries the same
@@ -9627,7 +9658,8 @@ impl PostgresSystemDatabase {
             completed_at: Timestamp::now(),
         };
         self.record_step_error(caller, step_name, &failed, timing)
-            .await?;
+            .await
+            .map_err(Error::unrecorded)?;
         tracing::debug!(
             workflow_id = caller.workflow_id,
             step_id = caller.step_id,
@@ -10307,8 +10339,9 @@ mod tests {
         );
     }
 
-    /// **A check or a commit that fails returns its own failure**, in either runner: a permanent
-    /// failure at the check runs no work, and one at the commit is returned as it is.
+    /// **A check or a commit that fails returns its own failure**, in either runner, marked as
+    /// unrecorded: a permanent failure at the check runs no work, and one at the commit is
+    /// returned without being taken for the step's answer.
     #[tokio::test]
     async fn a_check_or_a_commit_that_fails_returns_its_failure() {
         use crate::test_hooks::{fail_once, points};
@@ -10364,7 +10397,7 @@ mod tests {
             assert_eq!(failing.fired(), 1, "{point}");
             assert_eq!(
                 outcome,
-                Err(injected()),
+                Err(Error::Unrecorded(Box::new(injected()))),
                 "{point}, single statement: {single}"
             );
 

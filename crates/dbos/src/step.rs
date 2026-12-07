@@ -977,8 +977,9 @@ mod tests {
         dbos.shutdown().await;
     }
 
-    /// **A step whose checkpoint cannot be written fails with the database's failure.** It is an
-    /// outcome, not a signal: a workflow that returns it ends with it.
+    /// **A step whose checkpoint cannot be written fails with the database's failure**, marked as
+    /// unrecorded. It is a signal, not an outcome: a replay reads the step's output, so a workflow
+    /// that returns it is left for recovery rather than ended with it.
     ///
     /// The failure is injected after the record's commit, as an ambiguous commit would arrive.
     #[tokio::test]
@@ -1008,21 +1009,25 @@ mod tests {
         assert!(
             matches!(
                 &failed,
-                Error::SystemDatabase(crate::sysdb::Error::Backend(BackendError { sqlstate, .. }))
-                    if sqlstate.as_deref() == Some("40003")
+                Error::SystemDatabase(crate::sysdb::Error::Unrecorded(inner))
+                    if matches!(
+                        &**inner,
+                        crate::sysdb::Error::Backend(BackendError { sqlstate, .. })
+                            if sqlstate.as_deref() == Some("40003")
+                    )
             ),
             "{failed:?}"
         );
         assert!(
-            failed.control().is_none(),
-            "a permanent failure of the record ends the workflow that returns it"
+            failed.control().is_some(),
+            "a failure of the record leaves the workflow that returns it for recovery"
         );
 
         dbos.shutdown().await;
     }
 
-    /// **A step whose check fails runs nothing** and fails with the check's failure, as one whose
-    /// record fails does.
+    /// **A step whose check fails runs nothing** and fails with the check's failure, marked as
+    /// unrecorded, as one whose record fails does.
     #[tokio::test]
     async fn a_step_whose_check_fails_runs_nothing_and_returns_the_failure() {
         use crate::sysdb::{BackendError, BackendErrorKind};
@@ -1061,12 +1066,16 @@ mod tests {
         assert!(
             matches!(
                 &failed,
-                Error::SystemDatabase(crate::sysdb::Error::Backend(BackendError { sqlstate, .. }))
-                    if sqlstate.as_deref() == Some("57014")
+                Error::SystemDatabase(crate::sysdb::Error::Unrecorded(inner))
+                    if matches!(
+                        &**inner,
+                        crate::sysdb::Error::Backend(BackendError { sqlstate, .. })
+                            if sqlstate.as_deref() == Some("57014")
+                    )
             ),
             "{failed:?}"
         );
-        assert!(failed.control().is_none());
+        assert!(failed.control().is_some());
         assert_eq!(ran.load(std::sync::atomic::Ordering::SeqCst), 0);
         assert!(steps(&dbos, &id).await.is_empty());
 
