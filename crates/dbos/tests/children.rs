@@ -3350,6 +3350,98 @@ async fn a_child_that_cannot_record_its_outcome_leaves_its_parent_for_recovery()
     dbos.shutdown().await;
 }
 
+/// **A child in this process that cannot read its own outcome leaves the parent to read it.** The
+/// child runs past its timeout and is cancelled, and its first read of its own row fails
+/// permanently. Its task hands that failure back, and the parent's await reads the child's row
+/// itself rather than returning a failure nothing records: it finds the cancellation, and records
+/// that at the await.
+#[tokio::test]
+async fn a_child_whose_own_read_fails_is_read_by_its_parent() {
+    use dbos::__test_hooks::{fail_once, points};
+    use dbos::sysdb::{BackendError, BackendErrorKind};
+
+    let db = test_database().await;
+    let dbos = DBOS::new(config("unread-child-app", &db));
+    let child = dbos
+        .register_workflow("child", |()| async move {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            Ok::<u32, Error>(1)
+        })
+        .unwrap();
+    let parent = dbos
+        .register_workflow("parent", move |()| {
+            let child = child.clone();
+            async move {
+                child
+                    .run_with(
+                        (),
+                        RunOptions {
+                            timeout: Timeout::Explicit(Duration::from_millis(300)),
+                            ..RunOptions::default()
+                        },
+                    )
+                    .await
+            }
+        })
+        .unwrap();
+    dbos.launch().await.expect("launch failed");
+
+    let id = format!("unread-parent-{}", uuid::Uuid::new_v4());
+    let child_id = format!("{id}-0");
+    let failing = fail_once(
+        points::AWAIT_WORKFLOW_RESULT,
+        &child_id,
+        dbos::sysdb::Error::Backend(BackendError {
+            message: "injected: canceling statement due to statement timeout".to_owned(),
+            sqlstate: Some("57014".to_owned()),
+            kind: BackendErrorKind::Permanent,
+        }),
+    );
+
+    let failed = parent
+        .run_with(
+            (),
+            RunOptions {
+                workflow_id: Some(&id),
+                ..RunOptions::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            &failed,
+            Error::AwaitedWorkflowCancelled { workflow_id } if *workflow_id == child_id
+        ),
+        "{failed:?}"
+    );
+    assert_eq!(
+        failing.fired(),
+        2,
+        "the child's read, which failed, then the parent's"
+    );
+
+    let reader = reader(&db).await;
+    let steps = reader
+        .list_workflow_steps(&id, true, None, None, None)
+        .await
+        .expect("read failed");
+    let await_step = steps
+        .iter()
+        .find(|step| step.step_name == "DBOS.getResult")
+        .unwrap_or_else(|| panic!("the await is not recorded: {steps:?}"));
+    let recorded = await_step.error.as_deref().expect("no error recorded");
+    assert!(recorded.contains("AwaitedWorkflowCancelled"), "{recorded}");
+    let row = reader
+        .get_workflow(&id)
+        .await
+        .expect("read failed")
+        .expect("the parent exists");
+    assert_eq!(row.status, WorkflowStatus::Error);
+
+    dbos.shutdown().await;
+}
+
 /// **A losing step's cancellation token fires**, as it does for a timeout, so work the runtime
 /// cannot stop by dropping the future — a blocking thread, a task the body spawned — learns that
 /// its step is over.

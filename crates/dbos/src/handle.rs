@@ -237,8 +237,8 @@ where
         let started_at = Timestamp::now();
         // Whether the outcome was read from the child's row rather than handed over by the task
         // that ran it here, which decides whether a failure to get it is the await's answer.
-        let polled = matches!(self.provenance, Provenance::Polling { .. });
-        let outcome = match self.provenance {
+        let mut polled = matches!(self.provenance, Provenance::Polling { .. });
+        let mut outcome = match self.provenance {
             Provenance::Local(task) => match task.await {
                 Ok(outcome) => outcome,
                 // Only shutdown aborts a workflow task, and it leaves the row `PENDING` on
@@ -255,6 +255,23 @@ where
                 self.db_conn.adopt(&self.workflow_id, fail_if_missing).await
             }
         };
+        // A child's task hands back an answer that is not its outcome when it read its own row
+        // and that read failed, as a cancelled or superseded child does, or when it could not
+        // start, such as on an input tag this build cannot read. That answer is the task's, not
+        // the await's, and nothing records it. So the await reads the child's row itself, as a
+        // replay does, and what that read finds is the await's answer, recorded below. A signal
+        // is left as it is: an interrupted task, or an outcome write that failed, leaves the
+        // parent for recovery. The row was created by this process, so a missing one was deleted.
+        if !polled
+            && matches!(&outcome, Err(Failure::Control(failure)) if failure.control().is_none())
+        {
+            tracing::debug!(
+                workflow_id = self.workflow_id,
+                "the child's task ended without its outcome; the parent reads the child's row"
+            );
+            outcome = self.db_conn.adopt(&self.workflow_id, true).await;
+            polled = true;
+        }
 
         // Recorded from the outcome as it arrived, before it is decoded: the child's bytes go into
         // the parent's row as the child's own row holds them, under the child's own tag, so the
@@ -407,9 +424,11 @@ impl ChildResultPlacement {
     /// - **the parent being interrupted** — shutdown aborted the task, nothing is decided, and a
     ///   recovered parent must await again, since nothing was checkpointed;
     /// - **a transient system-database failure**, which a replay should meet afresh;
-    /// - **a failure of a child that ran in this process**, other than its own outcome: the task
+    /// - **a signal from a child that ran in this process**, other than its own outcome: the task
     ///   hands back what went wrong with running it here, such as a failed write of its outcome,
-    ///   which is the child's trouble and not an answer about it;
+    ///   which is the child's trouble and not an answer about it. Any other failure the task hands
+    ///   back is replaced by a read of the child's row before it gets here, and `polled` is then
+    ///   set;
     /// - **the child being parked** at `MAX_RECOVERY_ATTEMPTS_EXCEEDED`, which is the one that
     ///   needs an argument, below.
     ///
