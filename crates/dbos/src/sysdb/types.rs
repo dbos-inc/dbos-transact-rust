@@ -3095,6 +3095,9 @@ pub(crate) struct ChildStartFailed<'a>(pub(crate) &'a Error);
 impl ChildStartFailed<'_> {
     /// The error inside `value`, still to be read as an [`Error`], if `value` is the record of a
     /// failed child start, and `None` if it is any other step's.
+    ///
+    /// Read only by a child start's replay, which is part of the engine.
+    #[cfg(feature = "engine")]
     pub(crate) fn recorded_error(value: &serde_json::Value) -> Option<&serde_json::Value> {
         let object = value.as_object().filter(|object| object.len() == 1)?;
         object.get(CHILD_START_FAILED)
