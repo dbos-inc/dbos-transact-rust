@@ -561,7 +561,7 @@ impl DBOS {
                 let db_conn = executor.db_connection();
                 // Checks of the world as it is now — the registry, the queues table — only on the
                 // first run. A replay returns what that run recorded, even if the queue has since
-                // been deleted.
+                // been deleted or registered: the queue's refusal is recorded as the step's answer.
                 if placement
                     .check(db_conn, step_names::CREATE_SCHEDULE)
                     .await?
@@ -570,9 +570,9 @@ impl DBOS {
                     refuse_unregistered(&executor, &spec.workflow, OPERATION)?;
                     refuse_unknown_queue(
                         db_conn,
-                        &spec.schedule_name,
+                        &placement,
+                        step_names::CREATE_SCHEDULE,
                         spec.queue_name.as_deref(),
-                        OPERATION,
                     )
                     .await?;
                 }
@@ -601,13 +601,9 @@ impl DBOS {
             spec.validate(OPERATION)?;
             refuse_unregistered(&executor, &spec.workflow, OPERATION)?;
             if checked.insert(spec.queue_name.as_deref()) {
-                refuse_unknown_queue(
-                    executor.db_connection(),
-                    &spec.schedule_name,
-                    spec.queue_name.as_deref(),
-                    OPERATION,
-                )
-                .await?;
+                unknown_queue(executor.db_connection(), spec.queue_name.as_deref())
+                    .await
+                    .map_err(Error::from_sysdb)?;
             }
         }
         executor.db_connection().apply_schedules(specs).await
@@ -681,7 +677,8 @@ impl DBOS {
                         .await?
                         .is_none()
                 {
-                    refuse_unknown_queue(db_conn, name, queue, OPERATION).await?;
+                    refuse_unknown_queue(db_conn, &placement, step_names::UPDATE_SCHEDULE, queue)
+                        .await?;
                 }
                 db_conn
                     .update_schedule(name, change, context.as_deref(), placement.step_writer())
@@ -794,30 +791,53 @@ fn refuse_unregistered(
     })
 }
 
-/// [`Error::InvalidArgument`] for a queue nobody has registered.
+/// Refuses a queue nobody has registered, as the system database's
+/// [`NotRegistered`](crate::sysdb::Error::NotRegistered).
 ///
 /// Read rather than taken on faith, because a tick enqueued on a queue with no row is never
 /// dequeued. On [`DBOS`] only, like [`refuse_unregistered`]: a client may be scheduling onto a
 /// queue its application registers later.
-async fn refuse_unknown_queue(
+async fn unknown_queue(
     db_conn: &DbConnection,
-    schedule_name: &str,
     queue: Option<&str>,
-    operation: &'static str,
-) -> Result<()> {
+) -> std::result::Result<(), crate::sysdb::Error> {
     let Some(queue) = queue else {
         return Ok(());
     };
-    if queue == INTERNAL_QUEUE || db_conn.queue(queue).await?.is_some() {
+    if queue == INTERNAL_QUEUE || db_conn.sysdb().get_queue(queue).await?.is_some() {
         return Ok(());
     }
-    Err(Error::InvalidArgument {
-        operation: operation.into(),
-        detail: format!(
-            "schedule `{schedule_name}`: queue `{queue}` is not registered; register it before \
-             scheduling onto it"
-        ),
+    Err(crate::sysdb::Error::NotRegistered {
+        kind: "Queue".into(),
+        name: queue.to_owned(),
     })
+}
+
+/// [`unknown_queue`] for a call recorded as a step: **the refusal is the step's recorded answer**,
+/// and so is a failure of the read that [`should_record`](crate::sysdb::Error::should_record)
+/// accepts.
+///
+/// Unlike the registry, the queues table can change between a run and its replay, so a replay
+/// must read the first run's answer back rather than decide it again. Recorded as a
+/// system-database error because the replay is the system database's step check, which decodes
+/// one.
+async fn refuse_unknown_queue(
+    db_conn: &DbConnection,
+    placement: &StepPlacement,
+    step_name: &str,
+    queue: Option<&str>,
+) -> Result<()> {
+    let started_at = Timestamp::now();
+    match unknown_queue(db_conn, queue).await {
+        Ok(()) => Ok(()),
+        Err(refused) if refused.should_record() => {
+            placement
+                .record_error(db_conn, step_name, &refused, started_at)
+                .await?;
+            Err(Error::from_sysdb(refused))
+        }
+        Err(failed) => Err(Error::from_sysdb(failed)),
+    }
 }
 
 /// The same surface for a process outside the application.

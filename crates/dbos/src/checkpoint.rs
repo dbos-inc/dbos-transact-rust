@@ -917,6 +917,50 @@ impl StepPlacement {
             .await
             .map_err(Error::from_sysdb)
     }
+
+    /// Records `error` as this call's answer, where the system database's own runner would have
+    /// recorded it: for a refusal decided above that layer, by a call whose replay the system
+    /// database answers.
+    ///
+    /// Encoded through the step codec, as the runner encodes the failures it records, so the
+    /// replay's step check decodes it back as the same [`sysdb::Error`](crate::sysdb::Error).
+    /// [`record`](Self::record) would encode it as this crate's [`Error`], which that check does
+    /// not read. A no-op where nothing is checkpointed, like `record`.
+    pub(crate) async fn record_error(
+        &self,
+        db_conn: &DbConnection,
+        step_name: &str,
+        error: &crate::sysdb::Error,
+        started_at: Timestamp,
+    ) -> Result<(), Error> {
+        let Some(StepWriter {
+            workflow_id,
+            step_id,
+            owner_xid,
+        }) = self.step_writer()
+        else {
+            return Ok(());
+        };
+        let recorded =
+            crate::sysdb::types::encode_step_value(error, db_conn.serializer(), "an error")
+                .map_err(Error::from_sysdb)?;
+        db_conn
+            .sysdb()
+            .record_step(
+                workflow_id,
+                step_id,
+                step_name,
+                Outcome::Error(&recorded.value),
+                recorded.serialization.as_deref(),
+                Some(StepTiming {
+                    started_at,
+                    completed_at: Timestamp::now(),
+                }),
+                owner_xid,
+            )
+            .await
+            .map_err(Error::from_sysdb)
+    }
 }
 
 #[cfg(test)]
