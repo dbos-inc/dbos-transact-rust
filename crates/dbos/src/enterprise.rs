@@ -17,7 +17,7 @@ use crate::db_connection::DbConnection;
 use crate::identity::ConductorTarget;
 use crate::registry::RegistrySnapshot;
 use crate::sysdb::SystemDatabase;
-use crate::sysdb::migrations::quote_identifier;
+use crate::sysdb::migrations::{Dialect, quote_identifier};
 use crate::sysdb::postgres::PostgresSystemDatabase;
 use crate::sysdb::retry::RetryPolicy;
 use crate::{Error, Result};
@@ -378,6 +378,9 @@ pub struct PostgresAccess {
     pool: sqlx::PgPool,
     schema: String,
     retry: RetryPolicy,
+    /// The system database handle's own cell, so that what it learned at launch is read here
+    /// without asking, and an answer either side learns first serves both.
+    dialect: Arc<tokio::sync::OnceCell<Dialect>>,
 }
 
 impl PostgresAccess {
@@ -386,7 +389,22 @@ impl PostgresAccess {
             pool: sysdb.pool().clone(),
             schema: sysdb.schema().to_owned(),
             retry: sysdb.retry_policy(),
+            dialect: Arc::clone(sysdb.dialect_cell()),
         }
+    }
+
+    /// Which server the system database is: PostgreSQL or CockroachDB.
+    ///
+    /// **CockroachDB accepts the advisory lock functions and grants every call**, so a lock taken
+    /// there excludes nothing while reading as if it did; and it has no `VACUUM`. SQL that relies
+    /// on either asks here first.
+    ///
+    /// An executor's system database learned this when it connected, so the answer is read
+    /// without I/O. Otherwise the first call asks the server, retried as
+    /// [`with_retry`](Self::with_retry) retries, and the answer is kept; a failed ask is not, so
+    /// the next call asks again.
+    pub async fn dialect(&self) -> std::result::Result<Dialect, crate::sysdb::Error> {
+        crate::sysdb::postgres::cached_dialect(&self.dialect, &self.pool, &self.retry).await
     }
 
     /// The executor's pool.
@@ -430,6 +448,17 @@ impl PostgresAccess {
     {
         crate::sysdb::retry::with_retry(&self.retry, operation, work).await
     }
+}
+
+/// The single-`bigint` advisory lock key for the lock named `name`: the first eight bytes of the
+/// SHA-256 of `name`'s UTF-8 bytes, read as a big-endian signed integer, for
+/// `pg_try_advisory_xact_lock(key)` and its kin.
+///
+/// **Part of the on-database protocol**: every process that names a lock the same way takes the
+/// same key, whatever its language, so they exclude each other. The queue claims of this crate
+/// derive their keys the same way.
+pub fn advisory_lock_key(name: &str) -> i64 {
+    crate::sysdb::postgres::advisory_lock_key(name)
 }
 
 impl std::fmt::Debug for PostgresAccess {
@@ -497,6 +526,46 @@ mod tests {
         ) -> Result<Box<dyn ConductorConnection>> {
             Err(crate::Error::Config("no Conductor here".to_owned()))
         }
+    }
+
+    /// The retention lock's key for schema `dbos`, a fixed vector of the on-database protocol.
+    #[test]
+    fn an_advisory_lock_key_is_the_leading_bytes_of_the_names_sha256() {
+        assert_eq!(
+            advisory_lock_key("dbos.retention.dbos"),
+            7208852302618897048
+        );
+        // SHA-256("") begins e3b0c442 98fc1c14: the sign bit set, so the key is negative.
+        assert_eq!(
+            advisory_lock_key(""),
+            i64::from_be_bytes([0xe3, 0xb0, 0xc4, 0x42, 0x98, 0xfc, 0x1c, 0x14])
+        );
+    }
+
+    /// The access reads the system database handle's own answer, and an answer it learns first
+    /// is the handle's too.
+    #[tokio::test]
+    async fn the_dialect_is_the_servers_and_shared_with_the_system_database() {
+        let db = dbos_test_support::test_database().await;
+        let sysdb = PostgresSystemDatabase::from_pool(
+            db.pool().await,
+            &crate::sysdb::postgres::Settings::default(),
+        );
+        let expected = match db.backend() {
+            dbos_test_support::Backend::Postgres => Dialect::Postgres,
+            dbos_test_support::Backend::Cockroach => Dialect::Cockroach,
+        };
+        let access = PostgresAccess::of(&sysdb);
+        assert_eq!(sysdb.dialect_cell().get(), None, "from_pool asks nothing");
+
+        assert_eq!(access.dialect().await.unwrap(), expected);
+        assert_eq!(sysdb.dialect_cell().get(), Some(&expected));
+
+        // A handle made after the answer is known reads it without asking: the pool is closed,
+        // so an ask would fail.
+        let later = PostgresAccess::of(&sysdb);
+        sysdb.pool().close().await;
+        assert_eq!(later.dialect().await.unwrap(), expected);
     }
 
     #[test]

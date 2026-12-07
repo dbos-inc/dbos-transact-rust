@@ -537,7 +537,10 @@ pub struct PostgresSystemDatabase {
     /// Set by [`connect`](Self::connect), which asks the server once for everything that needs to
     /// know. A handle made by [`from_pool`](Self::from_pool) does no I/O, so its first caller asks;
     /// see [`dialect`](Self::dialect).
-    dialect: tokio::sync::OnceCell<migrations::Dialect>,
+    ///
+    /// Shared with the enterprise crate's handle on the same pool, so that it reads this answer
+    /// rather than asking again, and an answer either learns first serves both.
+    dialect: Arc<tokio::sync::OnceCell<migrations::Dialect>>,
     retry: RetryPolicy,
     /// See [`Settings::partition_sweep_cap`].
     partition_sweep_cap: u32,
@@ -692,7 +695,7 @@ impl PostgresSystemDatabase {
             notifier_task: std::sync::Mutex::default(),
             tables: Tables::new(config.settings.schema),
             schema: config.settings.schema.to_owned(),
-            dialect: tokio::sync::OnceCell::new_with(Some(dialect)),
+            dialect: Arc::new(tokio::sync::OnceCell::new_with(Some(dialect))),
             retry: config.settings.retry,
             partition_sweep_cap: config.settings.partition_sweep_cap,
             partition_batch_size: config.settings.partition_batch_size,
@@ -799,7 +802,7 @@ impl PostgresSystemDatabase {
 
     /// The pool this handle runs its statements on, for a caller that writes SQL of its own.
     ///
-    /// This and the next two are read only by the enterprise crate's handle, which is part of the
+    /// This and the next three are read only by the enterprise crate's handle, which is part of the
     /// engine.
     #[cfg(feature = "engine")]
     pub(crate) fn pool(&self) -> &PgPool {
@@ -816,6 +819,12 @@ impl PostgresSystemDatabase {
     #[cfg(feature = "engine")]
     pub(crate) fn retry_policy(&self) -> RetryPolicy {
         self.retry
+    }
+
+    /// The cell that holds which server this is, for a handle on the same pool to share.
+    #[cfg(feature = "engine")]
+    pub(crate) fn dialect_cell(&self) -> &Arc<tokio::sync::OnceCell<migrations::Dialect>> {
+        &self.dialect
     }
 
     /// Wraps an existing pool, assuming the schema is already migrated.
@@ -849,7 +858,7 @@ impl PostgresSystemDatabase {
             notifier_task: std::sync::Mutex::default(),
             tables: Tables::new(settings.schema),
             schema: settings.schema.to_owned(),
-            dialect: tokio::sync::OnceCell::new(),
+            dialect: Arc::default(),
             retry: settings.retry,
             partition_sweep_cap: settings.partition_sweep_cap,
             partition_batch_size: settings.partition_batch_size,
@@ -870,21 +879,28 @@ impl PostgresSystemDatabase {
     }
 
     /// Which server this is, asking it only if [`connect`](Self::connect) did not.
-    ///
-    /// The ask is retried like any statement, since a claim that needs the answer should wait out
-    /// a lost connection rather than fail on it. A failed ask is not remembered, so the next caller
-    /// asks again; an answer is, since a handle's server cannot change dialect.
     async fn dialect(&self) -> Result<migrations::Dialect, Error> {
-        let pool = &self.pool;
-        self.dialect
-            .get_or_try_init(|| {
-                with_retry(&self.retry, "detect_dialect", move || async move {
-                    Ok(migrations::runner::ask_dialect(pool).await?)
-                })
-            })
-            .await
-            .copied()
+        cached_dialect(&self.dialect, &self.pool, &self.retry).await
     }
+}
+
+/// Which server `pool` reaches, read from `cell`, or asked once and kept there.
+///
+/// The ask is retried under `retry` like any statement, since a caller that needs the answer
+/// should wait out a lost connection rather than fail on it. A failed ask is not remembered, so
+/// the next caller asks again; an answer is, since a pool's server cannot change dialect.
+pub(crate) async fn cached_dialect(
+    cell: &tokio::sync::OnceCell<migrations::Dialect>,
+    pool: &PgPool,
+    retry: &RetryPolicy,
+) -> Result<migrations::Dialect, Error> {
+    cell.get_or_try_init(|| {
+        with_retry(retry, "detect_dialect", move || async move {
+            Ok(migrations::runner::ask_dialect(pool).await?)
+        })
+    })
+    .await
+    .copied()
 }
 
 /// A claim lock's name: its parts as a compact JSON array.
@@ -898,25 +914,33 @@ fn lock_name(parts: &[Option<&str>]) -> String {
     serde_json::to_string(parts).expect("a list of strings always serializes")
 }
 
-/// The SHA-256 of `text`'s UTF-8 bytes, from which the claim lock keys are read.
+/// The SHA-256 of `text`'s UTF-8 bytes, from which the advisory lock keys are read.
 fn sha256(text: &str) -> [u8; 32] {
     use sha2::Digest;
     sha2::Sha256::digest(text.as_bytes()).into()
 }
 
+/// The single-`bigint` advisory lock key a lock named `name` takes: the first eight bytes of the
+/// SHA-256 of `name`'s UTF-8 bytes, read as a big-endian signed integer.
+///
+/// **Part of the on-database protocol**: every process that names a lock the same way takes the
+/// same key, whatever its language, so they exclude each other.
+pub(crate) fn advisory_lock_key(name: &str) -> i64 {
+    let digest = sha256(name);
+    i64::from_be_bytes(digest[..8].try_into().expect("eight bytes"))
+}
+
 /// The `bigint` advisory lock a claim spending a shared budget takes.
 ///
-/// The first eight bytes of the SHA-256 of `["dbos.queue_claim", schema, queue, partition]`, read
-/// as a big-endian signed integer. `partition` is `None` for a claim that locks the whole queue.
+/// The [`advisory_lock_key`] of `["dbos.queue_claim", schema, queue, partition]`. `partition` is
+/// `None` for a claim that locks the whole queue.
 pub(crate) fn queue_claim_lock_key(schema: &str, queue: &str, partition: Option<&str>) -> i64 {
-    let name = lock_name(&[
+    advisory_lock_key(&lock_name(&[
         Some("dbos.queue_claim"),
         Some(schema),
         Some(queue),
         partition,
-    ]);
-    let digest = sha256(&name);
-    i64::from_be_bytes(digest[..8].try_into().expect("eight bytes"))
+    ]))
 }
 
 /// The first of the two `int` keys the partitioned sweep locks each partition with: the queue's.

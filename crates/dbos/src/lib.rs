@@ -635,6 +635,7 @@ pub mod __enterprise {
     pub use crate::enterprise::{
         ConductorConnection, ConductorOptions, EnterpriseEngine, EnterpriseProvider,
         EntitlementAnswer, EntitlementFailure, EntitlementRequest, PostgresAccess, RequestHeader,
+        advisory_lock_key,
     };
     // The driver `PostgresAccess` speaks, so that the enterprise crate names the same one.
     pub use sqlx;
