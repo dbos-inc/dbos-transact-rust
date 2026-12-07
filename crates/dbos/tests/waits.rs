@@ -489,10 +489,11 @@ async fn an_empty_first_wait_records_its_refusal() {
     dbos.shutdown().await;
 }
 
-/// **A first-wait whose poll fails permanently records nothing, and the workflow that returns the
-/// failure ends `ERROR` with it.**
+/// **A first-wait whose poll fails permanently records nothing, so the failure comes back
+/// unrecorded, and the workflow that returns it stays `PENDING` for recovery** rather than ending
+/// with a failure its replay may not meet.
 #[tokio::test]
-async fn a_first_wait_whose_poll_fails_ends_the_workflow_with_the_failure() {
+async fn a_first_wait_whose_poll_fails_leaves_the_workflow_pending() {
     use dbos::__test_hooks::{fail_once, points};
     use dbos::sysdb::{BackendError, BackendErrorKind};
 
@@ -530,8 +531,9 @@ async fn a_first_wait_whose_poll_fails_ends_the_workflow_with_the_failure() {
     assert!(
         matches!(
             &failed,
-            Error::SystemDatabase(dbos::sysdb::Error::Backend(BackendError { sqlstate, .. }))
-                if sqlstate.as_deref() == Some("57014")
+            Error::SystemDatabase(dbos::sysdb::Error::Unrecorded(inner))
+                if matches!(&**inner, dbos::sysdb::Error::Backend(BackendError { sqlstate, .. })
+                    if sqlstate.as_deref() == Some("57014"))
         ),
         "{failed:?}"
     );
@@ -542,7 +544,7 @@ async fn a_first_wait_whose_poll_fails_ends_the_workflow_with_the_failure() {
         .await
         .expect("read failed")
         .expect("the workflow exists");
-    assert_eq!(row.status, WorkflowStatus::Error);
+    assert_eq!(row.status, WorkflowStatus::Pending);
     let steps = reader
         .list_workflow_steps(&id, true, None, None, None)
         .await

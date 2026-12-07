@@ -71,6 +71,35 @@ pub mod points {
     /// at the parent's step when it is not transient.
     pub const DEDUPLICATION_KEY_HOLDER: &str = "deduplication_key_holder";
 
+    /// In `checkpoint_sleep`, inside the sleep's transaction, after the owner check and **before**
+    /// the replay check. Scope: the sleeping workflow's id.
+    ///
+    /// Failing here fails the sleep's checkpoint, which is all a sleep does, so a failure that is
+    /// not transient comes back unrecorded. A `recv` or `get_event` from a workflow checkpoints its
+    /// deadline here too.
+    pub const CHECKPOINT_SLEEP: &str = "checkpoint_sleep";
+
+    /// In `set_event`, inside the write's transaction, after the owner check and the replay check
+    /// and **before** the write. Scope: the publishing workflow's id.
+    ///
+    /// `set_event` records no failure of its own, so a failure here that is not transient comes
+    /// back unrecorded.
+    pub const SET_EVENT: &str = "set_event";
+
+    /// In `recv`, at each look for a waiting message, **before** the read. Scope: the receiving
+    /// workflow's id.
+    ///
+    /// `recv` records no failure of its own, so a failure here that is not transient comes back
+    /// unrecorded.
+    pub const RECV_POLL: &str = "recv_poll";
+
+    /// In `get_event`, at each look for the event, **before** the read. Scope: the id of the
+    /// workflow whose event is read.
+    ///
+    /// `get_event` records no failure of its own, so from a workflow a failure here that is not
+    /// transient comes back unrecorded; outside one it comes back as it is.
+    pub const GET_EVENT_POLL: &str = "get_event_poll";
+
     /// In `enqueue_workflows`, inside the batch's transaction, **after** it has inserted its rows
     /// and **before** it commits. Scope: each workflow id of the batch. Failing here rolls the
     /// batch back.

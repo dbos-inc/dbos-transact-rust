@@ -3498,6 +3498,7 @@ impl PostgresSystemDatabase {
                     },
                 )
                 .await?;
+            test_hook!(crate::test_hooks::points::CHECKPOINT_SLEEP, workflow_id)?;
             let (started_at, wake_at) = first.get_or_init(|| {
                 let started_at = clock.now();
                 let wake_at = match kind {
@@ -3598,7 +3599,11 @@ impl PostgresSystemDatabase {
                 Err(e) => Err(e),
             }
         })
-        .await?
+        .await
+        // Every failure out here is of the sleep's checkpoint, which is all a sleep does: it never
+        // reads as the sleep's answer. The answer inside, a replayed sleep's record included, is
+        // left as it is, so one this build cannot read still ends the workflow `ERROR`.
+        .map_err(Error::unrecorded)?
     }
 }
 
@@ -6076,284 +6081,33 @@ impl SystemDatabase for PostgresSystemDatabase {
         timeout: Duration,
         owner_xid: &str,
     ) -> Result<Option<EncodedValue>, Error> {
-        let notifications_table = self.tables.notifications.as_str();
-        let (pool, polling) = (&self.pool, &self.polling);
-        // What `send_messages` stored. The default topic is a sentinel rather than SQL `NULL`,
-        // because nothing equals `NULL` and this predicate would never match its own message.
-        let stored_topic = topic.unwrap_or(NULL_TOPIC);
-
-        // Two statements, unlike `get_event`'s one, and here the split is forced rather than
-        // chosen: a message cannot be read without taking it, and taking it has to be atomic with
-        // recording the step. So the poll asks only whether something is waiting, and the taking
-        // follows a yes, below. `LIMIT 1` because this asks a yes/no question: without it the
-        // statement returns a row per unconsumed message, once per interval, for as long as the
-        // receiver waits — and a producer outrunning its consumer is exactly when that grows.
-        // `LIMIT 1` rather than `SELECT EXISTS (…)` only because nothing has to be decoded — a bare
-        // `1` types as `INT4` on PostgreSQL and `INT8` on CockroachDB, and a column never read
-        // cannot be read wrongly.
-        let probe = format!(
-            "SELECT 1 FROM {notifications_table} \
-             WHERE destination_uuid = $1 AND topic = $2 AND consumed = FALSE LIMIT 1"
-        );
-        // The oldest unconsumed message for the topic, marked consumed as it is read.
+        // **Nothing records a failure of this call**, of its work or of its checkpoint, so every
+        // failure that would otherwise read as its answer comes back as [`Error::Unrecorded`], a
+        // signal: a select must not take it as a branch's answer, nor a workflow end with it, when
+        // a replay runs the call again.
         //
-        // **`AND consumed = FALSE` on the outer statement is not a restatement of the subquery.**
-        // At READ COMMITTED two receivers resolve the subquery to the same oldest `message_uuid`;
-        // one updates, the other blocks on the row lock and, when it is released, re-evaluates this
-        // predicate against the committed version, matching nothing. Without it the loser's qual is
-        // still true of the row the winner just took and its `RETURNING` hands the same message
-        // back.
-        //
-        // **It is defence in depth rather than the arbitration**, because the taking and the step
-        // record share a transaction: a loser that gets past this predicate still conflicts on the
-        // step and rolls its consumption back. Worth keeping anyway — it makes the loser's `UPDATE`
-        // a no-op instead of a redundant write, and it means correctness does not rest on the step
-        // insert being the thing that fails.
-        //
-        // The destination and topic are *not* restated out here: `message_uuid` is the primary key,
-        // so the row the subquery names already carries both and repeating them cannot exclude
-        // anything.
-        //
-        // `consumed_by_function_id` is this recv's own step, not its timeout's: it is what a
-        // rewind compares against its cut, and the cut is a step a replay re-runs from.
-        let consume = format!(
-            "UPDATE {notifications_table} SET consumed = TRUE, consumed_by_function_id = $3 \
-             WHERE message_uuid = ( \
-                 SELECT message_uuid FROM {notifications_table} \
-                 WHERE destination_uuid = $1 AND topic = $2 AND consumed = FALSE \
-                 ORDER BY created_at_epoch_ms ASC LIMIT 1 \
-             ) AND consumed = FALSE \
-             RETURNING message, serialization"
-        );
-        let (probe, consume) = (&probe, &consume);
-
-        // A replay returns the message the first run took and does not take another. Including the
-        // `None` a timeout produced — taking a message on replay would deliver, to one workflow,
-        // two messages it only ever recorded one of.
-        if let Some(step) = self
-            .check_step(workflow_id, step_id, step_names::RECV)
-            .await?
-        {
-            tracing::debug!(
-                workflow_id,
-                step_id = step_id,
-                topic = stored_topic,
-                "replaying recv"
-            );
-            return Ok(step.output.map(|value| EncodedValue {
-                value,
-                serialization: step.serialization,
-            }));
-        }
-
-        // Before the first look: registering after looking would miss a message that landed in
-        // between. Shared, not exclusive: two receives of one execution can wait here at once, and
-        // so can an execution whose workflow was handed to a new one, beside the new owner. Both
-        // wake, the consuming statement gives the message to one of them while the other goes
-        // back to waiting, and a stale execution's consume is refused by the owner check.
-        let mut subscription = self.notify.subscribe(message_key(workflow_id, topic));
-
-        // Recorded before the wait and replayed on recovery, so a receive that waited fifty of its
-        // sixty seconds and crashed has ten left rather than sixty.
-        let deadline = self
-            .checkpoint_sleep(
-                workflow_id,
-                timeout_step_id,
-                timeout,
-                SleepKind::Deadline,
-                owner_xid,
-            )
-            .await?;
-        // On the monotonic clock from here on: the deadline is an instant on the database's clock,
-        // and this host's wall clock need not agree with it.
-        let until = deadline.arrives();
-        // When the step began, for the step it records at the end, on the database's clock as the
-        // deadline's reading carries it.
-        let started_at = deadline.clock.now();
-
-        /// What one take came back with.
-        enum Take {
-            /// The step's answer, recorded: the message this take consumed, what was already
-            /// recorded at this step when the take began, or `None` once the deadline has passed.
-            Answered(Option<EncodedValue>),
-            /// Nothing to consume and time still left. Nothing was recorded, so the wait goes on.
-            Missed,
-        }
-
-        // Look, take if there is something to take, and otherwise wait a bounded interval and look
-        // again — `get_event`'s loop, and for the same reason: with nothing pushing, this is what
-        // delivers.
-        //
-        // **The take is inside the loop because a probe's yes is not a promise.** The probe
-        // reserves nothing, and two receives of this workflow's topic can wait at once — a receive
-        // joined or raced with another inside one execution, at different steps. Both see the one
-        // message and one takes it. Were the other to record its empty take as the answer, it would
-        // end with time still on its deadline, a message sent in that time would go to nobody, and
-        // a replay would return the recorded `None` for good. So an empty take before the deadline
-        // records nothing and the loop goes on, still subscribed; an empty result is recorded only
-        // by a take at or past the deadline.
-        loop {
-            let has_message = with_retry(&self.retry, "recv", move || async move {
-                // Inside the retried region and dropped before the wait, so neither a backoff nor a
-                // parked receiver holds a permit. See the `polling` field.
-                let _permit = polling
-                    .acquire()
-                    .await
-                    .expect("the polling limiter is never closed");
-                Ok(sqlx::query(AssertSqlSafe(probe.clone()))
-                    .bind(workflow_id)
-                    .bind(stored_topic)
-                    .fetch_optional(pool)
-                    .await?
-                    .is_some())
-            })
-            .await?;
-
-            // Past the deadline and exactly on it are the same answer — no time left — and
-            // `saturating_duration_since` reports both as zero. Leaving the zero case to the wait
-            // below would spin, since a zero-length timeout returns at once and the next look is
-            // another query.
-            let remaining = until.saturating_duration_since(crate::rt::now());
-
-            if has_message || remaining.is_zero() {
-                // Fixed here rather than inside the retry: `completed_at` is also what recognises
-                // this caller's own re-attempt after a lost acknowledgement, so it must not move
-                // between attempts.
-                let timing = StepTiming {
-                    started_at,
-                    completed_at: deadline.clock.now(),
-                };
-
-                // **One commit per take, and it has to be.** A message taken but not recorded is
-                // gone: the row is marked consumed, so a replay finds no step, takes nothing, and
-                // reports a timeout for a message that was delivered to nobody. A take that records
-                // nothing has consumed nothing either, which is what lets it run more than once.
-                //
-                // **The owner check serialises takes.** Every take of this workflow opens by
-                // locking its row, so two takes — two steps of one execution, or one step in two
-                // executions — run one after the other. A take that waited on that lock reads the
-                // steps and the messages only once the take before it has committed, so its step
-                // check sees a same-step rival's record and adopts it, and its consume never
-                // reaches for a message the other has taken.
-                //
-                // No isolation level is pinned. On PostgreSQL the default is `READ COMMITTED`, and
-                // each statement sees what committed before it began, which is what the lock above
-                // relies on. On CockroachDB the default is
-                // `SERIALIZABLE`, which may abort the loser instead — `40001`, which the retry
-                // policy replays as a conflict, so it comes back round and sees the winner's
-                // commit as a PostgreSQL loser would.
-                let take = with_retry(&self.retry, "recv", move || async move {
-                    let mut tx = pool.begin().await?;
-                    // First, so a refusal rolls the consume back with it: the message stays for the
-                    // workflow's new owner.
-                    self.check_owner_on(
-                        &mut tx,
-                        WorkflowOwner {
-                            workflow_id,
-                            owner_xid,
-                        },
-                    )
-                    .await?;
-
-                    // The check that opened this call cannot stand in for this one: the wait
-                    // between them is exactly when another execution of this workflow would have
-                    // recorded its own answer. After the owner check and in the same transaction as
-                    // the write, so a rival's take has either committed and is seen here, or waits
-                    // for this one to finish.
-                    if let Some(step) = self
-                        .check_step_on(&mut tx, workflow_id, step_id, step_names::RECV)
-                        .await?
-                    {
-                        tx.commit().await?;
-                        tracing::debug!(workflow_id, step_id = step_id, "replaying recv");
-                        return Ok(Take::Answered(step.output.map(|value| EncodedValue {
-                            value,
-                            serialization: step.serialization,
-                        })));
-                    }
-
-                    let row = sqlx::query(AssertSqlSafe(consume.clone()))
-                        .bind(workflow_id)
-                        .bind(stored_topic)
-                        .bind(step_id)
-                        .fetch_optional(&mut *tx)
-                        .await?;
-                    let message = match row {
-                        Some(row) => Some(EncodedValue {
-                            value: row.try_get("message")?,
-                            serialization: row.try_get("serialization")?,
-                        }),
-                        None => None,
-                    };
-
-                    // Nothing to consume: the message the probe saw went to a take that ran
-                    // first. Before the deadline that is no answer, so nothing is recorded and the
-                    // wait goes on. The clock is asked now rather than before the take, since the
-                    // owner check can wait on another take for as long as that one runs, and a take
-                    // that started with time left may get here without any. Against the loop's own
-                    // `until`, so the two never disagree about whether time is up.
-                    if message.is_none() {
-                        let time_left = until > crate::rt::now();
-                        if time_left {
-                            // Awaited, so the owner check's row lock is gone before the wait
-                            // goes on, rather than left to the rollback a drop runs in the
-                            // background as the connection goes back to the pool.
-                            tx.rollback().await?;
-                            tracing::debug!(
-                                workflow_id,
-                                step_id = step_id,
-                                topic = stored_topic,
-                                "recv found its message taken; waiting on"
-                            );
-                            return Ok(Take::Missed);
-                        }
-                    }
-
-                    // The sender's own payload under the sender's own format, as `get_event`
-                    // records the publisher's. A timeout records a NULL output.
-                    //
-                    // **A conflict here is reported, and the rollback is what makes that safe.**
-                    // With the owner check first it can only be this execution recording the step
-                    // twice, which is nondeterminism; dropping the transaction un-takes whatever
-                    // this attempt took, so the message stays available.
-                    self.record_step_on(
-                        &mut tx,
-                        workflow_id,
-                        step_id,
-                        step_names::RECV,
-                        Outcome::Output(message.as_ref().map(|m| m.value.as_str())),
-                        message.as_ref().and_then(|m| m.serialization.as_deref()),
-                        Some(timing),
-                        None,
-                    )
-                    .await?;
-                    tx.commit().await?;
-                    tracing::debug!(
-                        workflow_id,
-                        step_id = step_id,
-                        topic = stored_topic,
-                        received = message.is_some(),
-                        "recv finished"
-                    );
-                    Ok(Take::Answered(message))
-                })
-                .await?;
-                if let Take::Answered(answer) = take {
-                    return Ok(answer);
-                }
-                // Missed: straight back to the probe rather than to the wait. If another message
-                // is already there it is this receive's; if none is, the probe says so and the
-                // wait follows. The probe sees only committed consumes, so the message just lost
-                // is not seen again.
-                continue;
+        // **Except a recorded deadline this build cannot read**, which is the call's answer as any
+        // step's unreadable record is, so a workflow that returns it ends `ERROR`. The deadline's
+        // own checkpoint failures come back from it marked already, so any other failure it
+        // returns is that answer, and the body flags it where the deadline is read.
+        let deadline_answered = AtomicBool::new(false);
+        self.recv_unmarked(
+            workflow_id,
+            step_id,
+            timeout_step_id,
+            topic,
+            timeout,
+            owner_xid,
+            &deadline_answered,
+        )
+        .await
+        .map_err(|error| {
+            if deadline_answered.load(Ordering::Relaxed) {
+                error
+            } else {
+                error.unrecorded()
             }
-
-            let _ = crate::rt::timeout(
-                remaining.min(self.listener.poll_interval()),
-                subscription.notified(),
-            )
-            .await;
-        }
+        })
     }
 
     async fn write_stream(
@@ -6366,121 +6120,29 @@ impl SystemDatabase for PostgresSystemDatabase {
         written_by: WrittenBy,
         owner_xid: &str,
     ) -> Result<(), Error> {
-        // Derived, not passed: a close is recorded as a close whichever entry point reached it.
-        // The label is part of the match, so a user value that encodes to the same text is not.
-        let step_name = if is_stream_closed(value, serialization) {
-            step_names::CLOSE_STREAM
-        } else {
-            step_names::WRITE_STREAM
-        };
-        // Fixed before the retry, as every step token is.
-        let timing = StepTiming {
-            started_at: Timestamp::now(),
-            completed_at: Timestamp::now(),
-        };
-
-        let streams_table = self.tables.streams.as_str();
-        let pool = &self.pool;
-
-        // The offset is computed by the insert, so two writers can pick the same one and collide
-        // on the primary key. The loser recomputes against the winner's row and appends after it.
-        let insert = format!(
-            "INSERT INTO {streams_table} \
-                (workflow_uuid, function_id, key, value, serialization, \"offset\") \
-             SELECT $1, $2, $3, $4, $5, COALESCE( \
-                (SELECT MAX(\"offset\") FROM {streams_table} \
-                 WHERE workflow_uuid = $1 AND key = $3), -1) + 1"
-        );
-        let insert = &insert;
-
-        with_retry(&self.retry, "write_stream", move || async move {
-            for attempt in 0..STREAM_OFFSET_ATTEMPTS {
-                let mut tx = pool.begin().await?;
-                // A write made inside a step is checked as one made by the workflow is: either
-                // way the execution writing it must still own the workflow.
-                self.check_owner_on(
-                    &mut tx,
-                    WorkflowOwner {
-                        workflow_id,
-                        owner_xid,
-                    },
-                )
-                .await?;
-                test_hook!(crate::test_hooks::points::WRITE_STREAM, workflow_id)?;
-
-                // A replay must not append a second entry. Only a workflow-level write records a
-                // step to find: one made inside a step is replayed by its step being replayed.
-                if written_by == WrittenBy::Workflow
-                    && self
-                        .check_step_on(&mut tx, workflow_id, step_id, step_name)
-                        .await?
-                        .is_some()
-                {
-                    tracing::debug!(workflow_id, step_id, key, "replaying stream write");
-                    return Ok(());
-                }
-
-                match sqlx::query(AssertSqlSafe(insert.clone()))
-                    .bind(workflow_id)
-                    .bind(step_id)
-                    .bind(key)
-                    .bind(value)
-                    .bind(serialization)
-                    .execute(&mut *tx)
-                    .await
-                {
-                    Ok(_) => {}
-                    // Another writer took the offset. Start again, against its row.
-                    Err(e) if is_unique_violation(&e) => {
-                        tracing::debug!(
-                            workflow_id,
-                            key,
-                            attempt,
-                            "stream offset taken; recomputing"
-                        );
-                        continue;
-                    }
-                    Err(e) if is_foreign_key_violation(&e) => {
-                        return Err(Error::NonExistentWorkflow {
-                            workflow_ids: vec![workflow_id.to_owned()],
-                        });
-                    }
-                    Err(e) => return Err(e.into()),
-                }
-
-                if written_by == WrittenBy::Workflow {
-                    self.record_step_on(
-                        &mut tx,
-                        workflow_id,
-                        step_id,
-                        step_name,
-                        Outcome::Output(None),
-                        None,
-                        Some(timing),
-                        None,
-                    )
-                    .await?;
-                }
-
-                tx.commit().await?;
-                // Committed, so a reader woken by this finds the entry — including the sentinel a
-                // close writes, which is how a reader learns the stream has ended. No trigger does
-                // this (migration 43 removes it), so the writer must. The replay above returns
-                // before here on purpose: it wrote nothing, so there is nothing new to look at.
-                self.notifier.signal(STREAMS_CHANNEL, workflow_id, key);
-                return Ok(());
-            }
-
-            Err(Error::Backend(BackendError {
-                message: format!(
-                    "stream {key} on workflow {workflow_id} lost \
-                     {STREAM_OFFSET_ATTEMPTS} offset races"
-                ),
-                sqlstate: None,
-                kind: BackendErrorKind::Conflict,
-            }))
-        })
+        // **Nothing records a failure of a workflow-level write**, of its work or of its
+        // checkpoint, so every failure that would otherwise read as its answer comes back as
+        // [`Error::Unrecorded`], a signal: a select must not take it as a branch's answer, nor a
+        // workflow end with it, when a replay writes again. A write inside a step is that step's
+        // work, and its failure is the step's to record.
+        let checkpointed = written_by == WrittenBy::Workflow;
+        self.write_stream_unmarked(
+            workflow_id,
+            step_id,
+            key,
+            value,
+            serialization,
+            written_by,
+            owner_xid,
+        )
         .await
+        .map_err(|error| {
+            if checkpointed {
+                error.unrecorded()
+            } else {
+                error
+            }
+        })
     }
 
     async fn close_stream(
@@ -6613,6 +6275,7 @@ impl SystemDatabase for PostgresSystemDatabase {
             Ok(Some((found, row.try_get("function_name")?)))
         })
         .await
+        .map_err(Error::unrecorded)
     }
 
     async fn record_step(
@@ -6751,87 +6414,13 @@ impl SystemDatabase for PostgresSystemDatabase {
         serialization: Option<&str>,
         owner_xid: &str,
     ) -> Result<(), Error> {
-        let events = &self.tables.workflow_events;
-        let history = &self.tables.workflow_events_history;
-        let (events, history, pool) = (events.as_str(), history.as_str(), &self.pool);
-        // Fixed before the retry, like every other step token: a second attempt is recording the
-        // same step, and a fresh clock reading would look like a step recorded twice.
-        let timing = StepTiming {
-            started_at: Timestamp::now(),
-            completed_at: Timestamp::now(),
-        };
-
-        with_retry(&self.retry, "set_event", move || async move {
-            let mut tx = pool.begin().await?;
-            self.check_owner_on(
-                &mut tx,
-                WorkflowOwner {
-                    workflow_id,
-                    owner_xid,
-                },
-            )
-            .await?;
-
-            // A replay that already published this key must not publish it again — and must not
-            // be told it failed either.
-            if self
-                .check_step_on(&mut tx, workflow_id, step_id, step_names::SET_EVENT)
-                .await?
-                .is_some()
-            {
-                tracing::debug!(workflow_id, step_id, key, "replaying set_event");
-                return Ok(());
-            }
-            tracing::debug!(workflow_id, step_id, key, "running set_event");
-
-            // The current value, which is what a reader sees.
-            sqlx::query(AssertSqlSafe(format!(
-                "INSERT INTO {events} (workflow_uuid, key, value, serialization) \
-                 VALUES ($1, $2, $3, $4) \
-                 ON CONFLICT (workflow_uuid, key) DO UPDATE \
-                 SET value = EXCLUDED.value, serialization = EXCLUDED.serialization"
-            )))
-            .bind(workflow_id)
-            .bind(key)
-            .bind(value)
-            .bind(serialization)
-            .execute(&mut *tx)
-            .await?;
-
-            // The per-step history, which is what a fork copies forward.
-            sqlx::query(AssertSqlSafe(format!(
-                "INSERT INTO {history} (workflow_uuid, function_id, key, value, serialization) \
-                 VALUES ($1, $2, $3, $4, $5) \
-                 ON CONFLICT (workflow_uuid, key, function_id) DO UPDATE \
-                 SET value = EXCLUDED.value, serialization = EXCLUDED.serialization"
-            )))
-            .bind(workflow_id)
-            .bind(step_id)
-            .bind(key)
-            .bind(value)
-            .bind(serialization)
-            .execute(&mut *tx)
-            .await?;
-
-            self.record_step_on(
-                &mut tx,
-                workflow_id,
-                step_id,
-                step_names::SET_EVENT,
-                Outcome::Output(None),
-                None,
-                Some(timing),
-                None,
-            )
-            .await?;
-
-            tx.commit().await?;
-            // Committed, so a reader woken by this finds the row. No trigger does this (migration
-            // 44 removes it), so the writer must — and after the commit, not inside it.
-            self.notifier.signal(EVENTS_CHANNEL, workflow_id, key);
-            Ok(())
-        })
-        .await
+        // **Nothing records a failure of this call**, of its work or of its checkpoint, so every
+        // failure that would otherwise read as its answer comes back as [`Error::Unrecorded`], a
+        // signal: a select must not take it as a branch's answer, nor a workflow end with it, when
+        // a replay runs the call again.
+        self.set_event_unmarked(workflow_id, step_id, key, value, serialization, owner_xid)
+            .await
+            .map_err(Error::unrecorded)
     }
 
     async fn get_event(
@@ -6841,206 +6430,27 @@ impl SystemDatabase for PostgresSystemDatabase {
         timeout: Duration,
         caller: Option<GetEventCaller<'_>>,
     ) -> Result<Option<EncodedValue>, Error> {
-        let events_table = self.tables.workflow_events.as_str();
-        let (pool, polling) = (&self.pool, &self.polling);
-        // One statement, and the pass that finds a row is the one that answers the call. A miss
-        // carries nothing back whatever the select list says, so asking only whether the key exists
-        // would buy nothing and would leave the value still to be fetched.
-        let select = format!(
-            "SELECT value, serialization FROM {events_table} WHERE workflow_uuid = $1 AND key = $2"
-        );
-        let select = &select;
-
-        // A replay returns what the first run saw and does not wait again. Including the `None` a
-        // timeout produced: that is a result, and re-running the wait would let a value that
-        // arrived late change a decision the workflow has already taken.
-        if let Some(caller) = caller
-            && let Some(step) = self
-                .check_step(caller.workflow_id, caller.step_id, step_names::GET_EVENT)
-                .await?
-        {
-            tracing::debug!(
-                workflow_id = caller.workflow_id,
-                step_id = caller.step_id,
-                key,
-                "replaying get_event"
-            );
-            return Ok(step.output.map(|value| EncodedValue {
-                value,
-                serialization: step.serialization,
-            }));
-        }
-
-        // **Before the first look, never after.** A caller that looked first and registered second
-        // would miss anything written in between and then wait out its whole timeout for a value
-        // already in the table. The loop below delivers on its own; a wakeup only shortens it.
-        let mut subscription = self.notify.subscribe(event_key(workflow_id, key));
-
-        // Recorded whether or not the value turns out to be there already, so which steps a run
-        // writes does not depend on how a race went. A recovery gets the original instant back, so
-        // a read that waited fifty of its sixty seconds and crashed has ten left rather than sixty.
+        // **Nothing records a failure of this call**, of its work or of its checkpoint, so from a
+        // workflow every failure that would otherwise read as its answer comes back as
+        // [`Error::Unrecorded`], a signal: a select must not take it as a branch's answer, nor a
+        // workflow end with it, when a replay runs the call again. Outside one nothing is
+        // checkpointed, and a failure is the caller's answer as it is.
         //
-        // Waited for on the monotonic clock: a recorded deadline is an instant on the database's
-        // clock, and this host's wall clock need not agree with it. The reading that comes with it
-        // also stamps the step this records, so the stamps are on the database's clock too.
-        let (until, clock) = match caller {
-            Some(caller) => {
-                let deadline = self
-                    .checkpoint_sleep(
-                        caller.workflow_id,
-                        caller.timeout_step_id,
-                        timeout,
-                        SleepKind::Deadline,
-                        caller.owner_xid,
-                    )
-                    .await?;
-                (Some(deadline.arrives()), Some(deadline.clock))
-            }
-            // Outside a workflow nothing is recorded, so the timeout is this process's alone. One
-            // too large to represent is one that never elapses, which is what the caller asked for.
-            None => (crate::rt::now().checked_add(timeout), None),
-        };
-        // When the step began, for the step it records at the end — so a workflow's timeline shows
-        // the wait, not the instant the answer was written down. A caller always comes with a
-        // reading; the local clock only stands in where nothing is recorded.
-        let started_at = clock.map_or_else(Timestamp::now, DatabaseTime::now);
-
-        // Look, wait a bounded interval, look again. **This loop is what delivers** — a wakeup only
-        // ever shortens the interval, so the wait is correct with nothing pushing at all, which is
-        // every SDK's CockroachDB configuration and this crate's CI.
-        let found = loop {
-            let row = with_retry(&self.retry, "get_event", move || async move {
-                // Inside the retried region, so a look that is backing off is not holding a permit
-                // through its backoff — and dropped before the wait below, so a caller parked
-                // between looks holds nothing. See the `polling` field for why a cap on waiters
-                // rather than on queries would deadlock.
-                let _permit = polling
-                    .acquire()
-                    .await
-                    .expect("the polling limiter is never closed");
-                Ok(sqlx::query(AssertSqlSafe(select.clone()))
-                    .bind(workflow_id)
-                    .bind(key)
-                    .fetch_optional(pool)
-                    .await?)
+        // **Except a recorded deadline this build cannot read**, which is the call's answer as any
+        // step's unreadable record is, so a workflow that returns it ends `ERROR`. The deadline's
+        // own checkpoint failures come back from it marked already, so any other failure it
+        // returns is that answer, and the body flags it where the deadline is read.
+        let checkpointed = caller.is_some();
+        let deadline_answered = AtomicBool::new(false);
+        self.get_event_unmarked(workflow_id, key, timeout, caller, &deadline_answered)
+            .await
+            .map_err(|error| {
+                if checkpointed && !deadline_answered.load(Ordering::Relaxed) {
+                    error.unrecorded()
+                } else {
+                    error
+                }
             })
-            .await?;
-            if let Some(row) = row {
-                break Some(EncodedValue {
-                    value: row.try_get("value")?,
-                    serialization: row.try_get("serialization")?,
-                });
-            }
-
-            // Past the deadline and exactly on it are the same answer — no time left — and
-            // `saturating_duration_since` reports both as zero. Leaving the zero case to the wait
-            // below would spin, since a zero-length timeout returns at once and the next look is
-            // another query.
-            let remaining = until.map_or(Duration::MAX, |until| {
-                until.saturating_duration_since(crate::rt::now())
-            });
-            if remaining.is_zero() {
-                break None;
-            }
-            // Wait to be woken, but not past whichever bound comes first. The interval caps it so
-            // that a wakeup nothing sends — or one that is dropped — costs one interval rather than
-            // the whole timeout; the remaining time caps it so a wait never overruns the deadline.
-            // Elapsing is not an error here: both outcomes mean the same thing, which is look
-            // again.
-            let _ = crate::rt::timeout(
-                remaining.min(self.listener.poll_interval()),
-                subscription.notified(),
-            )
-            .await;
-        };
-        // Nothing below waits, and the registration is only worth its map entry while something
-        // does.
-        drop(subscription);
-
-        // **Outside a workflow this is the whole call.** There is no step to record, so there is
-        // nothing for a transaction to be atomic with — and the last look the loop took is the
-        // answer.
-        let Some(caller) = caller else {
-            tracing::debug!(
-                workflow_id,
-                key,
-                found = found.is_some(),
-                "get_event finished"
-            );
-            return Ok(found);
-        };
-
-        // Fixed here rather than inside the retry: `completed_at` is also what recognises this
-        // caller's own re-attempt after a lost acknowledgement, so it must not move between
-        // attempts.
-        let timing = StepTiming {
-            started_at,
-            completed_at: clock.map_or_else(Timestamp::now, DatabaseTime::now),
-        };
-        let found = found.as_ref();
-
-        // Two statements, and they have to be one commit: whether to record and the recording. The
-        // check that opened the call cannot stand in for this one, because the wait between them is
-        // exactly when another execution of this workflow would have recorded its own answer.
-        with_retry(&self.retry, "get_event", move || async move {
-            let mut tx = pool.begin().await?;
-            self.check_owner_on(
-                &mut tx,
-                WorkflowOwner {
-                    workflow_id: caller.workflow_id,
-                    owner_xid: caller.owner_xid,
-                },
-            )
-            .await?;
-            if let Some(step) = self
-                .check_step_on(
-                    &mut tx,
-                    caller.workflow_id,
-                    caller.step_id,
-                    step_names::GET_EVENT,
-                )
-                .await?
-            {
-                tx.commit().await?;
-                tracing::debug!(
-                    workflow_id = caller.workflow_id,
-                    step_id = caller.step_id,
-                    key,
-                    "replaying get_event"
-                );
-                return Ok(step.output.map(|value| EncodedValue {
-                    value,
-                    serialization: step.serialization,
-                }));
-            }
-
-            // The event's own encoded value under the event's own format, not a wrapper around the
-            // pair — so the column holds what the publisher wrote and stays legible to whoever
-            // reads the row, this crate included; other SDKs on the same database record the
-            // step in this shape too. A timeout records a NULL output, the shared spelling of
-            // "there was nothing".
-            self.record_step_on(
-                &mut tx,
-                caller.workflow_id,
-                caller.step_id,
-                step_names::GET_EVENT,
-                Outcome::Output(found.map(|v| v.value.as_str())),
-                found.and_then(|v| v.serialization.as_deref()),
-                Some(timing),
-                None,
-            )
-            .await?;
-            tx.commit().await?;
-            tracing::debug!(
-                workflow_id = caller.workflow_id,
-                step_id = caller.step_id,
-                key,
-                found = found.is_some(),
-                "get_event finished"
-            );
-            Ok(found.cloned())
-        })
-        .await
     }
 
     async fn get_all_notifications(
@@ -9472,6 +8882,742 @@ impl SystemDatabase for PostgresSystemDatabase {
         })
         .await
         .map_err(Error::unrecorded)
+    }
+}
+
+impl PostgresSystemDatabase {
+    /// [`set_event`](SystemDatabase::set_event), before its failures are marked: see there.
+    async fn set_event_unmarked(
+        &self,
+        workflow_id: &str,
+        step_id: i32,
+        key: &str,
+        value: &str,
+        serialization: Option<&str>,
+        owner_xid: &str,
+    ) -> Result<(), Error> {
+        let events = &self.tables.workflow_events;
+        let history = &self.tables.workflow_events_history;
+        let (events, history, pool) = (events.as_str(), history.as_str(), &self.pool);
+        // Fixed before the retry, like every other step token: a second attempt is recording the
+        // same step, and a fresh clock reading would look like a step recorded twice.
+        let timing = StepTiming {
+            started_at: Timestamp::now(),
+            completed_at: Timestamp::now(),
+        };
+
+        with_retry(&self.retry, "set_event", move || async move {
+            let mut tx = pool.begin().await?;
+            self.check_owner_on(
+                &mut tx,
+                WorkflowOwner {
+                    workflow_id,
+                    owner_xid,
+                },
+            )
+            .await?;
+
+            // A replay that already published this key must not publish it again — and must not
+            // be told it failed either.
+            if self
+                .check_step_on(&mut tx, workflow_id, step_id, step_names::SET_EVENT)
+                .await?
+                .is_some()
+            {
+                tracing::debug!(workflow_id, step_id, key, "replaying set_event");
+                return Ok(());
+            }
+            tracing::debug!(workflow_id, step_id, key, "running set_event");
+            test_hook!(crate::test_hooks::points::SET_EVENT, workflow_id)?;
+
+            // The current value, which is what a reader sees.
+            sqlx::query(AssertSqlSafe(format!(
+                "INSERT INTO {events} (workflow_uuid, key, value, serialization) \
+                 VALUES ($1, $2, $3, $4) \
+                 ON CONFLICT (workflow_uuid, key) DO UPDATE \
+                 SET value = EXCLUDED.value, serialization = EXCLUDED.serialization"
+            )))
+            .bind(workflow_id)
+            .bind(key)
+            .bind(value)
+            .bind(serialization)
+            .execute(&mut *tx)
+            .await?;
+
+            // The per-step history, which is what a fork copies forward.
+            sqlx::query(AssertSqlSafe(format!(
+                "INSERT INTO {history} (workflow_uuid, function_id, key, value, serialization) \
+                 VALUES ($1, $2, $3, $4, $5) \
+                 ON CONFLICT (workflow_uuid, key, function_id) DO UPDATE \
+                 SET value = EXCLUDED.value, serialization = EXCLUDED.serialization"
+            )))
+            .bind(workflow_id)
+            .bind(step_id)
+            .bind(key)
+            .bind(value)
+            .bind(serialization)
+            .execute(&mut *tx)
+            .await?;
+
+            self.record_step_on(
+                &mut tx,
+                workflow_id,
+                step_id,
+                step_names::SET_EVENT,
+                Outcome::Output(None),
+                None,
+                Some(timing),
+                None,
+            )
+            .await?;
+
+            tx.commit().await?;
+            // Committed, so a reader woken by this finds the row. No trigger does this (migration
+            // 44 removes it), so the writer must — and after the commit, not inside it.
+            self.notifier.signal(EVENTS_CHANNEL, workflow_id, key);
+            Ok(())
+        })
+        .await
+    }
+
+    /// [`recv`](SystemDatabase::recv), before its failures are marked: see there.
+    #[allow(clippy::too_many_arguments)]
+    async fn recv_unmarked(
+        &self,
+        workflow_id: &str,
+        step_id: i32,
+        timeout_step_id: i32,
+        topic: Option<&str>,
+        timeout: Duration,
+        owner_xid: &str,
+        deadline_answered: &AtomicBool,
+    ) -> Result<Option<EncodedValue>, Error> {
+        let notifications_table = self.tables.notifications.as_str();
+        let (pool, polling) = (&self.pool, &self.polling);
+        // What `send_messages` stored. The default topic is a sentinel rather than SQL `NULL`,
+        // because nothing equals `NULL` and this predicate would never match its own message.
+        let stored_topic = topic.unwrap_or(NULL_TOPIC);
+
+        // Two statements, unlike `get_event`'s one, and here the split is forced rather than
+        // chosen: a message cannot be read without taking it, and taking it has to be atomic with
+        // recording the step. So the poll asks only whether something is waiting, and the taking
+        // follows a yes, below. `LIMIT 1` because this asks a yes/no question: without it the
+        // statement returns a row per unconsumed message, once per interval, for as long as the
+        // receiver waits — and a producer outrunning its consumer is exactly when that grows.
+        // `LIMIT 1` rather than `SELECT EXISTS (…)` only because nothing has to be decoded — a bare
+        // `1` types as `INT4` on PostgreSQL and `INT8` on CockroachDB, and a column never read
+        // cannot be read wrongly.
+        let probe = format!(
+            "SELECT 1 FROM {notifications_table} \
+             WHERE destination_uuid = $1 AND topic = $2 AND consumed = FALSE LIMIT 1"
+        );
+        // The oldest unconsumed message for the topic, marked consumed as it is read.
+        //
+        // **`AND consumed = FALSE` on the outer statement is not a restatement of the subquery.**
+        // At READ COMMITTED two receivers resolve the subquery to the same oldest `message_uuid`;
+        // one updates, the other blocks on the row lock and, when it is released, re-evaluates this
+        // predicate against the committed version, matching nothing. Without it the loser's qual is
+        // still true of the row the winner just took and its `RETURNING` hands the same message
+        // back.
+        //
+        // **It is defence in depth rather than the arbitration**, because the taking and the step
+        // record share a transaction: a loser that gets past this predicate still conflicts on the
+        // step and rolls its consumption back. Worth keeping anyway — it makes the loser's `UPDATE`
+        // a no-op instead of a redundant write, and it means correctness does not rest on the step
+        // insert being the thing that fails.
+        //
+        // The destination and topic are *not* restated out here: `message_uuid` is the primary key,
+        // so the row the subquery names already carries both and repeating them cannot exclude
+        // anything.
+        //
+        // `consumed_by_function_id` is this recv's own step, not its timeout's: it is what a
+        // rewind compares against its cut, and the cut is a step a replay re-runs from.
+        let consume = format!(
+            "UPDATE {notifications_table} SET consumed = TRUE, consumed_by_function_id = $3 \
+             WHERE message_uuid = ( \
+                 SELECT message_uuid FROM {notifications_table} \
+                 WHERE destination_uuid = $1 AND topic = $2 AND consumed = FALSE \
+                 ORDER BY created_at_epoch_ms ASC LIMIT 1 \
+             ) AND consumed = FALSE \
+             RETURNING message, serialization"
+        );
+        let (probe, consume) = (&probe, &consume);
+
+        // A replay returns the message the first run took and does not take another. Including the
+        // `None` a timeout produced — taking a message on replay would deliver, to one workflow,
+        // two messages it only ever recorded one of.
+        if let Some(step) = self
+            .check_step(workflow_id, step_id, step_names::RECV)
+            .await?
+        {
+            tracing::debug!(
+                workflow_id,
+                step_id = step_id,
+                topic = stored_topic,
+                "replaying recv"
+            );
+            return Ok(step.output.map(|value| EncodedValue {
+                value,
+                serialization: step.serialization,
+            }));
+        }
+
+        // Before the first look: registering after looking would miss a message that landed in
+        // between. Shared, not exclusive: two receives of one execution can wait here at once, and
+        // so can an execution whose workflow was handed to a new one, beside the new owner. Both
+        // wake, the consuming statement gives the message to one of them while the other goes
+        // back to waiting, and a stale execution's consume is refused by the owner check.
+        let mut subscription = self.notify.subscribe(message_key(workflow_id, topic));
+
+        // Recorded before the wait and replayed on recovery, so a receive that waited fifty of its
+        // sixty seconds and crashed has ten left rather than sixty.
+        let deadline = self
+            .checkpoint_sleep(
+                workflow_id,
+                timeout_step_id,
+                timeout,
+                SleepKind::Deadline,
+                owner_xid,
+            )
+            .await
+            .inspect_err(|error| {
+                deadline_answered.store(error.should_record(), Ordering::Relaxed);
+            })?;
+        // On the monotonic clock from here on: the deadline is an instant on the database's clock,
+        // and this host's wall clock need not agree with it.
+        let until = deadline.arrives();
+        // When the step began, for the step it records at the end, on the database's clock as the
+        // deadline's reading carries it.
+        let started_at = deadline.clock.now();
+
+        /// What one take came back with.
+        enum Take {
+            /// The step's answer, recorded: the message this take consumed, what was already
+            /// recorded at this step when the take began, or `None` once the deadline has passed.
+            Answered(Option<EncodedValue>),
+            /// Nothing to consume and time still left. Nothing was recorded, so the wait goes on.
+            Missed,
+        }
+
+        // Look, take if there is something to take, and otherwise wait a bounded interval and look
+        // again — `get_event`'s loop, and for the same reason: with nothing pushing, this is what
+        // delivers.
+        //
+        // **The take is inside the loop because a probe's yes is not a promise.** The probe
+        // reserves nothing, and two receives of this workflow's topic can wait at once — a receive
+        // joined or raced with another inside one execution, at different steps. Both see the one
+        // message and one takes it. Were the other to record its empty take as the answer, it would
+        // end with time still on its deadline, a message sent in that time would go to nobody, and
+        // a replay would return the recorded `None` for good. So an empty take before the deadline
+        // records nothing and the loop goes on, still subscribed; an empty result is recorded only
+        // by a take at or past the deadline.
+        loop {
+            let has_message = with_retry(&self.retry, "recv", move || async move {
+                // Inside the retried region and dropped before the wait, so neither a backoff nor a
+                // parked receiver holds a permit. See the `polling` field.
+                let _permit = polling
+                    .acquire()
+                    .await
+                    .expect("the polling limiter is never closed");
+                test_hook!(crate::test_hooks::points::RECV_POLL, workflow_id)?;
+                Ok(sqlx::query(AssertSqlSafe(probe.clone()))
+                    .bind(workflow_id)
+                    .bind(stored_topic)
+                    .fetch_optional(pool)
+                    .await?
+                    .is_some())
+            })
+            .await?;
+
+            // Past the deadline and exactly on it are the same answer — no time left — and
+            // `saturating_duration_since` reports both as zero. Leaving the zero case to the wait
+            // below would spin, since a zero-length timeout returns at once and the next look is
+            // another query.
+            let remaining = until.saturating_duration_since(crate::rt::now());
+
+            if has_message || remaining.is_zero() {
+                // Fixed here rather than inside the retry: `completed_at` is also what recognises
+                // this caller's own re-attempt after a lost acknowledgement, so it must not move
+                // between attempts.
+                let timing = StepTiming {
+                    started_at,
+                    completed_at: deadline.clock.now(),
+                };
+
+                // **One commit per take, and it has to be.** A message taken but not recorded is
+                // gone: the row is marked consumed, so a replay finds no step, takes nothing, and
+                // reports a timeout for a message that was delivered to nobody. A take that records
+                // nothing has consumed nothing either, which is what lets it run more than once.
+                //
+                // **The owner check serialises takes.** Every take of this workflow opens by
+                // locking its row, so two takes — two steps of one execution, or one step in two
+                // executions — run one after the other. A take that waited on that lock reads the
+                // steps and the messages only once the take before it has committed, so its step
+                // check sees a same-step rival's record and adopts it, and its consume never
+                // reaches for a message the other has taken.
+                //
+                // No isolation level is pinned. On PostgreSQL the default is `READ COMMITTED`, and
+                // each statement sees what committed before it began, which is what the lock above
+                // relies on. On CockroachDB the default is
+                // `SERIALIZABLE`, which may abort the loser instead — `40001`, which the retry
+                // policy replays as a conflict, so it comes back round and sees the winner's
+                // commit as a PostgreSQL loser would.
+                let take = with_retry(&self.retry, "recv", move || async move {
+                    let mut tx = pool.begin().await?;
+                    // First, so a refusal rolls the consume back with it: the message stays for the
+                    // workflow's new owner.
+                    self.check_owner_on(
+                        &mut tx,
+                        WorkflowOwner {
+                            workflow_id,
+                            owner_xid,
+                        },
+                    )
+                    .await?;
+
+                    // The check that opened this call cannot stand in for this one: the wait
+                    // between them is exactly when another execution of this workflow would have
+                    // recorded its own answer. After the owner check and in the same transaction as
+                    // the write, so a rival's take has either committed and is seen here, or waits
+                    // for this one to finish.
+                    if let Some(step) = self
+                        .check_step_on(&mut tx, workflow_id, step_id, step_names::RECV)
+                        .await?
+                    {
+                        tx.commit().await?;
+                        tracing::debug!(workflow_id, step_id = step_id, "replaying recv");
+                        return Ok(Take::Answered(step.output.map(|value| EncodedValue {
+                            value,
+                            serialization: step.serialization,
+                        })));
+                    }
+
+                    let row = sqlx::query(AssertSqlSafe(consume.clone()))
+                        .bind(workflow_id)
+                        .bind(stored_topic)
+                        .bind(step_id)
+                        .fetch_optional(&mut *tx)
+                        .await?;
+                    let message = match row {
+                        Some(row) => Some(EncodedValue {
+                            value: row.try_get("message")?,
+                            serialization: row.try_get("serialization")?,
+                        }),
+                        None => None,
+                    };
+
+                    // Nothing to consume: the message the probe saw went to a take that ran
+                    // first. Before the deadline that is no answer, so nothing is recorded and the
+                    // wait goes on. The clock is asked now rather than before the take, since the
+                    // owner check can wait on another take for as long as that one runs, and a take
+                    // that started with time left may get here without any. Against the loop's own
+                    // `until`, so the two never disagree about whether time is up.
+                    if message.is_none() {
+                        let time_left = until > crate::rt::now();
+                        if time_left {
+                            // Awaited, so the owner check's row lock is gone before the wait
+                            // goes on, rather than left to the rollback a drop runs in the
+                            // background as the connection goes back to the pool.
+                            tx.rollback().await?;
+                            tracing::debug!(
+                                workflow_id,
+                                step_id = step_id,
+                                topic = stored_topic,
+                                "recv found its message taken; waiting on"
+                            );
+                            return Ok(Take::Missed);
+                        }
+                    }
+
+                    // The sender's own payload under the sender's own format, as `get_event`
+                    // records the publisher's. A timeout records a NULL output.
+                    //
+                    // **A conflict here is reported, and the rollback is what makes that safe.**
+                    // With the owner check first it can only be this execution recording the step
+                    // twice, which is nondeterminism; dropping the transaction un-takes whatever
+                    // this attempt took, so the message stays available.
+                    self.record_step_on(
+                        &mut tx,
+                        workflow_id,
+                        step_id,
+                        step_names::RECV,
+                        Outcome::Output(message.as_ref().map(|m| m.value.as_str())),
+                        message.as_ref().and_then(|m| m.serialization.as_deref()),
+                        Some(timing),
+                        None,
+                    )
+                    .await?;
+                    tx.commit().await?;
+                    tracing::debug!(
+                        workflow_id,
+                        step_id = step_id,
+                        topic = stored_topic,
+                        received = message.is_some(),
+                        "recv finished"
+                    );
+                    Ok(Take::Answered(message))
+                })
+                .await?;
+                if let Take::Answered(answer) = take {
+                    return Ok(answer);
+                }
+                // Missed: straight back to the probe rather than to the wait. If another message
+                // is already there it is this receive's; if none is, the probe says so and the
+                // wait follows. The probe sees only committed consumes, so the message just lost
+                // is not seen again.
+                continue;
+            }
+
+            let _ = crate::rt::timeout(
+                remaining.min(self.listener.poll_interval()),
+                subscription.notified(),
+            )
+            .await;
+        }
+    }
+
+    /// [`get_event`](SystemDatabase::get_event), before its failures are marked: see there.
+    async fn get_event_unmarked(
+        &self,
+        workflow_id: &str,
+        key: &str,
+        timeout: Duration,
+        caller: Option<GetEventCaller<'_>>,
+        deadline_answered: &AtomicBool,
+    ) -> Result<Option<EncodedValue>, Error> {
+        let events_table = self.tables.workflow_events.as_str();
+        let (pool, polling) = (&self.pool, &self.polling);
+        // One statement, and the pass that finds a row is the one that answers the call. A miss
+        // carries nothing back whatever the select list says, so asking only whether the key exists
+        // would buy nothing and would leave the value still to be fetched.
+        let select = format!(
+            "SELECT value, serialization FROM {events_table} WHERE workflow_uuid = $1 AND key = $2"
+        );
+        let select = &select;
+
+        // A replay returns what the first run saw and does not wait again. Including the `None` a
+        // timeout produced: that is a result, and re-running the wait would let a value that
+        // arrived late change a decision the workflow has already taken.
+        if let Some(caller) = caller
+            && let Some(step) = self
+                .check_step(caller.workflow_id, caller.step_id, step_names::GET_EVENT)
+                .await?
+        {
+            tracing::debug!(
+                workflow_id = caller.workflow_id,
+                step_id = caller.step_id,
+                key,
+                "replaying get_event"
+            );
+            return Ok(step.output.map(|value| EncodedValue {
+                value,
+                serialization: step.serialization,
+            }));
+        }
+
+        // **Before the first look, never after.** A caller that looked first and registered second
+        // would miss anything written in between and then wait out its whole timeout for a value
+        // already in the table. The loop below delivers on its own; a wakeup only shortens it.
+        let mut subscription = self.notify.subscribe(event_key(workflow_id, key));
+
+        // Recorded whether or not the value turns out to be there already, so which steps a run
+        // writes does not depend on how a race went. A recovery gets the original instant back, so
+        // a read that waited fifty of its sixty seconds and crashed has ten left rather than sixty.
+        //
+        // Waited for on the monotonic clock: a recorded deadline is an instant on the database's
+        // clock, and this host's wall clock need not agree with it. The reading that comes with it
+        // also stamps the step this records, so the stamps are on the database's clock too.
+        let (until, clock) = match caller {
+            Some(caller) => {
+                let deadline = self
+                    .checkpoint_sleep(
+                        caller.workflow_id,
+                        caller.timeout_step_id,
+                        timeout,
+                        SleepKind::Deadline,
+                        caller.owner_xid,
+                    )
+                    .await
+                    .inspect_err(|error| {
+                        deadline_answered.store(error.should_record(), Ordering::Relaxed);
+                    })?;
+                (Some(deadline.arrives()), Some(deadline.clock))
+            }
+            // Outside a workflow nothing is recorded, so the timeout is this process's alone. One
+            // too large to represent is one that never elapses, which is what the caller asked for.
+            None => (crate::rt::now().checked_add(timeout), None),
+        };
+        // When the step began, for the step it records at the end — so a workflow's timeline shows
+        // the wait, not the instant the answer was written down. A caller always comes with a
+        // reading; the local clock only stands in where nothing is recorded.
+        let started_at = clock.map_or_else(Timestamp::now, DatabaseTime::now);
+
+        // Look, wait a bounded interval, look again. **This loop is what delivers** — a wakeup only
+        // ever shortens the interval, so the wait is correct with nothing pushing at all, which is
+        // every SDK's CockroachDB configuration and this crate's CI.
+        let found = loop {
+            let row = with_retry(&self.retry, "get_event", move || async move {
+                // Inside the retried region, so a look that is backing off is not holding a permit
+                // through its backoff — and dropped before the wait below, so a caller parked
+                // between looks holds nothing. See the `polling` field for why a cap on waiters
+                // rather than on queries would deadlock.
+                let _permit = polling
+                    .acquire()
+                    .await
+                    .expect("the polling limiter is never closed");
+                test_hook!(crate::test_hooks::points::GET_EVENT_POLL, workflow_id)?;
+                Ok(sqlx::query(AssertSqlSafe(select.clone()))
+                    .bind(workflow_id)
+                    .bind(key)
+                    .fetch_optional(pool)
+                    .await?)
+            })
+            .await?;
+            if let Some(row) = row {
+                break Some(EncodedValue {
+                    value: row.try_get("value")?,
+                    serialization: row.try_get("serialization")?,
+                });
+            }
+
+            // Past the deadline and exactly on it are the same answer — no time left — and
+            // `saturating_duration_since` reports both as zero. Leaving the zero case to the wait
+            // below would spin, since a zero-length timeout returns at once and the next look is
+            // another query.
+            let remaining = until.map_or(Duration::MAX, |until| {
+                until.saturating_duration_since(crate::rt::now())
+            });
+            if remaining.is_zero() {
+                break None;
+            }
+            // Wait to be woken, but not past whichever bound comes first. The interval caps it so
+            // that a wakeup nothing sends — or one that is dropped — costs one interval rather than
+            // the whole timeout; the remaining time caps it so a wait never overruns the deadline.
+            // Elapsing is not an error here: both outcomes mean the same thing, which is look
+            // again.
+            let _ = crate::rt::timeout(
+                remaining.min(self.listener.poll_interval()),
+                subscription.notified(),
+            )
+            .await;
+        };
+        // Nothing below waits, and the registration is only worth its map entry while something
+        // does.
+        drop(subscription);
+
+        // **Outside a workflow this is the whole call.** There is no step to record, so there is
+        // nothing for a transaction to be atomic with — and the last look the loop took is the
+        // answer.
+        let Some(caller) = caller else {
+            tracing::debug!(
+                workflow_id,
+                key,
+                found = found.is_some(),
+                "get_event finished"
+            );
+            return Ok(found);
+        };
+
+        // Fixed here rather than inside the retry: `completed_at` is also what recognises this
+        // caller's own re-attempt after a lost acknowledgement, so it must not move between
+        // attempts.
+        let timing = StepTiming {
+            started_at,
+            completed_at: clock.map_or_else(Timestamp::now, DatabaseTime::now),
+        };
+        let found = found.as_ref();
+
+        // Two statements, and they have to be one commit: whether to record and the recording. The
+        // check that opened the call cannot stand in for this one, because the wait between them is
+        // exactly when another execution of this workflow would have recorded its own answer.
+        with_retry(&self.retry, "get_event", move || async move {
+            let mut tx = pool.begin().await?;
+            self.check_owner_on(
+                &mut tx,
+                WorkflowOwner {
+                    workflow_id: caller.workflow_id,
+                    owner_xid: caller.owner_xid,
+                },
+            )
+            .await?;
+            if let Some(step) = self
+                .check_step_on(
+                    &mut tx,
+                    caller.workflow_id,
+                    caller.step_id,
+                    step_names::GET_EVENT,
+                )
+                .await?
+            {
+                tx.commit().await?;
+                tracing::debug!(
+                    workflow_id = caller.workflow_id,
+                    step_id = caller.step_id,
+                    key,
+                    "replaying get_event"
+                );
+                return Ok(step.output.map(|value| EncodedValue {
+                    value,
+                    serialization: step.serialization,
+                }));
+            }
+
+            // The event's own encoded value under the event's own format, not a wrapper around the
+            // pair — so the column holds what the publisher wrote and stays legible to whoever
+            // reads the row, this crate included; other SDKs on the same database record the
+            // step in this shape too. A timeout records a NULL output, the shared spelling of
+            // "there was nothing".
+            self.record_step_on(
+                &mut tx,
+                caller.workflow_id,
+                caller.step_id,
+                step_names::GET_EVENT,
+                Outcome::Output(found.map(|v| v.value.as_str())),
+                found.and_then(|v| v.serialization.as_deref()),
+                Some(timing),
+                None,
+            )
+            .await?;
+            tx.commit().await?;
+            tracing::debug!(
+                workflow_id = caller.workflow_id,
+                step_id = caller.step_id,
+                key,
+                found = found.is_some(),
+                "get_event finished"
+            );
+            Ok(found.cloned())
+        })
+        .await
+    }
+
+    /// [`write_stream`](SystemDatabase::write_stream), before its failures are marked: see there.
+    #[allow(clippy::too_many_arguments)]
+    async fn write_stream_unmarked(
+        &self,
+        workflow_id: &str,
+        step_id: i32,
+        key: &str,
+        value: &str,
+        serialization: Option<&str>,
+        written_by: WrittenBy,
+        owner_xid: &str,
+    ) -> Result<(), Error> {
+        // Derived, not passed: a close is recorded as a close whichever entry point reached it.
+        // The label is part of the match, so a user value that encodes to the same text is not.
+        let step_name = if is_stream_closed(value, serialization) {
+            step_names::CLOSE_STREAM
+        } else {
+            step_names::WRITE_STREAM
+        };
+        // Fixed before the retry, as every step token is.
+        let timing = StepTiming {
+            started_at: Timestamp::now(),
+            completed_at: Timestamp::now(),
+        };
+
+        let streams_table = self.tables.streams.as_str();
+        let pool = &self.pool;
+
+        // The offset is computed by the insert, so two writers can pick the same one and collide
+        // on the primary key. The loser recomputes against the winner's row and appends after it.
+        let insert = format!(
+            "INSERT INTO {streams_table} \
+                (workflow_uuid, function_id, key, value, serialization, \"offset\") \
+             SELECT $1, $2, $3, $4, $5, COALESCE( \
+                (SELECT MAX(\"offset\") FROM {streams_table} \
+                 WHERE workflow_uuid = $1 AND key = $3), -1) + 1"
+        );
+        let insert = &insert;
+
+        with_retry(&self.retry, "write_stream", move || async move {
+            for attempt in 0..STREAM_OFFSET_ATTEMPTS {
+                let mut tx = pool.begin().await?;
+                // A write made inside a step is checked as one made by the workflow is: either
+                // way the execution writing it must still own the workflow.
+                self.check_owner_on(
+                    &mut tx,
+                    WorkflowOwner {
+                        workflow_id,
+                        owner_xid,
+                    },
+                )
+                .await?;
+                test_hook!(crate::test_hooks::points::WRITE_STREAM, workflow_id)?;
+
+                // A replay must not append a second entry. Only a workflow-level write records a
+                // step to find: one made inside a step is replayed by its step being replayed.
+                if written_by == WrittenBy::Workflow
+                    && self
+                        .check_step_on(&mut tx, workflow_id, step_id, step_name)
+                        .await?
+                        .is_some()
+                {
+                    tracing::debug!(workflow_id, step_id, key, "replaying stream write");
+                    return Ok(());
+                }
+
+                match sqlx::query(AssertSqlSafe(insert.clone()))
+                    .bind(workflow_id)
+                    .bind(step_id)
+                    .bind(key)
+                    .bind(value)
+                    .bind(serialization)
+                    .execute(&mut *tx)
+                    .await
+                {
+                    Ok(_) => {}
+                    // Another writer took the offset. Start again, against its row.
+                    Err(e) if is_unique_violation(&e) => {
+                        tracing::debug!(
+                            workflow_id,
+                            key,
+                            attempt,
+                            "stream offset taken; recomputing"
+                        );
+                        continue;
+                    }
+                    Err(e) if is_foreign_key_violation(&e) => {
+                        return Err(Error::NonExistentWorkflow {
+                            workflow_ids: vec![workflow_id.to_owned()],
+                        });
+                    }
+                    Err(e) => return Err(e.into()),
+                }
+
+                if written_by == WrittenBy::Workflow {
+                    self.record_step_on(
+                        &mut tx,
+                        workflow_id,
+                        step_id,
+                        step_name,
+                        Outcome::Output(None),
+                        None,
+                        Some(timing),
+                        None,
+                    )
+                    .await?;
+                }
+
+                tx.commit().await?;
+                // Committed, so a reader woken by this finds the entry — including the sentinel a
+                // close writes, which is how a reader learns the stream has ended. No trigger does
+                // this (migration 43 removes it), so the writer must. The replay above returns
+                // before here on purpose: it wrote nothing, so there is nothing new to look at.
+                self.notifier.signal(STREAMS_CHANNEL, workflow_id, key);
+                return Ok(());
+            }
+
+            Err(Error::Backend(BackendError {
+                message: format!(
+                    "stream {key} on workflow {workflow_id} lost \
+                     {STREAM_OFFSET_ATTEMPTS} offset races"
+                ),
+                sqlstate: None,
+                kind: BackendErrorKind::Conflict,
+            }))
+        })
+        .await
     }
 }
 

@@ -3020,6 +3020,136 @@ async fn a_step_recorded_under_another_name_is_rejected() {
     }
 }
 
+/// **The primitives that record no failure of their own return one from a workflow unrecorded**:
+/// a sleep, an event write or read, a receive and a workflow-level stream write or close, each
+/// failing permanently where its hook is. Outside a workflow a read's failure, and inside a step a
+/// stream write's, come back as they are, since nothing there is checkpointed by the call.
+#[tokio::test]
+async fn the_unrecording_primitives_return_their_failures_unrecorded() {
+    use dbos::__test_hooks::{fail_once, points};
+
+    let (sys, _db) = sysdb().await;
+    // Unique, because hooks are process-wide.
+    let wf = format!("wf-unrecording-{}", uuid::Uuid::new_v4());
+    sys.init_workflow(&workflow(&wf), None, WorkflowIdReusePolicy::ReturnExisting)
+        .await
+        .unwrap();
+    let owner = owner_token(&sys, &wf).await;
+    let timeout = || {
+        Error::Backend(BackendError {
+            message: "injected: canceling statement due to statement timeout".to_owned(),
+            sqlstate: Some("57014".to_owned()),
+            kind: BackendErrorKind::Permanent,
+        })
+    };
+    let unrecorded = |what: &str, error: Error| match error {
+        Error::Unrecorded(inner) if *inner == timeout() => {}
+        other => panic!("{what}: expected the timeout, unrecorded; got {other:?}"),
+    };
+    let short = std::time::Duration::from_millis(100);
+
+    let failing = fail_once(points::CHECKPOINT_SLEEP, &wf, timeout());
+    let slept = sys
+        .record_sleep(support::step_caller(&wf, 0, &owner), short)
+        .await
+        .unwrap_err();
+    assert_eq!(failing.fired(), 1);
+    drop(failing);
+    unrecorded("sleep", slept);
+
+    let failing = fail_once(points::SET_EVENT, &wf, timeout());
+    let set = sys
+        .set_event(&wf, 1, "key", "\"value\"", None, &owner)
+        .await
+        .unwrap_err();
+    assert_eq!(failing.fired(), 1);
+    drop(failing);
+    unrecorded("set_event", set);
+
+    let failing = fail_once(points::GET_EVENT_POLL, &wf, timeout());
+    let read = sys
+        .get_event(
+            &wf,
+            "absent",
+            short,
+            Some(GetEventCaller {
+                workflow_id: &wf,
+                step_id: 2,
+                timeout_step_id: 3,
+                owner_xid: &owner,
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(failing.fired(), 1);
+    drop(failing);
+    unrecorded("get_event", read);
+
+    let failing = fail_once(points::RECV_POLL, &wf, timeout());
+    let received = sys.recv(&wf, 4, 5, None, short, &owner).await.unwrap_err();
+    assert_eq!(failing.fired(), 1);
+    drop(failing);
+    unrecorded("recv", received);
+
+    let failing = fail_once(points::WRITE_STREAM, &wf, timeout());
+    let written = sys
+        .write_stream(
+            &wf,
+            6,
+            "stream",
+            "\"value\"",
+            None,
+            WrittenBy::Workflow,
+            &owner,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(failing.fired(), 1);
+    drop(failing);
+    unrecorded("write_stream", written);
+
+    let failing = fail_once(points::WRITE_STREAM, &wf, timeout());
+    let closed = sys
+        .close_stream(&wf, 7, "stream", WrittenBy::Workflow, &owner)
+        .await
+        .unwrap_err();
+    assert_eq!(failing.fired(), 1);
+    drop(failing);
+    unrecorded("close_stream", closed);
+
+    let failing = fail_once(points::GET_EVENT_POLL, &wf, timeout());
+    let outside = sys.get_event(&wf, "absent", short, None).await.unwrap_err();
+    assert_eq!(failing.fired(), 1);
+    drop(failing);
+    assert_eq!(
+        outside,
+        timeout(),
+        "outside a workflow nothing is checkpointed"
+    );
+
+    let failing = fail_once(points::WRITE_STREAM, &wf, timeout());
+    let inside_a_step = sys
+        .write_stream(&wf, 8, "stream", "\"value\"", None, WrittenBy::Step, &owner)
+        .await
+        .unwrap_err();
+    assert_eq!(failing.fired(), 1);
+    drop(failing);
+    assert_eq!(
+        inside_a_step,
+        timeout(),
+        "a write inside a step is that step's work"
+    );
+
+    assert!(
+        sys.list_workflow_steps(&wf, true, None, None, None)
+            .await
+            .unwrap()
+            .iter()
+            .all(|step| step.error.is_none()),
+        "no failure is recorded"
+    );
+}
+
 /// A cancelled workflow stops at its next step boundary rather than replaying.
 #[tokio::test]
 async fn a_cancelled_workflow_refuses_to_replay_steps() {
@@ -3097,7 +3227,12 @@ async fn the_patch_read_finds_the_first_step_at_or_past_a_position() {
         other => panic!("expected a cancellation error, got {other:?}"),
     }
     match sys.check_step_at_or_after("wf-ghost", 0).await {
-        Err(Error::NonExistentWorkflow { workflow_ids }) => assert_eq!(workflow_ids, ["wf-ghost"]),
+        Err(Error::Unrecorded(inner)) if matches!(&*inner, Error::NonExistentWorkflow { .. }) => {
+            let Error::NonExistentWorkflow { workflow_ids } = *inner else {
+                unreachable!()
+            };
+            assert_eq!(workflow_ids, ["wf-ghost"]);
+        }
         other => panic!("expected a non-existent-workflow error, got {other:?}"),
     }
 }

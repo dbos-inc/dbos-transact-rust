@@ -1052,6 +1052,10 @@ pub trait SystemDatabase: Send + Sync {
     /// timeout's sleep, at the step after its own, before it waits, or when concurrent calls of one
     /// workflow finish out of order. So an empty position with a step past it is a point the old
     /// code got past, and only a history that ends before the position is a first visit.
+    ///
+    /// **A checkpoint**, so a failure of it is never the caller's answer: one that would
+    /// otherwise read as an answer comes back as [`Error::Unrecorded`], a signal, since nothing
+    /// recorded it.
     async fn check_step_at_or_after(
         &self,
         workflow_id: &str,
