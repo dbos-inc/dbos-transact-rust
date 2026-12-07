@@ -9576,10 +9576,16 @@ impl PostgresSystemDatabase {
                     count = messages.len(),
                     "replaying send"
                 );
+                // **A recorded failure this build cannot read is the replay's answer too**, not
+                // a failure of this attempt: every replay reads the same row and fails the same
+                // way, so a workflow that returns it ends `ERROR`, as with any step's unreadable
+                // record. Out here it would meet the tail below as a failure outside the send's
+                // work, and be returned as unrecorded.
                 return Ok(match step.error.as_deref() {
-                    Some(recorded) => Err(decode_step_value(
+                    Some(recorded) => Err(decode_step_value::<Error>(
                         &step, recorded, caller, step_name, "an error",
-                    )?),
+                    )
+                    .unwrap_or_else(|unreadable| unreadable)),
                     None => Ok(()),
                 });
             }

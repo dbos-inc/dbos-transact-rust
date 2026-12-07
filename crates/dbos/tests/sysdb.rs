@@ -9339,6 +9339,66 @@ async fn a_refused_send_is_recorded_and_replayed() {
     );
 }
 
+/// **A replayed send whose recorded failure this build cannot read answers with that failure**,
+/// as any step's unreadable record does, rather than as an unrecorded failure of its checkpoint:
+/// every replay reads the same row, so a workflow that returns it ends `ERROR` instead of waiting
+/// on a recovery that would fail the same way.
+#[tokio::test]
+async fn a_replayed_send_whose_record_cannot_be_read_answers_with_that() {
+    let (sys, _db) = sysdb().await;
+    sys.init_workflow(
+        &workflow("wf-unreadable-sender"),
+        None,
+        WorkflowIdReusePolicy::ReturnExisting,
+    )
+    .await
+    .unwrap();
+    let owner = owner_token(&sys, "wf-unreadable-sender").await;
+    let now = Timestamp::now();
+    sys.record_step(
+        "wf-unreadable-sender",
+        0,
+        "DBOS.send",
+        Outcome::Error("\"recorded elsewhere\""),
+        Some("no-such-format"),
+        Some(StepTiming {
+            started_at: now,
+            completed_at: now,
+        }),
+        &owner,
+    )
+    .await
+    .unwrap();
+    let caller = StepCaller {
+        workflow_id: "wf-unreadable-sender",
+        step_id: 0,
+        codec: &support::TestCodec,
+        owner_xid: &owner,
+    };
+    let message = Message {
+        destination_id: "wf-unreadable-sender",
+        topic: None,
+        message: "\"hello\"",
+        idempotency_key: None,
+    };
+
+    let replayed = sys
+        .send_message(&message, None, Some(caller), false, None)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&replayed, Error::UnknownSerialization { name } if name == "no-such-format"),
+        "{replayed:?}"
+    );
+    assert!(
+        sys.get_all_notifications("wf-unreadable-sender")
+            .await
+            .unwrap()
+            .is_empty(),
+        "the replay sent nothing"
+    );
+}
+
 /// **A send from a workflow whose own work fails permanently records the failure at its step**,
 /// not only a missing destination: a replay returns the same failure and sends nothing, though the
 /// database would take the message by then.
