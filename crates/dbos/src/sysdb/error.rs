@@ -228,6 +228,10 @@ pub enum Error {
     /// connection loss is: a workflow that returns it is left for recovery rather than ended with
     /// it, and a race never takes it as its winner. Only a failure that a step would otherwise
     /// record is wrapped; any other is a signal already, and is left as it is.
+    ///
+    /// **Workflow code should propagate it with `?`, not catch it**: a workflow that catches it
+    /// and carries on may take a branch its replay will not. Test for it with
+    /// [`crate::Error::is_unrecorded`].
     Unrecorded(Box<Error>),
 }
 

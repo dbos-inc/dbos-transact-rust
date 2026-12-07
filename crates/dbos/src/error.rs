@@ -778,6 +778,20 @@ impl<E> Error<E> {
         }
     }
 
+    /// Whether this is a failure of a durable call's checkpoint, which nothing recorded:
+    /// [`sysdb::Error::Unrecorded`](crate::sysdb::Error::Unrecorded).
+    ///
+    /// **Propagate it with `?` rather than handling it.** It is not the call's answer, which is
+    /// unknown: a replay may find one recorded, or run the call and get another. A workflow that
+    /// returns it is left for recovery, which replays it from what was recorded; one that catches
+    /// it and carries on may take a branch its replay will not.
+    pub fn is_unrecorded(&self) -> bool {
+        matches!(
+            self,
+            Error::SystemDatabase(crate::sysdb::Error::Unrecorded(_))
+        )
+    }
+
     /// Whether this is code that no longer matches a workflow's history: a recovery reaching a
     /// different step than the one recorded, or an execution recording a step twice.
     ///
@@ -1084,6 +1098,23 @@ mod tests {
             Error::<CardDeclined>::from_sysdb(conflict),
             Error::SystemDatabase(crate::sysdb::Error::WorkflowConflict { .. })
         ));
+    }
+
+    #[test]
+    fn only_a_wrapped_checkpoint_failure_reports_itself_as_unrecorded() {
+        let inner = crate::sysdb::Error::NonExistentWorkflow {
+            workflow_ids: vec!["wf-1".to_owned()],
+        };
+        let unrecorded: Error<CardDeclined> = Error::SystemDatabase(inner.clone().unrecorded());
+        assert!(unrecorded.is_unrecorded());
+
+        let bare: Error<CardDeclined> = Error::SystemDatabase(inner);
+        assert!(
+            !bare.is_unrecorded(),
+            "the same failure, recorded, is an answer"
+        );
+        let failed: Error<CardDeclined> = CardDeclined { attempts: 1 }.into();
+        assert!(!failed.is_unrecorded());
     }
 
     #[test]
