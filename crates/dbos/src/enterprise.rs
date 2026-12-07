@@ -450,17 +450,6 @@ impl PostgresAccess {
     }
 }
 
-/// The single-`bigint` advisory lock key for the lock named `name`: the first eight bytes of the
-/// SHA-256 of `name`'s UTF-8 bytes, read as a big-endian signed integer, for
-/// `pg_try_advisory_xact_lock(key)` and its kin.
-///
-/// **Part of the on-database protocol**: every process that names a lock the same way takes the
-/// same key, whatever its language, so they exclude each other. The queue claims of this crate
-/// derive their keys the same way.
-pub fn advisory_lock_key(name: &str) -> i64 {
-    crate::sysdb::postgres::advisory_lock_key(name)
-}
-
 impl std::fmt::Debug for PostgresAccess {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PostgresAccess")
@@ -477,6 +466,17 @@ impl std::fmt::Debug for EnterpriseEngine {
             .field("app_version", &self.app_version)
             .finish_non_exhaustive()
     }
+}
+
+/// The single-`bigint` advisory lock key for the lock named `name`: the first eight bytes of the
+/// SHA-256 of `name`'s UTF-8 bytes, read as a big-endian signed integer, for
+/// `pg_try_advisory_xact_lock(key)` and its kin.
+///
+/// **Part of the on-database protocol**: every process that names a lock the same way takes the
+/// same key, whatever its language, so they exclude each other. This crate's queue claims derive
+/// their keys the same way.
+pub fn advisory_lock_key(name: &str) -> i64 {
+    crate::sysdb::postgres::advisory_lock_key(name)
 }
 
 /// The enterprise crate and options launch connects to Conductor with, if `target` is set. Fails
@@ -566,6 +566,25 @@ mod tests {
         let later = PostgresAccess::of(&sysdb);
         sysdb.pool().close().await;
         assert_eq!(later.dialect().await.unwrap(), expected);
+    }
+
+    /// An ask that fails leaves no answer behind, so the next call asks again.
+    #[tokio::test]
+    async fn a_failed_ask_for_the_dialect_is_not_remembered() {
+        let db = dbos_test_support::test_database().await;
+        let sysdb = PostgresSystemDatabase::from_pool(
+            db.pool().await,
+            &crate::sysdb::postgres::Settings::default(),
+        );
+        let access = PostgresAccess::of(&sysdb);
+        sysdb.pool().close().await;
+
+        assert!(access.dialect().await.is_err());
+        assert_eq!(sysdb.dialect_cell().get(), None);
+        assert!(
+            access.dialect().await.is_err(),
+            "asked again, and failed again"
+        );
     }
 
     #[test]

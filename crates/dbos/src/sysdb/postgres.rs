@@ -920,11 +920,9 @@ fn sha256(text: &str) -> [u8; 32] {
     sha2::Sha256::digest(text.as_bytes()).into()
 }
 
-/// The single-`bigint` advisory lock key a lock named `name` takes: the first eight bytes of the
-/// SHA-256 of `name`'s UTF-8 bytes, read as a big-endian signed integer.
-///
-/// **Part of the on-database protocol**: every process that names a lock the same way takes the
-/// same key, whatever its language, so they exclude each other.
+/// The single-`bigint` advisory lock key a lock named `name` takes. The derivation, a protocol
+/// shared across languages, is documented on `dbos::__enterprise::advisory_lock_key`, which
+/// exposes this.
 pub(crate) fn advisory_lock_key(name: &str) -> i64 {
     let digest = sha256(name);
     i64::from_be_bytes(digest[..8].try_into().expect("eight bytes"))

@@ -637,6 +637,8 @@ pub mod __enterprise {
         EntitlementAnswer, EntitlementFailure, EntitlementRequest, PostgresAccess, RequestHeader,
         advisory_lock_key,
     };
+    // What `PostgresAccess::dialect` answers.
+    pub use crate::sysdb::migrations::Dialect;
     // The driver `PostgresAccess` speaks, so that the enterprise crate names the same one.
     pub use sqlx;
     // `ConductorConnection` and `EnterpriseProvider` are declared with this macro, so
