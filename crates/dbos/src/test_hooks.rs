@@ -65,6 +65,12 @@ pub mod points {
     /// when the failure is not transient.
     pub const SEND_MESSAGES: &str = "send_messages";
 
+    /// In `get_deduplication_key_holder`, before the read. Scope: the deduplication id.
+    ///
+    /// Failing here fails a child start that joins the key's holder, which records the failure
+    /// at the parent's step when it is not transient.
+    pub const DEDUPLICATION_KEY_HOLDER: &str = "deduplication_key_holder";
+
     /// In `enqueue_workflows`, inside the batch's transaction, **after** it has inserted its rows
     /// and **before** it commits. Scope: each workflow id of the batch. Failing here rolls the
     /// batch back.

@@ -8469,14 +8469,19 @@ impl SystemDatabase for PostgresSystemDatabase {
         &self,
         queue_name: &str,
         deduplication_id: &str,
+        caller: Option<InitWorkflowCaller<'_>>,
     ) -> Result<Option<String>, Error> {
         let workflow_table = self.tables.workflow_status.as_str();
         let pool = &self.pool;
 
-        with_retry(
+        let read = with_retry(
             &self.retry,
             "get_deduplication_key_holder",
             move || async move {
+                test_hook!(
+                    crate::test_hooks::points::DEDUPLICATION_KEY_HOLDER,
+                    deduplication_id
+                )?;
                 // No status filter, and none is needed: every terminal transition clears the key,
                 // so a row still carrying one is by definition an active holder.
                 let holder: Option<String> = sqlx::query_scalar(AssertSqlSafe(format!(
@@ -8496,7 +8501,38 @@ impl SystemDatabase for PostgresSystemDatabase {
                 Ok(holder)
             },
         )
+        .await;
+        // **A failure of the read is the start's answer**, as a failure of its insert is: a
+        // replay that read the key again could join a holder, or start a child, where this run
+        // failed. The read has no transaction of the parent's to roll back, so the record goes in
+        // on its own.
+        let (Some(caller), Err(error)) = (caller, &read) else {
+            return read;
+        };
+        if !error.should_record() {
+            return read;
+        }
+        // Read once, outside the retry inside the record, so a retried write carries the same
+        // completion time and is recognised as this call's own.
+        let timing = StepTiming {
+            started_at: caller.started_at,
+            completed_at: Timestamp::now(),
+        };
+        self.record_step_error(
+            caller.step_caller(),
+            caller.step_name,
+            &ChildStartFailed(error),
+            timing,
+        )
         .await
+        .map_err(Error::unrecorded)?;
+        tracing::debug!(
+            parent_workflow_id = caller.parent_workflow_id,
+            step_id = caller.step_id,
+            %error,
+            "reading the deduplication key's holder failed; the replay returns the same error"
+        );
+        read
     }
 
     async fn get_queue(&self, name: &str) -> Result<Option<QueueRecord>, Error> {

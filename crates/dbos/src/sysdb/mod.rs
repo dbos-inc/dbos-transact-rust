@@ -1678,10 +1678,17 @@ pub trait SystemDatabase: Send + Sync {
     /// partial index makes `(queue_name, deduplication_id)` unique wherever the key is set, so at
     /// most one row can match. That the index is global rather than per-application is the same
     /// shared-database question queue names raise; it is not this method's to answer.
+    ///
+    /// With a `caller`, the read is part of a child start, so a failure of it that is neither
+    /// transient nor a signal is recorded at the parent's step, as
+    /// [`init_workflow`](Self::init_workflow) records a failed start: under the
+    /// [`CHILD_START_FAILED`](types::CHILD_START_FAILED) key, for a replay to return the same
+    /// failure. A failure to record it is returned instead, and nothing is recorded.
     async fn get_deduplication_key_holder(
         &self,
         queue_name: &str,
         deduplication_id: &str,
+        caller: Option<InitWorkflowCaller<'_>>,
     ) -> Result<Option<String>, Error>;
 
     /// Removes a queue from the registry.

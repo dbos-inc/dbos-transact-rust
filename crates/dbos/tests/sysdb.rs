@@ -3253,6 +3253,92 @@ async fn a_refused_child_start_is_recorded_unless_the_caller_joins() {
     );
 }
 
+/// **A child start that joins a key's holder records a failure to read who holds it** at the
+/// parent's step, as it records a failed insert: a replay returns the failure rather than reading
+/// again and perhaps joining. Without a caller the failure comes back, and nothing is recorded.
+///
+/// The failure is a statement timeout, SQLSTATE 57014, injected before the read.
+#[tokio::test]
+async fn a_failed_read_of_a_keys_holder_is_recorded_at_the_parents_step() {
+    let (sys, _db) = sysdb().await;
+    sys.init_workflow(
+        &workflow("wf-parent"),
+        None,
+        WorkflowIdReusePolicy::ReturnExisting,
+    )
+    .await
+    .unwrap();
+    let owner = owner_token(&sys, "wf-parent").await;
+    let caller = InitWorkflowCaller {
+        parent_workflow_id: "wf-parent",
+        step_id: 0,
+        step_name: "checkout",
+        started_at: Timestamp::now(),
+        owner_xid: &owner,
+        codec: &support::TestCodec,
+        deduplication_joins: true,
+    };
+    // Unique, because hooks are process-wide and other tests read keys' holders.
+    let key = format!("cart-{}", uuid::Uuid::new_v4());
+    let timeout = || {
+        Error::Backend(BackendError {
+            message: "injected: canceling statement due to statement timeout".to_owned(),
+            sqlstate: Some("57014".to_owned()),
+            kind: BackendErrorKind::Permanent,
+        })
+    };
+
+    let failing = dbos::__test_hooks::fail_once(
+        dbos::__test_hooks::points::DEDUPLICATION_KEY_HOLDER,
+        &key,
+        timeout(),
+    );
+    let outside = sys
+        .get_deduplication_key_holder("orders", &key, None)
+        .await
+        .unwrap_err();
+    assert_eq!(outside, timeout());
+    assert_eq!(failing.fired(), 1);
+    drop(failing);
+    assert_eq!(
+        sys.check_step("wf-parent", 0, "checkout").await.unwrap(),
+        None,
+        "nothing is recorded without a caller"
+    );
+
+    let failing = dbos::__test_hooks::fail_once(
+        dbos::__test_hooks::points::DEDUPLICATION_KEY_HOLDER,
+        &key,
+        timeout(),
+    );
+    let failed = sys
+        .get_deduplication_key_holder("orders", &key, Some(caller))
+        .await
+        .unwrap_err();
+    assert_eq!(failed, timeout());
+    assert_eq!(failing.fired(), 1);
+    drop(failing);
+    let step = sys
+        .check_step("wf-parent", 0, "checkout")
+        .await
+        .unwrap()
+        .expect("the failure is recorded at the parent's step");
+    assert_eq!(step.child_workflow_id, None);
+    let mut record = support::TestCodec
+        .decode(
+            step.error.as_deref().expect("an error is recorded"),
+            step.serialization.as_deref(),
+        )
+        .unwrap();
+    let record = record
+        .as_object_mut()
+        .filter(|record| record.len() == 1)
+        .and_then(|record| record.remove(CHILD_START_FAILED))
+        .unwrap_or_else(|| panic!("not recorded as a failed start"));
+    let recorded: Error = serde_json::from_value(record).unwrap();
+    assert_eq!(recorded, failed, "the record reads back as the failure");
+}
+
 /// A child's row and the parent's record of starting it are written together, or not at all.
 ///
 /// **The pair is one durable act.** Written as two statements there would be a window between
@@ -14293,7 +14379,7 @@ async fn the_deduplication_key_holder_is_read_by_queue_and_key() {
         .unwrap();
 
     assert_eq!(
-        sys.get_deduplication_key_holder("orders", "cart-1")
+        sys.get_deduplication_key_holder("orders", "cart-1", None)
             .await
             .unwrap()
             .as_deref(),
@@ -14303,13 +14389,13 @@ async fn the_deduplication_key_holder_is_read_by_queue_and_key() {
     // The key is scoped to its queue, and an unheld key is `None` rather than an error — the
     // caller retries its insert instead of reporting a conflict it can no longer see.
     assert_eq!(
-        sys.get_deduplication_key_holder("shipping", "cart-1")
+        sys.get_deduplication_key_holder("shipping", "cart-1", None)
             .await
             .unwrap(),
         None
     );
     assert_eq!(
-        sys.get_deduplication_key_holder("orders", "cart-2")
+        sys.get_deduplication_key_holder("orders", "cart-2", None)
             .await
             .unwrap(),
         None
@@ -14364,7 +14450,7 @@ async fn finishing_releases_the_deduplication_key() {
     );
 
     assert_eq!(
-        sys.get_deduplication_key_holder("orders", "cart-1")
+        sys.get_deduplication_key_holder("orders", "cart-1", None)
             .await
             .unwrap(),
         None,
@@ -14383,7 +14469,7 @@ async fn finishing_releases_the_deduplication_key() {
         .await
         .unwrap();
     assert_eq!(
-        sys.get_deduplication_key_holder("orders", "cart-1")
+        sys.get_deduplication_key_holder("orders", "cart-1", None)
             .await
             .unwrap()
             .as_deref(),

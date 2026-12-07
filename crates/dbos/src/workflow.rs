@@ -904,7 +904,7 @@ pub(crate) async fn init_or_join(
             }) if policy == DuplicationPolicy::ReturnExisting => {
                 match db_conn
                     .sysdb()
-                    .get_deduplication_key_holder(&queue_name, &deduplication_id)
+                    .get_deduplication_key_holder(&queue_name, &deduplication_id, caller)
                     .await
                     .map_err(Error::from_sysdb)?
                 {

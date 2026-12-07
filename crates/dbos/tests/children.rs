@@ -3569,6 +3569,118 @@ async fn a_deduplicated_enqueue_by_name_replays_the_way_it_went() {
     dbos.shutdown().await;
 }
 
+/// **A deduplicated enqueue whose read of the key's holder fails replays the failure.** Under
+/// `ReturnExisting` the refused insert is followed by a read of who holds the key, to join it. A
+/// statement timeout on that read is recorded at the parent's step as the enqueue's answer, so a
+/// replay returns the same failure rather than reading again and joining the holder, which is
+/// still there to join.
+#[tokio::test]
+async fn a_failed_read_of_a_keys_holder_replays_as_the_same_failure() {
+    use dbos::__test_hooks::{fail_once, points};
+    use dbos::sysdb::{BackendError, BackendErrorKind};
+
+    let db = test_database().await;
+    let dbos = DBOS::new(config("holder-read-app", &db));
+    // Unique, because hooks are process-wide and are scoped by the deduplication id.
+    let key = format!("held-key-{}", uuid::Uuid::new_v4());
+    let parent = {
+        let instance = dbos.clone();
+        let key = key.clone();
+        dbos.register_workflow("holder_read_parent", move |()| {
+            let instance = instance.clone();
+            let key = key.clone();
+            async move {
+                let enqueued: dbos::Result<dbos::WorkflowHandle<()>> = instance
+                    .enqueue_with(
+                        "remote",
+                        (),
+                        dbos::EnqueueOptions {
+                            deduplication_id: Some(&key),
+                            duplication_policy: DuplicationPolicy::ReturnExisting,
+                            ..dbos::EnqueueOptions::new("idle-holder-read-queue")
+                        },
+                    )
+                    .await;
+                // Caught, so the parent takes a branch on it, which the replay must take too.
+                match enqueued {
+                    Ok(handle) => Ok::<_, Error>(format!("joined {}", handle.workflow_id())),
+                    failed if is_injected_timeout(&failed) => Ok("the read failed".to_owned()),
+                    Err(e) => Err(e),
+                }
+            }
+        })
+        .unwrap()
+    };
+    dbos.launch().await.expect("launch failed");
+
+    // A queue nothing polls, so the holder keeps the key for as long as the test needs it.
+    let holder = format!("holder-{}", uuid::Uuid::new_v4());
+    let _: dbos::WorkflowHandle<()> = dbos
+        .enqueue_with(
+            "remote",
+            (),
+            dbos::EnqueueOptions {
+                workflow_id: Some(&holder),
+                deduplication_id: Some(&key),
+                ..dbos::EnqueueOptions::new("idle-holder-read-queue")
+            },
+        )
+        .await
+        .expect("enqueue failed");
+
+    let id = format!("holder-read-parent-{}", uuid::Uuid::new_v4());
+    let failing = fail_once(
+        points::DEDUPLICATION_KEY_HOLDER,
+        &key,
+        dbos::sysdb::Error::Backend(BackendError {
+            message: "injected: canceling statement due to statement timeout".to_owned(),
+            sqlstate: Some("57014".to_owned()),
+            kind: BackendErrorKind::Permanent,
+        }),
+    );
+    let first = parent
+        .run_with(
+            (),
+            RunOptions {
+                workflow_id: Some(&id),
+                ..RunOptions::default()
+            },
+        )
+        .await
+        .expect("the parent failed");
+    assert_eq!(failing.fired(), 1);
+    drop(failing);
+    assert_eq!(first, "the read failed");
+
+    let reader = reader(&db).await;
+    let steps = reader
+        .list_workflow_steps(&id, true, None, None, None)
+        .await
+        .expect("read failed");
+    assert_eq!(steps.len(), 1, "{steps:?}");
+    assert!(
+        steps[0].error.is_some() && steps[0].child_workflow_id.is_none(),
+        "the failure is recorded as the enqueue's, joining nothing: {:?}",
+        steps[0]
+    );
+
+    // Nothing is injected now and the holder still holds the key, so a replay that read again
+    // would join it.
+    let replay = tokio::time::timeout(
+        Duration::from_secs(10),
+        dbos.fork::<String, Error>(&id, 1)
+            .await
+            .expect("fork failed")
+            .result(),
+    )
+    .await
+    .expect("the replay did not finish")
+    .expect("the replay failed");
+    assert_eq!(replay, "the read failed");
+
+    dbos.shutdown().await;
+}
+
 /// **An enqueue by name from a workflow with a deadline carries that deadline**, as a child start
 /// does, unless it is given a timeout of its own or told to run unbounded.
 #[tokio::test]
