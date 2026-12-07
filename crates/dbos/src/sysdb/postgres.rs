@@ -4327,14 +4327,42 @@ impl PostgresSystemDatabase {
             started_at: caller.started_at,
             completed_at: Timestamp::now(),
         };
-        self.record_step_error(
-            caller.step_caller(),
-            caller.step_name,
-            &ChildStartFailed(error),
-            timing,
-        )
-        .await
-        .map_err(Error::unrecorded)?;
+        match self
+            .record_step_error(
+                caller.step_caller(),
+                caller.step_name,
+                &ChildStartFailed(error),
+                timing,
+            )
+            .await
+        {
+            Ok(()) => {}
+            // **An earlier attempt of this start committed**, the child and the parent's record of
+            // it, and lost its acknowledgement; this attempt then failed before its insert could
+            // find the row. The record holds the owner check, so the step it met is this
+            // execution's, and it says the child started: that is the start's answer, which a
+            // replay adopts. This attempt's failure is not, so it goes back unrecorded and leaves
+            // the parent for that replay.
+            //
+            // **Nothing else can have recorded the step.** The owner check keeps out every other
+            // execution, the parent found the step empty before starting the child, a step id
+            // belongs to one call, and a failed start is recorded only once the retry ends. So the
+            // record met is the earlier attempt's, and it is met as nondeterminism because it
+            // carries a completion time, which `record_child_workflow_on` always stamps here, and
+            // this record's differs from it. A record with no completion time on either side would
+            // be taken as this write's own and the duplicate accepted, so the start would report
+            // a failure over a step that says the child started.
+            Err(Error::StepNondeterminism { .. }) => {
+                tracing::debug!(
+                    parent_workflow_id = caller.parent_workflow_id,
+                    step_id = caller.step_id,
+                    %error,
+                    "a retried child start failed after an earlier attempt recorded it"
+                );
+                return started.map_err(Error::unrecorded);
+            }
+            Err(record_error) => return Err(record_error.unrecorded()),
+        }
         tracing::debug!(
             parent_workflow_id = caller.parent_workflow_id,
             step_id = caller.step_id,

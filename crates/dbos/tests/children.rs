@@ -3077,6 +3077,116 @@ async fn a_child_start_whose_commit_fails_leaves_the_parent_for_recovery() {
     dbos.shutdown().await;
 }
 
+/// **A retried child start that fails after an earlier attempt committed records nothing more.**
+/// The first attempt commits the child and the parent's record of it, and loses the
+/// acknowledgement; the retry then fails permanently in its own work. The parent's step already
+/// says the child started, so the failure is not recorded over it, nor reported as the parent's
+/// nondeterminism: it reaches the parent unrecorded, and the parent stays `PENDING` for a
+/// recovery that adopts the child.
+#[tokio::test]
+async fn a_retried_child_start_that_fails_after_its_commit_keeps_the_record() {
+    use dbos::__test_hooks::{fail_once, on, points};
+    use dbos::sysdb::{BackendError, BackendErrorKind};
+    use std::sync::atomic::AtomicUsize;
+
+    let db = test_database().await;
+    let dbos = DBOS::new(config("retried-child-start-app", &db));
+    let child = dbos
+        .register_workflow("child", |n: u32| async move { Ok::<u32, Error>(n + 1) })
+        .unwrap();
+    let parent = dbos
+        .register_workflow("parent", move |()| {
+            let child = child.clone();
+            async move { child.run(1).await }
+        })
+        .unwrap();
+    dbos.launch().await.expect("launch failed");
+
+    let id = format!("retried-start-parent-{}", uuid::Uuid::new_v4());
+    let child_id = format!("{id}-0");
+    let lost = fail_once(
+        points::INIT_WORKFLOW_COMMIT,
+        &child_id,
+        dbos::sysdb::Error::Backend(BackendError {
+            message: "injected: acknowledgement lost".to_owned(),
+            sqlstate: Some("08006".to_owned()),
+            kind: BackendErrorKind::Connection,
+        }),
+    );
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let failing = on(points::INIT_WORKFLOW, &child_id, {
+        let attempts = Arc::clone(&attempts);
+        move || {
+            let attempt = attempts.fetch_add(1, Ordering::SeqCst);
+            async move {
+                if attempt == 1 {
+                    Err(dbos::sysdb::Error::Backend(BackendError {
+                        message: "injected: statement timeout".to_owned(),
+                        sqlstate: Some("57014".to_owned()),
+                        kind: BackendErrorKind::Permanent,
+                    }))
+                } else {
+                    Ok(())
+                }
+            }
+        }
+    });
+
+    let failed = parent
+        .run_with(
+            (),
+            RunOptions {
+                workflow_id: Some(&id),
+                ..RunOptions::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(lost.fired(), 1);
+    assert_eq!(failing.fired(), 2, "the start was retried once");
+    assert!(
+        matches!(
+            &failed,
+            Error::SystemDatabase(dbos::sysdb::Error::Unrecorded(inner))
+                if matches!(
+                    &**inner,
+                    dbos::sysdb::Error::Backend(BackendError { sqlstate, .. })
+                        if sqlstate.as_deref() == Some("57014")
+                )
+        ),
+        "{failed:?}"
+    );
+
+    let reader = reader(&db).await;
+    let row = reader
+        .get_workflow(&id)
+        .await
+        .expect("read failed")
+        .expect("the parent exists");
+    assert_eq!(row.status, WorkflowStatus::Pending);
+    let steps = reader
+        .list_workflow_steps(&id, false, None, None, None)
+        .await
+        .expect("read failed");
+    let recorded: Vec<(i32, Option<&str>, bool)> = steps
+        .iter()
+        .map(|step| {
+            (
+                step.step_id,
+                step.child_workflow_id.as_deref(),
+                step.error.is_some(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        recorded,
+        [(0, Some(child_id.as_str()), false)],
+        "the first attempt's record of the child stands"
+    );
+
+    dbos.shutdown().await;
+}
+
 /// **An await whose poll fails permanently records the failure at the await**, and the parent that
 /// returns the failure ends `ERROR` with it. A replay returns the same failure rather than waiting
 /// again. A handle on a workflow this process is not running polls its row.
