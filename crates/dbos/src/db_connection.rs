@@ -157,7 +157,7 @@ impl DbConnection {
         config.validate()?;
 
         let sysdb = postgres::PostgresSystemDatabase::connect(&postgres::Config {
-            url: &config.database_url,
+            url: config.database_url.as_deref().unwrap_or_default(),
             max_connections: config.max_connections,
             use_listen_notify: config.use_listen_notify,
             idle_transaction_timeout: config.idle_transaction_timeout,

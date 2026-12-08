@@ -567,6 +567,26 @@ pub enum Error<E = EngineOnly> {
         errors: Vec<Error<E>>,
     },
 
+    /// A request of a client connected through DBOS Conductor failed, in Conductor or in the
+    /// executor. The client never makes it again itself.
+    #[error("{message}")]
+    ConductorRequest {
+        /// What went wrong.
+        message: String,
+        /// Conductor's error code, or `None` for an error Conductor did not report with one, as
+        /// an executor's.
+        code: Option<i64>,
+        /// Whether the same request may succeed later.
+        retriable: bool,
+    },
+
+    /// A client connected through DBOS Conductor was asked for what only a database client does.
+    #[error("{operation} is not supported by a client connected through DBOS Conductor")]
+    NotSupportedThroughConductor {
+        /// What was asked for.
+        operation: Cow<'static, str>,
+    },
+
     /// The system database failed.
     ///
     /// Deliberately not a `#[from]`: that impl overlaps the blanket `From<E> for Error<E>` at
@@ -786,6 +806,18 @@ impl<E> Error<E> {
                     .map(|error| error.map_application(f))
                     .collect(),
             },
+            Error::ConductorRequest {
+                message,
+                code,
+                retriable,
+            } => Error::ConductorRequest {
+                message,
+                code,
+                retriable,
+            },
+            Error::NotSupportedThroughConductor { operation } => {
+                Error::NotSupportedThroughConductor { operation }
+            }
             Error::SystemDatabase(error) => Error::SystemDatabase(error),
         }
     }

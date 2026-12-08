@@ -394,6 +394,16 @@ impl DBOS {
 }
 
 impl crate::Client {
+    /// Where a client reads streams from: only its system database.
+    fn stream_source(&self) -> Result<Arc<DbConnection>> {
+        match self.database() {
+            Some(db_conn) => Ok(Arc::clone(db_conn)),
+            None => Err(Error::NotSupportedThroughConductor {
+                operation: "read_stream".into(),
+            }),
+        }
+    }
+
     /// Reads stream `key` of workflow `workflow_id` from the beginning, from outside the
     /// application.
     ///
@@ -408,7 +418,7 @@ impl crate::Client {
         options: ReadStreamOptions,
     ) -> StreamReader<T> {
         StreamReader::new(
-            Ok(Arc::clone(self.db_connection())),
+            self.stream_source(),
             workflow_id,
             key,
             0,
@@ -426,7 +436,7 @@ impl crate::Client {
         options: ReadStreamOptions,
     ) -> StreamReader<T> {
         StreamReader::new(
-            Ok(Arc::clone(self.db_connection())),
+            self.stream_source(),
             workflow_id,
             key,
             offset,
@@ -446,13 +456,7 @@ impl crate::Client {
         offset: i32,
         options: ReadStreamOptions,
     ) -> PendingStep<'a, T> {
-        read_value(
-            Ok(Arc::clone(self.db_connection())),
-            workflow_id,
-            key,
-            offset,
-            options,
-        )
+        read_value(self.stream_source(), workflow_id, key, offset, options)
     }
 }
 

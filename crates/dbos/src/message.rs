@@ -70,10 +70,12 @@ use serde::de::DeserializeOwned;
 
 use crate::DBOS;
 use crate::checkpoint::{Built, PendingStep, StepPlacement, StepWriter};
+use crate::client::Transport;
 use crate::client_step::{AsValue, client_step, names as client_names};
 use crate::context::Ctx;
 use crate::db_connection::DbConnection;
 use crate::error::{DurableError, Error, Result};
+use crate::remote::Remote;
 use crate::serialization::{PayloadEncoding, SerializationFormat, decode_tagged, encode};
 use crate::sysdb::types::Message as SysdbMessage;
 use crate::sysdb::types::step_names;
@@ -675,24 +677,30 @@ impl crate::Client {
         // Encoded before the step id is taken, so a payload that cannot be encoded takes none. The
         // client's own serializer, never a surrounding workflow's: a client called from a workflow
         // body is still a client, and writes as one.
-        let encoding = PayloadEncoding::resolve(
-            options.serialization,
-            self.db_connection().serializer().encoding(),
-        );
-        let db_conn = Arc::clone(self.db_connection());
+        let encoding =
+            PayloadEncoding::resolve(options.serialization, self.serializer().encoding());
+        let transport = self.transport().clone();
         client_step(
             client_names::SEND,
             encode_one(&message, encoding),
             move |encoded| async move {
-                db_conn
-                    .send_encoded(
-                        &encoded.as_sysdb_message(),
-                        &encoded.encoding,
-                        None,
-                        options.send_to_forks,
-                        None,
-                    )
-                    .await
+                match transport {
+                    Transport::Database(db_conn) => {
+                        db_conn
+                            .send_encoded(
+                                &encoded.as_sysdb_message(),
+                                &encoded.encoding,
+                                None,
+                                options.send_to_forks,
+                                None,
+                            )
+                            .await
+                    }
+                    Transport::Conductor(remote) => {
+                        let encoding = encoded.encoding.clone();
+                        send_through(&remote, vec![encoded], &encoding, options.send_to_forks).await
+                    }
+                }
             },
             AsValue,
         )
@@ -728,16 +736,21 @@ impl crate::Client {
         // Encoded up front, so nothing is sent when one payload cannot be: the batch is one
         // transaction, and failing halfway through the encoding would be the prefix a batch exists
         // to avoid.
-        let encoding = PayloadEncoding::resolve(
-            options.serialization,
-            self.db_connection().serializer().encoding(),
-        );
-        let db_conn = Arc::clone(self.db_connection());
+        let encoding =
+            PayloadEncoding::resolve(options.serialization, self.serializer().encoding());
+        let transport = self.transport().clone();
         let encoded = encode_all(messages, &encoding);
         client_step(
             client_names::SEND_BULK,
             encoded,
             move |encoded| async move {
+                let db_conn = match transport {
+                    Transport::Database(db_conn) => db_conn,
+                    Transport::Conductor(remote) => {
+                        return send_through(&remote, encoded, &encoding, options.send_to_forks)
+                            .await;
+                    }
+                };
                 let messages: Vec<SysdbMessage<'_>> = encoded
                     .iter()
                     .map(EncodedSendMessage::as_sysdb_message)
@@ -749,6 +762,32 @@ impl crate::Client {
             AsValue,
         )
     }
+}
+
+/// Sends `messages` through Conductor in one request, giving each message without an idempotency
+/// key a fresh one, so that a request Conductor relays again delivers once.
+async fn send_through(
+    remote: &Remote,
+    mut messages: Vec<EncodedSendMessage>,
+    encoding: &PayloadEncoding,
+    send_to_forks: Forks,
+) -> Result<()> {
+    if messages.is_empty() {
+        return Ok(());
+    }
+    for message in &mut messages {
+        if message.idempotency_key.is_none() {
+            message.idempotency_key = Some(uuid::Uuid::new_v4().to_string());
+        }
+    }
+    let messages: Vec<SysdbMessage<'_>> = messages
+        .iter()
+        .map(EncodedSendMessage::as_sysdb_message)
+        .collect();
+    remote
+        .conductor()
+        .send(&messages, encoding.name(), send_to_forks == Forks::Include)
+        .await
 }
 
 /// One message: a payload, the workflow it is for, and how to address it.

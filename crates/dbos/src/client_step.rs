@@ -3,14 +3,13 @@
 use std::borrow::Cow;
 use std::future::Future;
 use std::marker::PhantomData;
-use std::sync::Arc;
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
 use crate::checkpoint::{AnswerCodec, PendingStep, RecordedOutput, StepPlacement};
+use crate::client::Transport;
 use crate::context::Ctx;
-use crate::db_connection::DbConnection;
 use crate::error::{Error, Result};
 use crate::handle::WorkflowHandle;
 use crate::serialization::{Serializer, decode_tagged};
@@ -224,11 +223,11 @@ where
 
 /// A payload read as it was written, recorded under the tag it was written with, and decoded as a
 /// `T` with the client's serializer on the first run and on a replay alike.
-pub(crate) struct AsEncoded<T>(Arc<DbConnection>, PhantomData<fn() -> T>);
+pub(crate) struct AsEncoded<T>(Serializer, PhantomData<fn() -> T>);
 
 impl<T> AsEncoded<T> {
-    pub(crate) fn new(client: Arc<DbConnection>) -> Self {
-        Self(client, PhantomData)
+    pub(crate) fn new(client: &Serializer) -> Self {
+        Self(client.clone(), PhantomData)
     }
 }
 
@@ -252,9 +251,7 @@ impl<T: DeserializeOwned> AnswerCodec<Option<EncodedValue>> for AsEncoded<T> {
     fn decode(&self, output: Option<&str>, tag: Option<&str>, _: &Serializer) -> Result<Option<T>> {
         match output {
             None => Ok(None),
-            Some(value) => {
-                decode_tagged(Some(value), tag, self.0.serializer(), "event value").map(Some)
-            }
+            Some(value) => decode_tagged(Some(value), tag, &self.0, "event value").map(Some),
         }
     }
 }
@@ -265,13 +262,13 @@ impl<T: DeserializeOwned> ClientRecord<Option<EncodedValue>> for AsEncoded<T> {
         self.decode(
             found.map(|found| &*found.value),
             found.and_then(|found| found.serialization.as_deref()),
-            self.0.serializer(),
+            &self.0,
         )
     }
 }
 
-/// A handle, recorded as its workflow id and rebuilt on the client's connection.
-pub(crate) struct AsHandle(pub(crate) Arc<DbConnection>);
+/// A handle, recorded as its workflow id and rebuilt on the client's transport.
+pub(crate) struct AsHandle(pub(crate) Transport);
 
 impl<R, E> AnswerCodec<WorkflowHandle<R, E>> for AsHandle {
     type Out = WorkflowHandle<R, E>;
@@ -291,11 +288,7 @@ impl<R, E> AnswerCodec<WorkflowHandle<R, E>> for AsHandle {
         serializer: &Serializer,
     ) -> Result<WorkflowHandle<R, E>> {
         let workflow_id: String = decode_tagged(output, tag, serializer, "workflow id")?;
-        Ok(WorkflowHandle::polling(
-            Arc::clone(&self.0),
-            workflow_id,
-            false,
-        ))
+        Ok(WorkflowHandle::retrieved(self.0.clone(), workflow_id))
     }
 }
 
@@ -305,8 +298,8 @@ impl<R, E> ClientRecord<WorkflowHandle<R, E>> for AsHandle {
     }
 }
 
-/// Handles, recorded as their workflow ids and rebuilt on the client's connection.
-pub(crate) struct AsHandles(pub(crate) Arc<DbConnection>);
+/// Handles, recorded as their workflow ids and rebuilt on the client's transport.
+pub(crate) struct AsHandles(pub(crate) Transport);
 
 impl<R, E> AnswerCodec<Vec<WorkflowHandle<R, E>>> for AsHandles {
     type Out = Vec<WorkflowHandle<R, E>>;
@@ -329,7 +322,7 @@ impl<R, E> AnswerCodec<Vec<WorkflowHandle<R, E>>> for AsHandles {
         let ids: Vec<String> = decode_tagged(output, tag, serializer, "workflow ids")?;
         Ok(ids
             .into_iter()
-            .map(|id| WorkflowHandle::polling(Arc::clone(&self.0), id, false))
+            .map(|id| WorkflowHandle::retrieved(self.0.clone(), id))
             .collect())
     }
 }
@@ -369,6 +362,44 @@ where
         let answer = placement.settle(name, &record, started_at, answer).await?;
         record.finish(answer)
     })
+}
+
+/// What a client connected through Conductor answers for a call only a client of the system
+/// database serves: a step whose call fails as not supported, and records that.
+pub(crate) fn not_through_conductor<'a, T: Send + 'a>(name: &'static str) -> PendingStep<'a, T> {
+    client_step(
+        name,
+        Ok(()),
+        move |()| async move { Err::<T, _>(not_supported(name)) },
+        Refused(PhantomData),
+    )
+}
+
+fn not_supported(operation: &'static str) -> Error {
+    Error::NotSupportedThroughConductor {
+        operation: operation.into(),
+    }
+}
+
+/// The recorder of a call that is always refused, so records nothing but its error.
+struct Refused<T>(PhantomData<fn() -> T>);
+
+impl<T> AnswerCodec<T> for Refused<T> {
+    type Out = T;
+
+    fn encode<'a>(&self, _: &'a T, _: &'a Serializer) -> Result<RecordedOutput<'a>> {
+        Err(not_supported("a refused call"))
+    }
+
+    fn decode(&self, _: Option<&str>, _: Option<&str>, _: &Serializer) -> Result<T> {
+        Err(not_supported("a refused call"))
+    }
+}
+
+impl<T> ClientRecord<T> for Refused<T> {
+    fn finish(self, answer: T) -> Result<T> {
+        Ok(answer)
+    }
 }
 
 /// [`Error::InWorkflowBody`] for `operation` called from a workflow body; a call inside a step or

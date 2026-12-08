@@ -10,7 +10,7 @@
 use std::sync::Arc;
 
 use crate::checkpoint::PendingStep;
-use crate::client_step::{AsValue, client_step, names};
+use crate::client_step::{AsValue, client_step, names, not_through_conductor};
 use crate::db_connection::DbConnection;
 use crate::error::{Error, Result};
 use crate::sysdb::types::VersionInfo;
@@ -62,7 +62,10 @@ impl Client {
     ///
     /// From a workflow body it is a step, recorded as `DBOSClient.listApplicationVersions`.
     pub fn list_app_versions(&self) -> PendingStep<'_, Vec<VersionInfo>> {
-        let db_conn = Arc::clone(self.db_connection());
+        let Some(db_conn) = self.database() else {
+            return not_through_conductor(names::LIST_APPLICATION_VERSIONS);
+        };
+        let db_conn = Arc::clone(db_conn);
         client_step(
             names::LIST_APPLICATION_VERSIONS,
             Ok(()),
@@ -77,7 +80,10 @@ impl Client {
     /// its registered timestamp rather than by creation, which is how a rollback is expressed.
     /// From a workflow body it is a step, recorded as `DBOSClient.getLatestApplicationVersion`.
     pub fn latest_app_version(&self) -> PendingStep<'_, Option<VersionInfo>> {
-        let db_conn = Arc::clone(self.db_connection());
+        let Some(db_conn) = self.database() else {
+            return not_through_conductor(names::GET_LATEST_APPLICATION_VERSION);
+        };
+        let db_conn = Arc::clone(db_conn);
         client_step(
             names::GET_LATEST_APPLICATION_VERSION,
             Ok(()),
@@ -119,7 +125,10 @@ impl Client {
     /// # Ok(()) }
     /// ```
     pub fn set_latest_app_version<'a>(&self, version_name: &'a str) -> PendingStep<'a, ()> {
-        let db_conn = Arc::clone(self.db_connection());
+        let Some(db_conn) = self.database() else {
+            return not_through_conductor(names::SET_LATEST_APPLICATION_VERSION);
+        };
+        let db_conn = Arc::clone(db_conn);
         client_step(
             names::SET_LATEST_APPLICATION_VERSION,
             Ok(()),
@@ -155,7 +164,10 @@ impl Client {
         version_name: &'a str,
         app_name: &'a str,
     ) -> PendingStep<'a, ()> {
-        let db_conn = Arc::clone(self.db_connection());
+        let Some(db_conn) = self.database() else {
+            return not_through_conductor(names::SET_LATEST_APPLICATION_VERSION);
+        };
+        let db_conn = Arc::clone(db_conn);
         client_step(
             names::SET_LATEST_APPLICATION_VERSION,
             Ok(()),

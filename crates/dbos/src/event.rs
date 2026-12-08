@@ -27,6 +27,7 @@ use serde::de::DeserializeOwned;
 
 use crate::DBOS;
 use crate::checkpoint::{Built, PendingStep, StepPlacement, StepWriter};
+use crate::client::Transport;
 use crate::client_step::{AsEncoded, client_step, names as client_names};
 use crate::context::Ctx;
 use crate::db_connection::DbConnection;
@@ -271,18 +272,23 @@ impl crate::Client {
         key: &'a str,
         timeout: Duration,
     ) -> PendingStep<'a, Option<T>> {
-        let db_conn = Arc::clone(self.db_connection());
+        let transport = self.transport().clone();
         client_step(
             client_names::GET_EVENT,
             Ok(()),
             move |()| async move {
-                db_conn
-                    .sysdb()
-                    .get_event(workflow_id, key, timeout, None)
-                    .await
-                    .map_err(Error::from_sysdb)
+                match transport {
+                    Transport::Database(db_conn) => db_conn
+                        .sysdb()
+                        .get_event(workflow_id, key, timeout, None)
+                        .await
+                        .map_err(Error::from_sysdb),
+                    Transport::Conductor(remote) => {
+                        remote.get_event(workflow_id, key, timeout).await
+                    }
+                }
             },
-            AsEncoded::new(Arc::clone(self.db_connection())),
+            AsEncoded::new(self.serializer()),
         )
     }
 }

@@ -19,6 +19,7 @@ use serde::Serialize;
 use tracing::Instrument;
 
 use crate::checkpoint::{PendingStep, StepPlacement, revive};
+use crate::client::Transport;
 use crate::client_step::names;
 use crate::db_connection::DbConnection;
 use crate::enterprise::EncodedEnqueue;
@@ -321,10 +322,8 @@ impl Client {
         // Refused before the input is encoded, as before anything is written: an enqueue no queue
         // could honour should not spend the encoding either.
         let input = options.validate(&workflow).and_then(|()| {
-            let encoding = PayloadEncoding::resolve(
-                options.serialization,
-                self.db_connection().serializer().encoding(),
-            );
+            let encoding =
+                PayloadEncoding::resolve(options.serialization, self.serializer().encoding());
             Ok(EncodedInput {
                 input: encode_input(&input, &encoding)?,
                 encoding,
@@ -385,7 +384,7 @@ impl Client {
         R: 'a,
         E: 'a,
     {
-        let client = Arc::clone(self.db_connection());
+        let client = self.transport().clone();
         let built = input.and_then(|input| {
             // The insert encodes them again; checked here so they are refused before the step.
             encode_attributes(options.attributes)?;
@@ -396,8 +395,8 @@ impl Client {
                 (&placement, placement.recorder())
             else {
                 let enqueue = client_enqueue(&workflow, &input.input, &input.encoding, options);
-                let workflow_id = insert_encoded(&client, &enqueue, None).await?;
-                return Ok(WorkflowHandle::polling(client, workflow_id, true));
+                let workflow_id = insert_on(&client, enqueue).await?;
+                return Ok(handle_on(client, workflow_id, true));
             };
             if let Some(recorded) = placement.check(db_conn, name).await? {
                 if let Some(error) = recorded.error {
@@ -410,7 +409,7 @@ impl Client {
                         ctx.workflow_id()
                     )))
                 })?;
-                return Ok(WorkflowHandle::polling(client, child, false));
+                return Ok(handle_on(client, child, false));
             }
             let app_name = ctx.executor().app_name();
             let parent_id = ctx.workflow_id();
@@ -431,7 +430,7 @@ impl Client {
                     },
                 )
             };
-            let inserted = insert_encoded(&client, &enqueue, None).await;
+            let inserted = insert_on(&client, enqueue).await;
             let child = match inserted {
                 Ok(child) => child,
                 Err(error) => return Err(placement.fail(name, started_at, error).await),
@@ -448,31 +447,71 @@ impl Client {
                 )
                 .await
                 .map_err(Error::from_sysdb)?;
-            Ok(WorkflowHandle::polling(client, child, true))
+            Ok(handle_on(client, child, true))
         })
     }
+}
 
-    /// An enqueue from an input already encoded in `encoding`, as a plain call: what a
-    /// [`DebouncerClient`](crate::DebouncerClient) enqueues with.
-    ///
-    /// The queue options are validated by the caller, before it encodes the input. `debounce`
-    /// marks the row a debounced one.
-    pub(crate) async fn enqueue_encoded<R, E>(
-        &self,
-        workflow: &QualifiedWorkflowName,
-        input: &str,
-        encoding: PayloadEncoding,
-        options: EnqueueOptions<'_>,
-        debounce: Option<Debounced>,
-    ) -> Result<WorkflowHandle<R, E>> {
-        let enqueue = client_enqueue(workflow, input, &encoding, options);
-        let workflow_id = insert_encoded(self.db_connection(), &enqueue, debounce).await?;
-        Ok(WorkflowHandle::polling(
-            Arc::clone(self.db_connection()),
-            workflow_id,
-            true,
-        ))
+/// A database client's enqueue from an input already encoded in `encoding`, as a plain call: what
+/// a [`DebouncerClient`](crate::DebouncerClient) enqueues with.
+///
+/// The queue options are validated by the caller, before it encodes the input. `debounce`
+/// marks the row a debounced one.
+pub(crate) async fn enqueue_encoded<R, E>(
+    db_conn: &Arc<DbConnection>,
+    workflow: &QualifiedWorkflowName,
+    input: &str,
+    encoding: PayloadEncoding,
+    options: EnqueueOptions<'_>,
+    debounce: Option<Debounced>,
+) -> Result<WorkflowHandle<R, E>> {
+    let enqueue = client_enqueue(workflow, input, &encoding, options);
+    let workflow_id = insert_encoded(db_conn, &enqueue, debounce).await?;
+    Ok(WorkflowHandle::polling(
+        Arc::clone(db_conn),
+        workflow_id,
+        true,
+    ))
+}
+
+/// A client's handle over a workflow it enqueued, polling through `transport`. `fail_if_missing`
+/// holds for a database client, whose enqueue committed the row.
+fn handle_on<R, E>(
+    transport: Transport,
+    workflow_id: String,
+    fail_if_missing: bool,
+) -> WorkflowHandle<R, E> {
+    match transport {
+        Transport::Database(db_conn) => {
+            WorkflowHandle::polling(db_conn, workflow_id, fail_if_missing)
+        }
+        transport => WorkflowHandle::retrieved(transport, workflow_id),
     }
+}
+
+/// Enqueues through `transport`: the insert for a database client, Conductor's request otherwise.
+async fn insert_on(transport: &Transport, enqueue: EncodedEnqueue<'_>) -> Result<String> {
+    let remote = match transport {
+        Transport::Database(db_conn) => return insert_encoded(db_conn, &enqueue, None).await,
+        Transport::Conductor(remote) => remote,
+    };
+    // Chosen here, once: a request sent again under a fresh id or token would enqueue a *second*
+    // workflow if the first had in fact landed.
+    let new_id = || uuid::Uuid::new_v4().to_string();
+    let workflow_id = enqueue
+        .options
+        .workflow_id
+        .map_or_else(new_id, str::to_owned);
+    let creator_xid = enqueue.creator_xid.map_or_else(new_id, str::to_owned);
+    let enqueue = EncodedEnqueue {
+        options: EnqueueOptions {
+            workflow_id: Some(&workflow_id),
+            ..enqueue.options
+        },
+        creator_xid: Some(&creator_xid),
+        ..enqueue
+    };
+    remote.conductor().enqueue(&enqueue).await
 }
 
 /// An input encoded for an enqueue, and the encoding it is in.
