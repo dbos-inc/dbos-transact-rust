@@ -181,16 +181,6 @@ async fn supervise(executor: Arc<Executor>) {
     let mut warned_internal = false;
 
     loop {
-        // Centrally, and before the set is rebuilt: a row whose delay expired this tick should be
-        // visible to the dequeue that follows it rather than a tick later.
-        match executor.sysdb().transition_delayed_workflows().await {
-            Ok(0) => {}
-            Ok(moved) => tracing::debug!(workflows = moved, "delayed workflows are now enqueued"),
-            Err(error) => {
-                tracing::warn!(error = %error, "could not transition delayed workflows");
-            }
-        }
-
         let names = refresh_queue_set(&executor, &queues, &mut warned_internal).await;
 
         // A worker that returned — its queue was deleted, or stopped being listened to — is

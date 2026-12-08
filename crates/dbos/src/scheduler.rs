@@ -10,7 +10,10 @@
 //! enqueue it once — see [`firing_id`](crate::cron::firing_id).
 
 use std::collections::{HashMap, HashSet};
+use std::future::Future;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
+use std::task::Poll;
 use std::time::Duration;
 
 use jiff::Timestamp as Instant;
@@ -46,6 +49,32 @@ pub(crate) fn spawn(executor: Arc<Executor>, polling_interval: Duration) {
         poll_schedules(Arc::clone(&executor), polling_interval)
             .instrument(tracing::info_span!("scheduler")),
     );
+}
+
+/// Runs the future `work`, with a panic out of it as an error. One that panicked is dropped, which
+/// rolls back a transaction it held.
+pub(crate) async fn catch_panic<Fut: Future>(
+    work: Fut,
+) -> std::result::Result<Fut::Output, String> {
+    let mut work = std::pin::pin!(work);
+    std::future::poll_fn(
+        |cx| match catch_unwind(AssertUnwindSafe(|| work.as_mut().poll(cx))) {
+            Ok(polled) => polled.map(Ok),
+            Err(payload) => Poll::Ready(Err(panic_detail(&*payload))),
+        },
+    )
+    .await
+}
+
+fn panic_detail(payload: &(dyn std::any::Any + Send)) -> String {
+    let message = payload
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| payload.downcast_ref::<String>().map(String::as_str));
+    match message {
+        Some(message) => format!("panicked: {message}"),
+        None => "panicked".to_owned(),
+    }
 }
 
 /// Whether two rows define the same schedule to fire. A change to any of these restarts its task.

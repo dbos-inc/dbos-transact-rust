@@ -614,9 +614,9 @@ impl DBOS {
         // never taken. Sharing a backlog is what a fleet of one application does; reaching into
         // another's would be the same redirection that makes registering over its queue name an
         // error.
-        // Every executor sweeps every deadline of its application, so a workflow nobody is running
-        // still times out.
-        crate::timeout_sweep::spawn(Arc::clone(&executor));
+        // The timeout sweep and the release of delayed workflows, run by whichever process of this
+        // version holds their lock, so a workflow nobody is running still times out.
+        crate::background_jobs::spawn(Arc::clone(&executor));
         crate::dequeue::spawn(Arc::clone(&executor));
         // Last, so Conductor meets a fully running executor.
         executor.start_conductor();

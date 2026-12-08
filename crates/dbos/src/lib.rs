@@ -283,6 +283,8 @@ mod test_hooks;
 #[cfg(feature = "engine")]
 mod alert;
 #[cfg(feature = "engine")]
+mod background_jobs;
+#[cfg(feature = "engine")]
 mod checkpoint;
 #[cfg(feature = "engine")]
 mod client;
@@ -346,8 +348,6 @@ mod sleep;
 mod step;
 #[cfg(feature = "engine")]
 mod stream;
-#[cfg(feature = "engine")]
-mod timeout_sweep;
 #[cfg(feature = "engine")]
 mod version;
 #[cfg(feature = "engine")]
@@ -617,7 +617,7 @@ pub mod __private {
         Branches, Racing, Recording, check_select, control_error, record_select,
     };
     // Not for a macro: the one knob tests need that applications shouldn't have.
-    pub use crate::timeout_sweep::set_interval as set_workflow_timeout_sweep_interval;
+    pub use crate::background_jobs::set_interval as set_background_jobs_interval;
 }
 
 /// Points in production code where this workspace's tests run something or make a call fail, and

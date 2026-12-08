@@ -2716,7 +2716,7 @@ mod tests {
         assert!(
             events
                 .iter()
-                .any(|e| e.starts_with("ERROR") && e.contains("panicked")),
+                .any(|e| e.level == tracing::Level::ERROR && e.message.contains("panicked")),
             "the unwind must produce the error event: {events:?}"
         );
     }
