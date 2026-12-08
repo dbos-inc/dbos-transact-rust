@@ -30,7 +30,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 
 use crate::DBOS;
-use crate::checkpoint::{Built, PendingStep, RecordedOutput, StepCodec, StepPlacement};
+use crate::checkpoint::{AnswerCodec, Built, PendingStep, RecordedOutput, StepPlacement};
 use crate::client_step::names as client_names;
 use crate::context::Ctx;
 use crate::db_connection::{DbConnection, Owner};
@@ -882,7 +882,7 @@ enum Replayed {
 /// A stream entry recorded under the tag it was written with, and the end as the close marker.
 struct AsDelivered;
 
-impl<'d> StepCodec<Delivered<'d>> for AsDelivered {
+impl<'d> AnswerCodec<Delivered<'d>> for AsDelivered {
     type Out = Replayed;
 
     fn encode<'a>(

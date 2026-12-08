@@ -102,7 +102,7 @@ impl<'a> RecordedOutput<'a> {
 }
 
 /// How a recorded call writes its answer `T`, and what a replay reads back from the record.
-pub(crate) trait StepCodec<T>: Send + Sync {
+pub(crate) trait AnswerCodec<T>: Send + Sync {
     /// What a replay returns.
     type Out;
     /// What to record of `answer`; `serializer` is the recording workflow's.
@@ -1006,7 +1006,7 @@ impl StepPlacement {
         codec: &C,
     ) -> crate::Result<Option<C::Out>, E>
     where
-        C: StepCodec<T>,
+        C: AnswerCodec<T>,
         E: DurableError,
     {
         let Some(recorder) = self.recorder() else {
@@ -1040,7 +1040,7 @@ impl StepPlacement {
         answer: crate::Result<T, E>,
     ) -> crate::Result<T, E>
     where
-        C: StepCodec<T>,
+        C: AnswerCodec<T>,
         E: DurableError,
     {
         let Some(recorder) = self.recorder() else {

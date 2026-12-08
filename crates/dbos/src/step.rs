@@ -10,7 +10,7 @@ use tracing::Instrument;
 
 use tokio_util::sync::CancellationToken;
 
-use crate::checkpoint::{PendingStep, RecordedOutput, StepCodec, StepDurability, StepPlacement};
+use crate::checkpoint::{AnswerCodec, PendingStep, RecordedOutput, StepDurability, StepPlacement};
 use crate::context::{Ctx, StepStatus};
 use crate::error::{DurableError, EngineOnly, Error, Result};
 use crate::serialization::{Serializer, decode_tagged};
@@ -505,7 +505,7 @@ where
 /// A step body's value, recorded in the workflow's serializer.
 struct BodyValue;
 
-impl<T: Serialize + DeserializeOwned> StepCodec<T> for BodyValue {
+impl<T: Serialize + DeserializeOwned> AnswerCodec<T> for BodyValue {
     type Out = T;
 
     fn encode<'a>(&self, answer: &'a T, serializer: &'a Serializer) -> Result<RecordedOutput<'a>> {

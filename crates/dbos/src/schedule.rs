@@ -51,7 +51,7 @@ use std::time::SystemTime;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
-use crate::checkpoint::{PendingStep, RecordedOutput, StepCodec, StepPlacement, StepWriter};
+use crate::checkpoint::{AnswerCodec, PendingStep, RecordedOutput, StepPlacement, StepWriter};
 use crate::client::Client;
 use crate::client_step::{
     AsHandle, AsHandles, AsValue, ClientRecord, client_step, names as client_names,
@@ -1012,7 +1012,7 @@ impl Client {
 /// Schedules, recorded as the rows they were read from and built with the client's serializer.
 struct AsSchedules(Arc<DbConnection>);
 
-impl StepCodec<Vec<ScheduleRecord>> for AsSchedules {
+impl AnswerCodec<Vec<ScheduleRecord>> for AsSchedules {
     type Out = Vec<Schedule>;
 
     fn encode<'a>(
@@ -1040,7 +1040,7 @@ impl ClientRecord<Vec<ScheduleRecord>> for AsSchedules {
     }
 }
 
-impl StepCodec<Option<ScheduleRecord>> for AsSchedules {
+impl AnswerCodec<Option<ScheduleRecord>> for AsSchedules {
     type Out = Option<Schedule>;
 
     fn encode<'a>(

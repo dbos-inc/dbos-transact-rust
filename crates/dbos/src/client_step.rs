@@ -8,7 +8,7 @@ use std::sync::Arc;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
-use crate::checkpoint::{PendingStep, RecordedOutput, StepCodec, StepPlacement};
+use crate::checkpoint::{AnswerCodec, PendingStep, RecordedOutput, StepPlacement};
 use crate::context::Ctx;
 use crate::db_connection::DbConnection;
 use crate::error::{Error, Result};
@@ -66,7 +66,7 @@ pub(crate) mod names {
 
 /// What a client's first run hands back for its call's answer, where a replay hands back what the
 /// codec decodes.
-pub(crate) trait ClientRecord<T>: StepCodec<T> {
+pub(crate) trait ClientRecord<T>: AnswerCodec<T> {
     fn finish(self, answer: T) -> Result<Self::Out>;
 }
 
@@ -76,7 +76,7 @@ const OUTPUT: &str = "client step output";
 /// A value that records as itself.
 pub(crate) struct AsValue;
 
-impl<T: Serialize + DeserializeOwned> StepCodec<T> for AsValue {
+impl<T: Serialize + DeserializeOwned> AnswerCodec<T> for AsValue {
     type Out = T;
 
     fn encode<'a>(&self, answer: &'a T, serializer: &'a Serializer) -> Result<RecordedOutput<'a>> {
@@ -108,7 +108,7 @@ impl<C> Via<C> {
     }
 }
 
-impl<T, C> StepCodec<T> for Via<C>
+impl<T, C> AnswerCodec<T> for Via<C>
 where
     C: for<'x> From<&'x T> + Serialize + DeserializeOwned,
     T: From<C>,
@@ -149,7 +149,7 @@ impl<C> ViaEach<C> {
     }
 }
 
-impl<T, C> StepCodec<Vec<T>> for ViaEach<C>
+impl<T, C> AnswerCodec<Vec<T>> for ViaEach<C>
 where
     C: for<'x> From<&'x T> + Serialize + DeserializeOwned,
     T: From<C>,
@@ -186,7 +186,7 @@ where
     }
 }
 
-impl<T, C> StepCodec<Option<T>> for ViaEach<C>
+impl<T, C> AnswerCodec<Option<T>> for ViaEach<C>
 where
     C: for<'x> From<&'x T> + Serialize + DeserializeOwned,
     T: From<C>,
@@ -232,7 +232,7 @@ impl<T> AsEncoded<T> {
     }
 }
 
-impl<T: DeserializeOwned> StepCodec<Option<EncodedValue>> for AsEncoded<T> {
+impl<T: DeserializeOwned> AnswerCodec<Option<EncodedValue>> for AsEncoded<T> {
     type Out = Option<T>;
 
     fn encode<'a>(
@@ -273,7 +273,7 @@ impl<T: DeserializeOwned> ClientRecord<Option<EncodedValue>> for AsEncoded<T> {
 /// A handle, recorded as its workflow id and rebuilt on the client's connection.
 pub(crate) struct AsHandle(pub(crate) Arc<DbConnection>);
 
-impl<R, E> StepCodec<WorkflowHandle<R, E>> for AsHandle {
+impl<R, E> AnswerCodec<WorkflowHandle<R, E>> for AsHandle {
     type Out = WorkflowHandle<R, E>;
 
     fn encode<'a>(
@@ -308,7 +308,7 @@ impl<R, E> ClientRecord<WorkflowHandle<R, E>> for AsHandle {
 /// Handles, recorded as their workflow ids and rebuilt on the client's connection.
 pub(crate) struct AsHandles(pub(crate) Arc<DbConnection>);
 
-impl<R, E> StepCodec<Vec<WorkflowHandle<R, E>>> for AsHandles {
+impl<R, E> AnswerCodec<Vec<WorkflowHandle<R, E>>> for AsHandles {
     type Out = Vec<WorkflowHandle<R, E>>;
 
     fn encode<'a>(
