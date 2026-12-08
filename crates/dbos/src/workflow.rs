@@ -870,16 +870,12 @@ pub(crate) enum Submitted {
 /// [`insert_enqueued`], behind [`Client::enqueue_with`](crate::Client::enqueue_with) — which
 /// differ in what they do with the answer and not in how they get it: [`create`] has a parent's
 /// launch to record and may have a body to spawn, a client has neither.
-///
-/// `creator_xid` is the creator token every attempt presents, or `None` for one the system
-/// database draws per call.
 pub(crate) async fn init_or_join(
     db_conn: &DbConnection,
     new: &NewWorkflow<'_>,
     policy: DuplicationPolicy,
     reuse_policy: WorkflowIdReusePolicy,
     caller: Option<InitWorkflowCaller<'_>>,
-    creator_xid: Option<&str>,
 ) -> Result<Submitted> {
     // **Set here, from the policy, whatever the caller passed**, because this loop is what
     // answers a deduplication refusal by joining the key's holder. Under `ReturnExisting` the
@@ -891,21 +887,11 @@ pub(crate) async fn init_or_join(
         ..caller
     });
     loop {
-        let initialized = match creator_xid {
-            Some(creator_xid) => {
-                db_conn
-                    .sysdb()
-                    .init_workflow_as(new, caller, reuse_policy, creator_xid)
-                    .await
-            }
-            None => {
-                db_conn
-                    .sysdb()
-                    .init_workflow(new, caller, reuse_policy)
-                    .await
-            }
-        };
-        match initialized {
+        match db_conn
+            .sysdb()
+            .init_workflow(new, caller, reuse_policy)
+            .await
+        {
             Ok(initialized) => return Ok(Submitted::Created(initialized)),
             // **A key another workflow holds, and a caller who asked to join it.** The insert lost
             // on the partial unique index over `(queue_name, deduplication_id)`; the holder's id is
@@ -941,15 +927,14 @@ pub(crate) async fn init_or_join(
     }
 }
 
-/// Inserts a client's enqueued row under `creator_xid`, and returns the id of the workflow it holds.
+/// Inserts a client's enqueued row, and returns the id of the workflow it holds.
 pub(crate) async fn insert_enqueued(
     db_conn: &DbConnection,
     new: &NewWorkflow<'_>,
     policy: DuplicationPolicy,
     reuse_policy: WorkflowIdReusePolicy,
-    creator_xid: &str,
 ) -> Result<String> {
-    match init_or_join(db_conn, new, policy, reuse_policy, None, Some(creator_xid)).await? {
+    match init_or_join(db_conn, new, policy, reuse_policy, None).await? {
         Submitted::Created(_) => Ok(new.workflow_id.to_owned()),
         Submitted::Joined(holder) => Ok(holder),
     }
@@ -1591,7 +1576,6 @@ pub(crate) async fn create<R, E>(
             // `init_or_join` sets it from `duplication_policy`: it is what joins.
             deduplication_joins: Default::default(),
         }),
-        None,
     )
     .await
     {
@@ -2486,13 +2470,19 @@ mod tests {
             ..new_workflow("retried-child", Some(&queue))
         };
         let insert = |creator_xid: &'static str| {
-            insert_enqueued(
-                db_conn,
-                &new,
-                DuplicationPolicy::Reject,
-                WorkflowIdReusePolicy::Reject,
-                creator_xid,
-            )
+            let new = NewWorkflow {
+                creator_xid: Some(creator_xid),
+                ..new.clone()
+            };
+            async move {
+                insert_enqueued(
+                    db_conn,
+                    &new,
+                    DuplicationPolicy::Reject,
+                    WorkflowIdReusePolicy::Reject,
+                )
+                .await
+            }
         };
         assert_eq!(insert("token").await.unwrap(), "retried-child");
         assert_eq!(insert("token").await.unwrap(), "retried-child");

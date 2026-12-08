@@ -1342,7 +1342,6 @@ impl DbConnection {
             DuplicationPolicy::Reject,
             WorkflowIdReusePolicy::ReturnExisting,
             None,
-            None,
         )
         .await?;
         tracing::debug!(

@@ -915,6 +915,10 @@ pub struct NewWorkflow<'a> {
     /// [`InitWorkflowCaller`] instead, and the two must agree where both are given.
     pub parent_workflow_id: Option<&'a str>,
 
+    /// The creator token this start presents; `None` generates one per call. Two starts under
+    /// one token are one attempt, and the second recognises the first's row as its own.
+    pub creator_xid: Option<&'a str>,
+
     /// The application this workflow belongs to; `None` means the writing handle's own.
     ///
     /// On the input rather than taken from the handle for the same reason
@@ -987,6 +991,7 @@ impl<'a> NewWorkflow<'a> {
             ("queue_partition_key", &self.queue_partition_key),
             ("schedule_name", &self.schedule_name),
             ("parent_workflow_id", &self.parent_workflow_id),
+            ("creator_xid", &self.creator_xid),
             ("input", &self.input),
             ("serialization", &self.serialization),
             ("application_version", &self.application_version),

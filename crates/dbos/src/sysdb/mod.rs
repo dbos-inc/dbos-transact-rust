@@ -136,8 +136,9 @@ pub trait SystemDatabase: Send + Sync {
     /// legitimate. A [debounced](types::NewWorkflow::is_debounced) row is never joined: one already
     /// under its id is [`Error::ConflictingWorkflow`].
     ///
-    /// **Two tokens.** Each call generates a creator token, once, before any retry the
-    /// implementation makes, and a new row records it as `creator_xid`. The caller should run the
+    /// **Two tokens.** Each call presents a creator token, the workflow's
+    /// [`creator_xid`](types::NewWorkflow::creator_xid) or one generated once, before any retry
+    /// the implementation makes, and a new row records it as `creator_xid`. The caller should run the
     /// workflow only if the row holds its token, which is what
     /// [`should_execute`](types::WorkflowInitResult::should_execute) reports: a retry after a lost
     /// commit acknowledgement still recognises its own insert, and any other caller joins. A row
@@ -184,24 +185,6 @@ pub trait SystemDatabase: Send + Sync {
         workflow: &NewWorkflow,
         caller: Option<InitWorkflowCaller<'_>>,
         reuse_policy: WorkflowIdReusePolicy,
-    ) -> Result<WorkflowInitResult, Error> {
-        // The creator token is per logical attempt, not per statement, so it is generated here,
-        // outside any retry. If a commit acknowledgement is lost, the retry must present the same
-        // token or it will fail to recognise its own insert and conclude someone else created the
-        // row, which would report `should_execute: false` for a workflow this caller does in fact
-        // own.
-        let creator_xid = uuid::Uuid::new_v4().to_string();
-        self.init_workflow_as(workflow, caller, reuse_policy, &creator_xid)
-            .await
-    }
-
-    /// [`init_workflow`](Self::init_workflow) with the creator token `creator_xid`.
-    async fn init_workflow_as(
-        &self,
-        workflow: &NewWorkflow,
-        caller: Option<InitWorkflowCaller<'_>>,
-        reuse_policy: WorkflowIdReusePolicy,
-        creator_xid: &str,
     ) -> Result<WorkflowInitResult, Error>;
 
     /// Inserts a batch of `ENQUEUED` workflows in one transaction, skipping every id that already
