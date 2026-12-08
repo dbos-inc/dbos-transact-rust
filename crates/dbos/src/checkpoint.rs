@@ -534,10 +534,7 @@ pub(crate) fn revive<E: DurableError>(
 /// encoding refuses is recorded as [`EncodedError::refused`] records it, and the body is then handed
 /// what a replay will read back from that, not the error it could not record: a body that handles
 /// the error and carries on has to take the same branch on every execution.
-///
-/// Also how a stream read records the failures that are its answer, a stream read being a step of
-/// its own whose replay revives what it recorded as a step's is revived.
-pub(crate) fn encode_step_error<E: DurableError>(
+fn encode_step_error<E: DurableError>(
     error: Error<E>,
     encoding: &PayloadEncoding,
     configured: &Serializer,
@@ -1060,6 +1057,11 @@ impl StepPlacement {
                 self.write(recorder, name, outcome, tag, started_at)
                     .await
                     .map_err(Error::lift)?;
+                tracing::debug!(
+                    step_id = ?self.step_id(),
+                    step_name = name,
+                    "the step ran; its output is recorded"
+                );
                 None
             }
             Err(refused) => Some(refused),
@@ -1097,7 +1099,14 @@ impl StepPlacement {
             .write(recorder, name, outcome, Some(encoding.name()), started_at)
             .await
         {
-            Ok(()) => answer,
+            Ok(()) => {
+                tracing::debug!(
+                    step_id = ?self.step_id(),
+                    step_name = name,
+                    "the step failed; its error is recorded"
+                );
+                answer
+            }
             Err(unrecorded) => unrecorded.lift(),
         }
     }
