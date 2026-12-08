@@ -523,7 +523,8 @@ pub trait SystemDatabase: Send + Sync {
     /// Cancels up to `limit` active workflows whose deadline has passed, oldest deadline first,
     /// returning the ids it cancelled.
     ///
-    /// The workflow-timeout sweep, which every executor of an application runs. It matches on each
+    /// The workflow-timeout sweep, one of the background jobs, which one executor of each
+    /// application version runs for all of them. It matches on each
     /// row's own deadline, whoever owns the row and whichever active status it is in, so a
     /// workflow nobody is running still times out: an `ENQUEUED` or `DELAYED` one no worker has
     /// claimed, a `SUSPENDED` one another executor suspended, or a `PENDING` one whose executor

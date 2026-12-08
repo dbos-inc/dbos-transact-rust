@@ -403,8 +403,10 @@ impl Executor {
     /// Called after [`stop`](Self::stop), once no workflow is running.
     ///
     /// **The monitors outlive the drain** because a workflow still running may be waiting on the
-    /// timeout sweep to record that its deadline has passed. **The system database closes last**,
-    /// so everything before it could still checkpoint.
+    /// timeout sweep to record that its deadline has passed, and because a draining holder of the
+    /// background-jobs lock is still the process its peers wait on to sweep. Aborting them drops
+    /// the lock, so a peer takes over. **The system database closes last**, so everything before it
+    /// could still checkpoint.
     ///
     /// The Conductor client stops between the two: after the drain, so Conductor sees the executor
     /// alive while it runs workflows, and before the pool it reads through.
@@ -664,8 +666,8 @@ impl DBOS {
     ///    meanwhile. Which ones are still running is logged once a second.
     /// 3. **Whatever is still running at the deadline is cancelled**, and logged by id. Its row is
     ///    left `PENDING`, so it is recovered from its last checkpoint rather than marked failed.
-    /// 4. The workflow-timeout sweep stops, after the wait, since a workflow still running may be
-    ///    waiting on it.
+    /// 4. The background jobs stop, after the wait: a workflow still running may be waiting on the
+    ///    timeout sweep.
     /// 5. The Conductor client stops, if there is one.
     /// 6. The system database closes last, so a workflow finishing during the wait can still
     ///    checkpoint.

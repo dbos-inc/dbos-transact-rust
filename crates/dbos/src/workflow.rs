@@ -191,8 +191,9 @@ pub(crate) enum Role {
     Producer,
     /// Runs a workflow, or a child's start on its parent's behalf. What shutdown drains.
     Workflow,
-    /// Watches workflows: the timeout sweep. Stopped after the drain, because a workflow still
-    /// running may be waiting on it to record its timeout.
+    /// Works for the whole application rather than for this process: the background jobs.
+    /// Stopped after the drain, because a workflow still running may be waiting on the timeout
+    /// sweep to record its timeout.
     Monitor,
 }
 
@@ -297,10 +298,10 @@ pub struct RunOptions<'a> {
     /// **Durable, and unlike a step timeout it cancels rather than fails.** The budget becomes a
     /// wall-clock deadline stored on the row, so it survives a crash: a workflow recovered with
     /// two minutes left has two minutes, not the whole budget again. On expiry the row goes
-    /// `CANCELLED` and callers awaiting it get [`Error::WorkflowCancelled`]. Every executor of the
-    /// application sweeps for expired deadlines, so the row is cancelled whether or not anything is
-    /// running it: a queued workflow nobody has dequeued, or one whose executor died, times out
-    /// too.
+    /// `CANCELLED` and callers awaiting it get [`Error::WorkflowCancelled`]. One executor of each
+    /// running version of the application sweeps for expired deadlines, whoever owns the row, so it
+    /// is cancelled whether or not anything is running it: a queued workflow nobody has dequeued,
+    /// or one whose executor died, times out too.
     ///
     /// A step's [`timeout`](crate::StepOptions::timeout) bounds one attempt and is recorded as a
     /// step failure; this bounds everything and is not the workflow's *outcome* at all — a
@@ -441,7 +442,7 @@ pub struct QueueRequest<'a> {
     pub partition_key: Option<&'a str>,
     /// How long to hold the workflow before it may be dequeued at all.
     ///
-    /// The row goes in `DELAYED` rather than `ENQUEUED` and the supervisor moves it across when
+    /// The row goes in `DELAYED` rather than `ENQUEUED` and the background jobs move it across when
     /// the delay expires — [`NewWorkflow::initial_status`](crate::sysdb::types::NewWorkflow::initial_status)
     /// derives that from this field's presence.
     ///
