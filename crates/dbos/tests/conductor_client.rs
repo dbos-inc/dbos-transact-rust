@@ -42,6 +42,8 @@ struct Script {
     /// The connection check fails with this.
     refuse_check: Mutex<Option<Error>>,
     stopped: AtomicBool,
+    /// Set when core drops the connection.
+    dropped: AtomicBool,
 }
 
 impl Script {
@@ -68,6 +70,12 @@ impl Script {
 }
 
 struct Fake(Arc<Script>);
+
+impl Drop for Fake {
+    fn drop(&mut self) {
+        self.0.dropped.store(true, Ordering::SeqCst);
+    }
+}
 
 #[async_trait]
 impl ConductorClient for Fake {
@@ -342,10 +350,12 @@ fn refused_as(result: dbos::Result<impl std::fmt::Debug>) -> String {
 }
 
 #[tokio::test]
-async fn connect_hands_the_crate_the_key_url_and_application_and_close_stops_it() {
+async fn connect_hands_the_crate_the_trimmed_key_url_and_application_and_close_stops_it() {
     let script = Arc::new(Script::default());
     let options = Arc::new(Mutex::new(None));
     let client = Client::connect(ClientConfig {
+        conductor_key: Some(" \ttest-key \n".to_owned()),
+        conductor_url: Some(" ws://conductor.test/conductor/v1alpha1\n".to_owned()),
         enterprise: Some(Enterprise::new(Provider {
             script: Arc::clone(&script),
             options: Arc::clone(&options),
@@ -361,6 +371,29 @@ async fn connect_hands_the_crate_the_key_url_and_application_and_close_stops_it(
     assert_eq!(client.app_name(), Some(APP));
     client.close().await;
     assert!(script.stopped.load(Ordering::SeqCst));
+}
+
+#[tokio::test]
+async fn the_connection_is_dropped_with_the_client_and_the_last_handle_made_from_it() {
+    bounded(async {
+        let (client, script) = connected().await;
+        script
+            .listings
+            .lock()
+            .unwrap()
+            .push_back(vec![row("wf", WorkflowStatus::Pending)]);
+        let handle: WorkflowHandle<String> = client.retrieve_workflow("wf");
+        drop(client);
+        assert!(
+            !script.dropped.load(Ordering::SeqCst),
+            "dropped while a handle holds it"
+        );
+        assert_eq!(handle.status().await.unwrap(), WorkflowStatus::Pending);
+        assert_eq!(script.calls().len(), 1);
+        drop(handle);
+        assert!(script.dropped.load(Ordering::SeqCst), "left behind");
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -405,6 +438,8 @@ async fn what_the_mode_cannot_serve_is_refused_before_anything_is_sent() {
         let mut stream = client.read_stream::<String>("wf", "key", ReadStreamOptions::default());
         let mut stream_from =
             client.read_stream_from::<String>("wf", "key", 1, ReadStreamOptions::default());
+        // A refusal dropped before it is awaited leaves the reader to refuse again.
+        drop(stream.next());
         let refusals = [
             (
                 "list_workflows (class_names)",
@@ -568,7 +603,7 @@ async fn what_the_mode_cannot_serve_is_refused_before_anything_is_sent() {
         for (expected, refused) in &refusals {
             assert_eq!(refused, expected);
         }
-        // A refused read ends its reader.
+        // A delivered refusal ends its reader.
         assert_eq!(stream.next().await.unwrap(), None);
         assert_eq!(script.calls(), Vec::<Value>::new(), "something was sent");
     })
@@ -1301,7 +1336,7 @@ async fn a_result_awaited_in_a_workflow_body_is_its_step_and_a_replay_polls_noth
 }
 
 #[tokio::test]
-async fn a_stream_read_refused_in_a_workflow_body_is_its_step_s_error() {
+async fn in_a_workflow_body_a_refused_value_read_is_its_step_s_error_and_a_reader_takes_no_step() {
     bounded(async {
         let db = test_database().await;
         let (client, script) = connected().await;
@@ -1327,7 +1362,11 @@ async fn a_stream_read_refused_in_a_workflow_body_is_its_step_s_error() {
                         let mut stream_from =
                             client.read_stream_from::<String>("wf", "k", 1, options());
                         let from = stream_from.next().await;
-                        Ok::<_, Error>((text(value), text(first), after, text(from)))
+                        let last = client
+                            .read_stream_value::<String>("wf", "k", 1, options())
+                            .await
+                            .map(Some);
+                        Ok::<_, Error>((text(value), text(first), after, text(from), text(last)))
                     }
                 }
             })
@@ -1343,21 +1382,23 @@ async fn a_stream_read_refused_in_a_workflow_body_is_its_step_s_error() {
             refused("read_stream"),
             None,
             refused("read_stream_from"),
+            refused("read_stream_value"),
         );
         assert_eq!(reader.run_with((), run(parent)).await.unwrap(), expected);
         let steps = dbos.list_workflow_steps(parent).await.unwrap();
+        // The readers took no step id between the two value reads.
         assert_eq!(
             steps
                 .iter()
-                .map(|step| (step.step_name.as_str(), step.error.is_some()))
+                .map(|step| (step.step_id, step.step_name.as_str(), step.error.is_some()))
                 .collect::<Vec<_>>(),
             [
-                ("DBOSClient.readStreamOffset", true),
-                ("DBOSClient.readStream", true),
-                ("DBOSClient.readStream", true),
+                (0, "DBOSClient.readStreamOffset", true),
+                (1, "DBOSClient.readStreamOffset", true),
             ]
         );
-        let replayed: (String, String, Option<String>, String) = replay(&dbos, parent, 3).await;
+        let replayed: (String, String, Option<String>, String, String) =
+            replay(&dbos, parent, 2).await;
         assert_eq!(replayed, expected);
         assert_eq!(script.calls(), Vec::<Value>::new(), "something was sent");
         dbos.shutdown().await;

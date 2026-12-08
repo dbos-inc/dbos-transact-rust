@@ -577,9 +577,14 @@ where
     pub fn next(&mut self) -> PendingStep<'_, Option<T>, E> {
         let name = self.name;
         if matches!(self.source, Ok(Source::Conductor)) && !self.ended {
-            // Refused once, as the step's error from a workflow body, and the reader ends.
-            self.ended = true;
-            return not_through_conductor(name, self.operation, Ok(())).lift();
+            // Refused with no step, and the reader ends once the refusal is delivered.
+            let operation = self.operation;
+            return PendingStep::unplaced(name, async move {
+                self.ended = true;
+                Err(Error::NotSupportedThroughConductor {
+                    operation: operation.into(),
+                })
+            });
         }
         let Some(built) = self.place() else {
             return PendingStep::settled(name, || Ok(None));
@@ -876,7 +881,8 @@ impl ReadOf {
 enum Source {
     /// A connection to the system database, an application's or a client's.
     Database(Arc<DbConnection>),
-    /// A client connected through Conductor, which refuses each read.
+    /// A client connected through Conductor, which reads no stream: a reader's `next` refuses with
+    /// no step until a refusal is delivered, and a single-value read records its refusal.
     Conductor,
 }
 
@@ -897,6 +903,7 @@ fn place(source: Source, operation: &'static str) -> Built<Arc<DbConnection>> {
             let placement = StepPlacement::through(&db_conn, operation)?;
             Ok((db_conn, placement))
         }
+        // Not reached: `next` and `read_value` answer this source before placing a read.
         Source::Conductor => Err(Error::NotSupportedThroughConductor {
             operation: operation.into(),
         }),
