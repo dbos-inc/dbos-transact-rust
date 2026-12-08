@@ -654,8 +654,8 @@ where
 /// [`EnqueueOptions`] would to an enqueue, and leave out what a debounce sets itself — see
 /// [`Debouncer`](Debouncer#what-a-debouncer-sets).
 ///
-/// **Not durable from inside a workflow body**, as a client's enqueue is not: a client is a
-/// connection, not an execution, so a replayed body debounces again.
+/// **Not a step from inside a workflow body**, unlike a client's enqueue: a debounce is recorded
+/// nowhere, takes no step id, and a replayed body debounces again.
 #[derive(Debug, Clone)]
 pub struct DebouncerClient<'a> {
     /// The client to debounce through.

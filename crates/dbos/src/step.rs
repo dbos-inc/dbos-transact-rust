@@ -372,9 +372,9 @@ where
     // the placement rather than the ambient context, so nothing here needs to own one.
     let (ctx, step_id) = match Ctx::with_current(|here| placement.check_here(name, here))? {
         StepDurability::Recorded { ctx, step_id } => (ctx, step_id),
-        // Outside a workflow, inside another step's body, or on a client's connection. The step
-        // claimed no id in any of them, so there is nothing to check against and nothing to
-        // record; `built` names which, rather than this deciding again.
+        // Outside a workflow, or inside another step's body. The step claimed no id in either, so
+        // there is nothing to check against and nothing to record; `built` names which, rather
+        // than this deciding again.
         StepDurability::Plain => {
             tracing::debug!(
                 step_name = name,
