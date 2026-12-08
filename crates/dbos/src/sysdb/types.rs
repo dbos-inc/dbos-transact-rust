@@ -909,6 +909,12 @@ pub struct NewWorkflow<'a> {
     /// The executor claiming this workflow.
     pub executor_id: Option<&'a str>,
 
+    /// The workflow this one is a child of, stored on the row with no step of the parent recorded
+    /// here: for a parent whose own record of the start lives in another database. A start that
+    /// records the parent's step here names the parent in its
+    /// [`InitWorkflowCaller`] instead, and the two must agree where both are given.
+    pub parent_workflow_id: Option<&'a str>,
+
     /// The application this workflow belongs to; `None` means the writing handle's own.
     ///
     /// On the input rather than taken from the handle for the same reason
@@ -980,6 +986,7 @@ impl<'a> NewWorkflow<'a> {
             ("deduplication_id", &self.deduplication_id),
             ("queue_partition_key", &self.queue_partition_key),
             ("schedule_name", &self.schedule_name),
+            ("parent_workflow_id", &self.parent_workflow_id),
             ("input", &self.input),
             ("serialization", &self.serialization),
             ("application_version", &self.application_version),

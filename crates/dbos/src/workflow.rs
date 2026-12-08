@@ -867,15 +867,19 @@ pub(crate) enum Submitted {
 ///
 /// Shared by everything that creates workflows — [`create`], behind [`WorkflowRef::start_with`],
 /// [`DBOS::enqueue_with`](crate::DBOS::enqueue_with) and a [`Debouncer`](crate::Debouncer), and
-/// [`Client::enqueue_with`](crate::Client::enqueue_with) — which differ in what they do with the
-/// answer and not in how they get it: [`create`] has a parent's launch to record and may have a
-/// body to spawn, a client has neither.
+/// [`insert_enqueued`], behind [`Client::enqueue_with`](crate::Client::enqueue_with) — which
+/// differ in what they do with the answer and not in how they get it: [`create`] has a parent's
+/// launch to record and may have a body to spawn, a client has neither.
+///
+/// `creator_xid` is the creator token every attempt presents, or `None` for one the system
+/// database draws per call.
 pub(crate) async fn init_or_join(
     db_conn: &DbConnection,
     new: &NewWorkflow<'_>,
     policy: DuplicationPolicy,
     reuse_policy: WorkflowIdReusePolicy,
     caller: Option<InitWorkflowCaller<'_>>,
+    creator_xid: Option<&str>,
 ) -> Result<Submitted> {
     // **Set here, from the policy, whatever the caller passed**, because this loop is what
     // answers a deduplication refusal by joining the key's holder. Under `ReturnExisting` the
@@ -887,11 +891,21 @@ pub(crate) async fn init_or_join(
         ..caller
     });
     loop {
-        match db_conn
-            .sysdb()
-            .init_workflow(new, caller, reuse_policy)
-            .await
-        {
+        let initialized = match creator_xid {
+            Some(creator_xid) => {
+                db_conn
+                    .sysdb()
+                    .init_workflow_as(new, caller, reuse_policy, creator_xid)
+                    .await
+            }
+            None => {
+                db_conn
+                    .sysdb()
+                    .init_workflow(new, caller, reuse_policy)
+                    .await
+            }
+        };
+        match initialized {
             Ok(initialized) => return Ok(Submitted::Created(initialized)),
             // **A key another workflow holds, and a caller who asked to join it.** The insert lost
             // on the partial unique index over `(queue_name, deduplication_id)`; the holder's id is
@@ -924,6 +938,20 @@ pub(crate) async fn init_or_join(
             }
             Err(error) => return Err(Error::from_sysdb(error)),
         }
+    }
+}
+
+/// Inserts a client's enqueued row under `creator_xid`, and returns the id of the workflow it holds.
+pub(crate) async fn insert_enqueued(
+    db_conn: &DbConnection,
+    new: &NewWorkflow<'_>,
+    policy: DuplicationPolicy,
+    reuse_policy: WorkflowIdReusePolicy,
+    creator_xid: &str,
+) -> Result<String> {
+    match init_or_join(db_conn, new, policy, reuse_policy, None, Some(creator_xid)).await? {
+        Submitted::Created(_) => Ok(new.workflow_id.to_owned()),
+        Submitted::Joined(holder) => Ok(holder),
     }
 }
 
@@ -1563,6 +1591,7 @@ pub(crate) async fn create<R, E>(
             // `init_or_join` sets it from `duplication_policy`: it is what joins.
             deduplication_joins: Default::default(),
         }),
+        None,
     )
     .await
     {
@@ -2439,6 +2468,53 @@ mod tests {
 
     use super::*;
     use crate::log_capture::Capture;
+
+    /// An enqueue whose insert committed and is made again under the same creator token
+    /// recognizes its own row, under the reuse policy that refuses every other caller; another
+    /// token is refused. The parent named on the row is stored with no step of it recorded.
+    #[tokio::test]
+    async fn an_enqueue_retried_under_its_creator_token_recognizes_its_row() {
+        let db = dbos_test_support::test_database().await;
+        let client = crate::Client::connect(crate::ClientConfig::new(db.url()))
+            .await
+            .expect("connect failed");
+        let db_conn = client.db_connection();
+        let queue = QueueRequest::new("retried-enqueue");
+        let new = NewWorkflow {
+            name: Some("retried"),
+            parent_workflow_id: Some("some-parent"),
+            ..new_workflow("retried-child", Some(&queue))
+        };
+        let insert = |creator_xid: &'static str| {
+            insert_enqueued(
+                db_conn,
+                &new,
+                DuplicationPolicy::Reject,
+                WorkflowIdReusePolicy::Reject,
+                creator_xid,
+            )
+        };
+        assert_eq!(insert("token").await.unwrap(), "retried-child");
+        assert_eq!(insert("token").await.unwrap(), "retried-child");
+        let refused = insert("another-token").await;
+        assert!(
+            matches!(
+                refused,
+                Err(Error::SystemDatabase(
+                    crate::sysdb::Error::WorkflowIdInUse { .. }
+                ))
+            ),
+            "{refused:?}"
+        );
+        let row = db_conn
+            .sysdb()
+            .get_workflow("retried-child")
+            .await
+            .unwrap()
+            .expect("the row is missing");
+        assert_eq!(row.parent_workflow_id.as_deref(), Some("some-parent"));
+        client.close().await;
+    }
 
     /// A delay or a timeout the row cannot hold is refused with the start's other argument
     /// checks, which run before the start takes a step id.

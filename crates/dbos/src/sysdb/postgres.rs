@@ -2386,6 +2386,7 @@ fn refuse_unbatchable(workflow: &NewWorkflow<'_>) -> Result<(), Error> {
     }
     for (field, set) in [
         ("deduplication_id", workflow.deduplication_id.is_some()),
+        ("parent_workflow_id", workflow.parent_workflow_id.is_some()),
         ("is_debounced", workflow.is_debounced),
         ("debounce_timeout", workflow.debounce_timeout.is_some()),
     ] {
@@ -3954,11 +3955,7 @@ impl PostgresSystemDatabase {
         Ok(!recorded)
     }
 
-    /// [`init_workflow`](SystemDatabase::init_workflow), presenting `creator_xid` as the call's
-    /// creator token.
-    ///
-    /// Two calls with one token are one logical attempt whose first commit's acknowledgement was
-    /// lost, which is how a test stages that retry without losing an acknowledgement.
+    /// The insert behind [`init_workflow_as`](SystemDatabase::init_workflow_as).
     ///
     /// **A failed start is the start's answer**, and recorded at the parent's step so a replay gets
     /// it too, when [`InitWorkflowCaller::records`] says so and the failure is the start's own
@@ -3967,7 +3964,7 @@ impl PostgresSystemDatabase {
     /// the commit. A failure of those has no checkpoint to record, and is returned as it is. An
     /// argument refused before the transaction opens is not recorded either, since a replay
     /// refuses it the same.
-    async fn init_workflow_as(
+    async fn insert_workflow(
         &self,
         workflow: &NewWorkflow<'_>,
         caller: Option<InitWorkflowCaller<'_>>,
@@ -3975,6 +3972,18 @@ impl PostgresSystemDatabase {
         creator_xid: &str,
     ) -> Result<WorkflowInitResult, Error> {
         workflow.validate()?;
+        if let Some(caller) = caller
+            && let Some(parent) = workflow.parent_workflow_id
+            && parent != caller.parent_workflow_id
+        {
+            return Err(Error::InvalidInput {
+                field: "parent_workflow_id".into(),
+                detail: format!(
+                    "names {parent}, but the start is recorded as a step of {}",
+                    caller.parent_workflow_id
+                ),
+            });
+        }
         let workflow_table = &self.tables.workflow_status;
         // Derived, never supplied: a caller cannot enqueue a workflow and label it SUCCESS.
         let initial_status = workflow.initial_status();
@@ -4127,7 +4136,11 @@ impl PostgresSystemDatabase {
             .bind(workflow.deadline.map(Timestamp::as_epoch_ms))
             // The child's own back-pointer, from the caller that is also recording the start:
             // one value, both rows, no way for them to name different parents.
-            .bind(caller.map(|caller| caller.parent_workflow_id))
+            .bind(
+                caller
+                    .map(|caller| caller.parent_workflow_id)
+                    .or(workflow.parent_workflow_id),
+            )
             .bind(creator_xid)
             .bind(workflow.serialization)
             .bind(workflow.attributes)
@@ -4613,19 +4626,14 @@ impl PostgresSystemDatabase {
 
 #[async_trait]
 impl SystemDatabase for PostgresSystemDatabase {
-    async fn init_workflow(
+    async fn init_workflow_as(
         &self,
         workflow: &NewWorkflow,
         caller: Option<InitWorkflowCaller<'_>>,
         reuse_policy: WorkflowIdReusePolicy,
+        creator_xid: &str,
     ) -> Result<WorkflowInitResult, Error> {
-        // The creator token is per logical attempt, not per statement, so it is generated here,
-        // outside the retry. If a commit acknowledgement is lost, the retry must present the same
-        // token or it will fail to recognise its own insert and conclude someone else created the
-        // row, which would report `should_execute: false` for a workflow this caller does in fact
-        // own.
-        let creator_xid = uuid::Uuid::new_v4().to_string();
-        self.init_workflow_as(workflow, caller, reuse_policy, &creator_xid)
+        self.insert_workflow(workflow, caller, reuse_policy, creator_xid)
             .await
     }
 

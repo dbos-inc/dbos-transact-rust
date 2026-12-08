@@ -6,9 +6,11 @@
 //! executor registered that name and next polls the queue.
 //!
 //! Both surfaces offer it, with the same [`EnqueueOptions`]. [`Client::enqueue`] is a
-//! connection's: it records against no parent, so a replayed workflow body that calls it enqueues
-//! again. [`DBOS::enqueue`] is an application's: from inside a workflow the enqueued workflow is
-//! its child, recorded at the parent's step, and a replay hands back the same handle.
+//! connection's: from a workflow body the enqueued workflow is a child of the calling workflow,
+//! recorded at the parent's step in the parent's own database as a `DBOSClient.enqueue` step, and
+//! a replay hands back the same handle. [`DBOS::enqueue`] is an application's: from inside a
+//! workflow the enqueued workflow is its child, recorded at the parent's step, and a replay hands
+//! back the same handle.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -16,7 +18,9 @@ use std::time::Duration;
 use serde::Serialize;
 use tracing::Instrument;
 
-use crate::checkpoint::{PendingStep, StepPlacement};
+use crate::checkpoint::{PendingStep, StepPlacement, revive};
+use crate::client_step::{names, record_error};
+use crate::db_connection::DbConnection;
 use crate::error::{Error, Result};
 use crate::handle::WorkflowHandle;
 use crate::identity::refuse_app_name;
@@ -26,7 +30,7 @@ use crate::serialization::{
 use crate::sysdb::types::{NewWorkflow, Timestamp, WorkflowIdReusePolicy};
 use crate::workflow::{
     Debounced, DuplicationPolicy, ENQUEUE_OPERATION, OwnedQueueRequest, OwnedStart, PendingStart,
-    QueueRequest, Role, Submitted, TargetVersion, Timeout, create, encode_attributes, init_or_join,
+    QueueRequest, Role, TargetVersion, Timeout, create, encode_attributes, insert_enqueued,
     new_workflow, placed_workflow_id, refused_start, spawn_tracked, validate_start,
 };
 use crate::{Client, DBOS, Executor, QualifiedWorkflowName};
@@ -270,22 +274,24 @@ impl Client {
     /// mismatch surfaces when the result is decoded. That is the price of naming code this process
     /// does not have.
     ///
-    /// **Called from inside a workflow body this is not a checkpoint**, unlike
-    /// [`DBOS::enqueue`], which records the launch against the parent and re-derives the same
-    /// child on a replay. A client knows nothing of the ambient workflow (it is a connection, not
-    /// an execution), so a replayed body enqueues again. Reach for [`DBOS::enqueue`] when the
-    /// caller is a workflow, and for this when it is not.
-    pub async fn enqueue<P, R, E>(
+    /// **Called from a workflow body, the enqueue is a step of that workflow**, recorded as
+    /// `DBOSClient.enqueue`, and the enqueued workflow is its child: its id is
+    /// `{application}:{parent_id}-{step_id}`, after the application running the calling workflow,
+    /// unless [`workflow_id`](EnqueueOptions::workflow_id) names one, its row names the parent, and
+    /// a replay hands back a handle to the same workflow without enqueueing again. Inside a step,
+    /// and outside a workflow, it is a plain enqueue.
+    pub fn enqueue<'a, P, R, E>(
         &self,
         workflow: impl Into<QualifiedWorkflowName>,
-        queue: &str,
+        queue: &'a str,
         input: P,
-    ) -> Result<WorkflowHandle<R, E>>
+    ) -> PendingStep<'a, WorkflowHandle<R, E>>
     where
         P: Serialize,
+        R: 'a,
+        E: 'a,
     {
         self.enqueue_with(workflow, input, EnqueueOptions::new(queue))
-            .await
     }
 
     /// [`enqueue`](Self::enqueue), with something to say about how.
@@ -300,33 +306,39 @@ impl Client {
     /// [`SerializationFormat::Default`](crate::SerializationFormat::Default) is this client's
     /// [`serializer`](crate::ClientConfig::serializer) here. A callee that takes named arguments
     /// needs [`enqueue_portable`](Self::enqueue_portable).
-    pub async fn enqueue_with<P, R, E>(
+    pub fn enqueue_with<'a, P, R, E>(
         &self,
         workflow: impl Into<QualifiedWorkflowName>,
         input: P,
-        options: EnqueueOptions<'_>,
-    ) -> Result<WorkflowHandle<R, E>>
+        options: EnqueueOptions<'a>,
+    ) -> PendingStep<'a, WorkflowHandle<R, E>>
     where
         P: Serialize,
+        R: 'a,
+        E: 'a,
     {
         let workflow = workflow.into();
         // Refused before the input is encoded, as before anything is written: an enqueue no queue
         // could honour should not spend the encoding either.
-        options.validate(&workflow)?;
-        let encoding = PayloadEncoding::resolve(
-            options.serialization,
-            self.db_connection().serializer().encoding(),
-        );
-        let input = encode_input(&input, &encoding)?;
-        self.enqueue_encoded(&workflow, &input, encoding, options, None)
-            .await
+        let input = options.validate(&workflow).and_then(|()| {
+            let encoding = PayloadEncoding::resolve(
+                options.serialization,
+                self.db_connection().serializer().encoding(),
+            );
+            Ok(EncodedInput {
+                input: encode_input(&input, &encoding)?,
+                encoding,
+            })
+        });
+        self.enqueue_step(names::ENQUEUE, workflow, input, options)
     }
 
     /// Enqueues a workflow with its arguments as written: the portable envelope, as given.
     ///
     /// For a workflow in another language that takes arguments by name, which no Rust value is
     /// written as: [`enqueue_with`](Self::enqueue_with) writes a tuple's elements by position.
-    /// Always portable, whatever [`EnqueueOptions::serialization`] says.
+    /// Always portable, whatever [`EnqueueOptions::serialization`] says. From a workflow body it is
+    /// a step, recorded as `DBOSClient.enqueuePortable`, as [`enqueue`](Self::enqueue) is.
     ///
     /// ```no_run
     /// # async fn f(client: &dbos::Client) -> dbos::Result<()> {
@@ -340,26 +352,118 @@ impl Client {
     ///     .await?;
     /// # Ok(()) }
     /// ```
-    pub async fn enqueue_portable<R, E>(
+    pub fn enqueue_portable<'a, R, E>(
         &self,
         workflow: impl Into<QualifiedWorkflowName>,
         args: PortableWorkflowArgs,
-        options: EnqueueOptions<'_>,
-    ) -> Result<WorkflowHandle<R, E>> {
+        options: EnqueueOptions<'a>,
+    ) -> PendingStep<'a, WorkflowHandle<R, E>>
+    where
+        R: 'a,
+        E: 'a,
+    {
         let workflow = workflow.into();
-        options.validate(&workflow)?;
-        let input = encode(&args, &PayloadEncoding::Portable, "argument")?;
-        self.enqueue_encoded(&workflow, &input, PayloadEncoding::Portable, options, None)
-            .await
+        let input = options.validate(&workflow).and_then(|()| {
+            Ok(EncodedInput {
+                input: encode(&args, &PayloadEncoding::Portable, "argument")?,
+                encoding: PayloadEncoding::Portable,
+            })
+        });
+        self.enqueue_step(names::ENQUEUE_PORTABLE, workflow, input, options)
     }
 
-    /// The enqueue both public forms share, from an input already encoded in `encoding`.
+    /// The enqueue both public forms share, as a step named `name` where the caller is a workflow
+    /// body. Everything that can be refused is refused before the step id is taken.
+    fn enqueue_step<'a, R, E>(
+        &self,
+        name: &'static str,
+        workflow: QualifiedWorkflowName,
+        input: Result<EncodedInput>,
+        options: EnqueueOptions<'a>,
+    ) -> PendingStep<'a, WorkflowHandle<R, E>>
+    where
+        R: 'a,
+        E: 'a,
+    {
+        let client = Arc::clone(self.db_connection());
+        let built = input.and_then(|input| {
+            let attributes = encode_attributes(options.attributes)?;
+            Ok(((input, attributes), StepPlacement::here()))
+        });
+        PendingStep::placed(
+            name,
+            built,
+            move |(input, attributes), placement| async move {
+                let enqueue = ClientEnqueue {
+                    workflow: &workflow,
+                    input: &input.input,
+                    encoding: &input.encoding,
+                    attributes: attributes.as_deref(),
+                    options: &options,
+                    debounce: None,
+                };
+                let StepPlacement::Recorded { ctx, step_id } = &placement else {
+                    let workflow_id = enqueue.insert_as_root(&client).await?;
+                    return Ok(WorkflowHandle::polling(client, workflow_id, true));
+                };
+                let db_conn = Arc::clone(ctx.executor().db_connection());
+                if let Some(recorded) = placement.check(&db_conn, name).await? {
+                    if let Some(error) = recorded.error {
+                        let tag = recorded.serialization.as_deref();
+                        return Err(revive(&error, tag, db_conn.serializer(), name));
+                    }
+                    let child = recorded.child_workflow_id.ok_or_else(|| {
+                        Error::SystemDatabase(crate::sysdb::Error::Malformed(format!(
+                            "the enqueue at step {step_id} of {} names no child",
+                            ctx.workflow_id()
+                        )))
+                    })?;
+                    return Ok(WorkflowHandle::polling(client, child, false));
+                }
+                let app_name = ctx.executor().app_name();
+                let parent_id = ctx.workflow_id();
+                let derived;
+                let workflow_id = match options.workflow_id {
+                    Some(id) => id,
+                    None => {
+                        derived = format!("{app_name}:{parent_id}-{step_id}");
+                        &derived
+                    }
+                };
+                // Named after the parent's step, so an enqueue that runs again recognises its own row.
+                let creator_xid = format!("{app_name}::{parent_id}:{step_id}");
+                let started_at = Timestamp::now();
+                let inserted = enqueue
+                    .insert(&client, workflow_id, Some(parent_id), &creator_xid)
+                    .await;
+                let child = match inserted {
+                    Ok(child) => child,
+                    Err(error) => {
+                        return record_error(&db_conn, &placement, name, error, started_at).await;
+                    }
+                };
+                db_conn
+                    .sysdb()
+                    .record_child_workflow(
+                        parent_id,
+                        &child,
+                        *step_id,
+                        name,
+                        Some(started_at),
+                        ctx.owner_xid(),
+                    )
+                    .await
+                    .map_err(Error::from_sysdb)?;
+                Ok(WorkflowHandle::polling(client, child, true))
+            },
+        )
+    }
+
+    /// An enqueue from an input already encoded in `encoding`, as a plain call: what a
+    /// [`DebouncerClient`](crate::DebouncerClient) enqueues with.
     ///
-    /// The queue options are validated by the caller, before it encodes the input: an enqueue no
-    /// queue could honour should cost a round trip, not a row, and not an encoding either.
-    ///
-    /// `debounce` marks the row a debounced one, which only a
-    /// [`DebouncerClient`](crate::DebouncerClient) asks for.
+    /// The queue options are validated by the caller, before it encodes the input. `debounce`
+    /// marks the row a debounced one.
     pub(crate) async fn enqueue_encoded<R, E>(
         &self,
         workflow: &QualifiedWorkflowName,
@@ -369,23 +473,74 @@ impl Client {
         debounce: Option<Debounced>,
     ) -> Result<WorkflowHandle<R, E>> {
         let attributes = encode_attributes(options.attributes)?;
-        // Generated once, outside the retry below: a second attempt under a fresh id would enqueue
-        // a *second* workflow if the first insert had in fact landed.
+        let workflow_id = ClientEnqueue {
+            workflow,
+            input,
+            encoding: &encoding,
+            attributes: attributes.as_deref(),
+            options: &options,
+            debounce,
+        }
+        .insert_as_root(self.db_connection())
+        .await?;
+        Ok(WorkflowHandle::polling(
+            Arc::clone(self.db_connection()),
+            workflow_id,
+            true,
+        ))
+    }
+}
+
+/// An input encoded for an enqueue, and the encoding it is in.
+struct EncodedInput {
+    input: String,
+    encoding: PayloadEncoding,
+}
+
+/// A client's enqueue, encoded: everything its row is made of but the ids.
+struct ClientEnqueue<'r> {
+    workflow: &'r QualifiedWorkflowName,
+    input: &'r str,
+    encoding: &'r PayloadEncoding,
+    attributes: Option<&'r str>,
+    options: &'r EnqueueOptions<'r>,
+    debounce: Option<Debounced>,
+}
+
+impl ClientEnqueue<'_> {
+    /// Inserts the row with no parent, under the options' id or a generated one, and returns the
+    /// id of the workflow the caller now holds.
+    async fn insert_as_root(&self, db_conn: &DbConnection) -> Result<String> {
+        // Generated once, outside every retry: a second attempt under a fresh id or token would
+        // enqueue a *second* workflow if the first insert had in fact landed.
         let generated;
-        let workflow_id = match options.workflow_id {
+        let workflow_id = match self.options.workflow_id {
             Some(id) => id,
             None => {
                 generated = uuid::Uuid::new_v4().to_string();
                 &generated
             }
         };
+        let creator_xid = uuid::Uuid::new_v4().to_string();
+        self.insert(db_conn, workflow_id, None, &creator_xid).await
+    }
 
+    /// Inserts the row under `workflow_id`, naming `parent_workflow_id` as its parent and
+    /// presenting `creator_xid`, and returns the id of the workflow the caller now holds.
+    async fn insert(
+        &self,
+        db_conn: &DbConnection,
+        workflow_id: &str,
+        parent_workflow_id: Option<&str>,
+        creator_xid: &str,
+    ) -> Result<String> {
+        let options = self.options;
         let new = NewWorkflow {
-            name: Some(workflow.name()),
-            class_name: workflow.class_name(),
-            config_name: workflow.config_name(),
-            input: Some(input),
-            serialization: Some(encoding.name()),
+            name: Some(self.workflow.name()),
+            class_name: self.workflow.class_name(),
+            config_name: self.workflow.config_name(),
+            input: Some(self.input),
+            serialization: Some(self.encoding.name()),
             // **Nobody claims it.** A client runs nothing, and a queued row's executor is stamped
             // by whichever one dequeues it — writing a claimant here would name a process that is
             // never going to run it.
@@ -393,61 +548,51 @@ impl Client {
             // The enqueue's own, then this client's. Naming another application deliberately is
             // what lets a tool hand work to an application it is not; naming none at all writes an
             // unclaimed row, which any application may run.
-            application_name: options.app_name.or_else(|| self.db_connection().app_name()),
+            application_name: options.app_name.or_else(|| db_conn.app_name()),
             // **Only if the caller said so.** A version pins the row to executors running exactly
             // that code, and a client has no version of its own to offer — see
             // [`EnqueueOptions::app_version`].
             application_version: options.app_version,
             // A budget, never a deadline: a queued workflow's deadline is computed on dequeue, so
             // the wait in the queue is not part of the budget. `start_with` writes the pair the
-            // same way for the same reason. A client has no parent, so `Inherit` is no timeout.
+            // same way for the same reason. A client inherits no deadline, so `Inherit` is no
+            // timeout.
             timeout: options.timeout.budget(),
             deadline: None,
-            attributes: attributes.as_deref(),
-            is_debounced: debounce.is_some(),
-            debounce_timeout: debounce.and_then(|debounce| debounce.timeout),
+            attributes: self.attributes,
+            is_debounced: self.debounce.is_some(),
+            debounce_timeout: self.debounce.and_then(|debounce| debounce.timeout),
+            parent_workflow_id,
             // Always `Some`: a client cannot run a workflow, so every enqueue it makes names a
             // queue — which is the difference from `start_with`, where the same base takes `None`.
             ..new_workflow(workflow_id, Some(&options.queue_request()))
         };
-
-        // A client has no step counter of its own, so an enqueue it makes records against no
-        // parent — the line drawn for every other call a client makes.
-        match init_or_join(
-            self.db_connection(),
+        let holder = insert_enqueued(
+            db_conn,
             &new,
             options.duplication_policy,
             options.workflow_id_reuse_policy,
-            None,
+            creator_xid,
         )
         .await
-        .map_err(|error| refused_start(Some(options.queue_name), error))?
-        {
-            Submitted::Created(_) => {
-                tracing::debug!(
-                    workflow_id,
-                    %workflow,
-                    queue = options.queue_name,
-                    "the workflow is enqueued"
-                );
-                // This call wrote the row, so a later absence is a deletion: the handle fails
-                // fast rather than polling for a row that will never reappear.
-                Ok(WorkflowHandle::polling(
-                    Arc::clone(self.db_connection()),
-                    workflow_id.to_owned(),
-                    true,
-                ))
-            }
-            // The key was held and this caller asked to join whoever holds it, so the handle names
-            // that workflow rather than the id this call offered. A client has no parent, so there
-            // is nothing to record about the join — which is the whole of the difference from
-            // `start_with`.
-            Submitted::Joined(holder) => Ok(WorkflowHandle::polling(
-                Arc::clone(self.db_connection()),
-                holder,
-                true,
-            )),
+        .map_err(|error| refused_start(Some(options.queue_name), error))?;
+        if holder == workflow_id {
+            tracing::debug!(
+                workflow_id,
+                workflow = %self.workflow,
+                queue = options.queue_name,
+                "the workflow is enqueued"
+            );
+        } else {
+            // The key was held and this caller asked to join whoever holds it, so the handle
+            // names that workflow rather than the id this call offered.
+            tracing::debug!(
+                workflow_id = holder,
+                deduplication_id = options.deduplication_id,
+                "the deduplication key is held; the handle joins its holder"
+            );
         }
+        Ok(holder)
     }
 }
 
@@ -468,8 +613,7 @@ impl DBOS {
     /// [`start`](crate::WorkflowRef::start_with) makes one: its id is `{parent_id}-{step_id}`
     /// unless [`workflow_id`](EnqueueOptions::workflow_id) names one, the launch is recorded at the
     /// parent's step, and a replay hands back the same handle without enqueueing again. From
-    /// inside a step it is refused, as a start is. Outside a workflow nothing is recorded, as with
-    /// [`Client::enqueue`].
+    /// inside a step it is refused, as a start is. Outside a workflow nothing is recorded.
     ///
     /// The type parameters are the caller's assertion, as they are for [`Client::enqueue`].
     ///
