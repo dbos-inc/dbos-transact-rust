@@ -2408,7 +2408,7 @@ const STREAM_OFFSET_ATTEMPTS: u32 = 16;
 /// The `::bigint` is not decoration: `EXTRACT` yields `numeric`, and comparing a `BIGINT` column
 /// against a `numeric` casts the column, which costs it its index — and the column this is
 /// compared against is the dequeue's own.
-const NOW_MS_SQL: &str = "(EXTRACT(epoch FROM now()) * 1000)::bigint";
+pub(crate) const NOW_MS_SQL: &str = "(EXTRACT(epoch FROM now()) * 1000)::bigint";
 
 /// The database's clock as the statement evaluates this, in epoch milliseconds: the reading a
 /// [`DatabaseTime`] is made from.

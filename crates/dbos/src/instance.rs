@@ -9,7 +9,9 @@ use crate::alert::AlertHandler;
 use crate::background_jobs::BackgroundLease;
 use crate::config::Config;
 use crate::db_connection::{ApplicationConnection, DbConnection};
-use crate::enterprise::{ConductorConnection, EnterpriseEngine};
+use crate::enterprise::{
+    AutoUpgradeOptions, AutoUpgradePass, ConductorConnection, EnterpriseEngine,
+};
 use crate::identity::{Environment, Identity};
 use crate::registry::{QualifiedWorkflowName, Registry, RegistrySnapshot};
 use crate::serialization::Serializer;
@@ -44,7 +46,8 @@ pub struct Executor {
     /// Cancelled when shutdown begins, which is what the producers' loops watch to stop.
     stopping: CancellationToken,
     /// Whether this process holds its version's background-jobs lock.
-    background_lease: BackgroundLease,
+    background_lease: Arc<BackgroundLease>,
+    auto_upgrade: Option<Arc<dyn AutoUpgradePass>>, // built at launch when a workflow is enrolled
     /// The Conductor client, if configured: built by [`start`](Self::start), stopped by
     /// [`close`](Self::close).
     conductor: std::sync::Mutex<Option<Box<dyn ConductorConnection>>>,
@@ -102,6 +105,7 @@ impl Executor {
         // Checked before anything is connected, so a refusal fails launch cleanly.
         crate::entitlements::require(&features, config, env).await?;
         let auto_upgrade = crate::auto_upgrade::enterprise(config, &auto_upgrade_workflows)?;
+        let background_lease = Arc::new(BackgroundLease::default());
 
         let ApplicationConnection { db_conn, postgres } =
             DbConnection::for_application(config, &executor_id, &app_name).await?;
@@ -116,24 +120,37 @@ impl Executor {
         let prepared = async {
             let recovered =
                 prepare(db_conn.sysdb(), &executor_id, &app_version, self_recovery).await?;
-            let conductor = match conductor {
-                Some((enterprise, options)) => Some(enterprise.provider().conductor(
-                    EnterpriseEngine::new(
-                        &db_conn,
-                        postgres,
-                        &workflows,
-                        &executor_id,
-                        &app_name,
-                        &app_version,
-                        alert_handler,
-                    ),
-                    options,
-                )?),
+            let engine = |postgres| {
+                EnterpriseEngine::new(
+                    &db_conn,
+                    postgres,
+                    &workflows,
+                    &auto_upgrade_workflows,
+                    &background_lease,
+                    &executor_id,
+                    &app_name,
+                    &app_version,
+                    alert_handler.clone(),
+                )
+            };
+            let auto_upgrade = match auto_upgrade {
+                Some(enterprise) => Some(Arc::from(enterprise.provider().auto_upgrade(
+                    engine(postgres.clone()),
+                    AutoUpgradeOptions {
+                        grace_period: config.auto_upgrade_grace_period,
+                    },
+                )?)),
                 None => None,
             };
-            Ok::<_, Error>((recovered, conductor))
+            let conductor = match conductor {
+                Some((enterprise, options)) => {
+                    Some(enterprise.provider().conductor(engine(postgres), options)?)
+                }
+                None => None,
+            };
+            Ok::<_, Error>((recovered, auto_upgrade, conductor))
         };
-        let (recovered, conductor) = match prepared.await {
+        let (recovered, auto_upgrade, conductor) = match prepared.await {
             Ok(prepared) => prepared,
             Err(error) => {
                 db_conn.close().await;
@@ -167,7 +184,8 @@ impl Executor {
             workflow_tasks: Tasks::default(),
             monitor_tasks: Tasks::default(),
             stopping: CancellationToken::new(),
-            background_lease: BackgroundLease::default(),
+            background_lease,
+            auto_upgrade,
             conductor: std::sync::Mutex::new(conductor),
         };
         Ok((executor, recovered))

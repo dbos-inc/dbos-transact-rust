@@ -97,13 +97,6 @@ pub(crate) struct BackgroundLease(AtomicBool);
 
 impl BackgroundLease {
     /// Whether the lock is held.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "read by the auto-upgrade pass, stacked on this change"
-        )
-    )]
     pub(crate) fn held(&self) -> bool {
         self.0.load(Ordering::SeqCst)
     }

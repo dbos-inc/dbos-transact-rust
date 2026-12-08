@@ -638,9 +638,9 @@ pub mod __test_hooks {
 pub mod __enterprise {
     pub use crate::alert::AlertHandler;
     pub use crate::enterprise::{
-        ConductorConnection, ConductorOptions, EncodedEnqueue, EnterpriseEngine,
-        EnterpriseProvider, EntitlementAnswer, EntitlementFailure, EntitlementRequest,
-        PostgresAccess, RequestHeader,
+        AutoUpgradeOptions, AutoUpgradePass, ConductorConnection, ConductorOptions, EncodedEnqueue,
+        EnterpriseEngine, EnterpriseProvider, EntitlementAnswer, EntitlementFailure,
+        EntitlementRequest, PostgresAccess, RequestHeader,
     };
     pub use crate::remote::{ConductorClient, ConductorClientOptions};
     // The key the enterprise crate's advisory locks take, derived as the queue claims' keys are.

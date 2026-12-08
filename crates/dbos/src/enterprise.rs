@@ -12,6 +12,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use crate::alert::AlertHandler;
+use crate::background_jobs::BackgroundLease;
 use crate::config::Config;
 use crate::db_connection::DbConnection;
 use crate::identity::ConductorTarget;
@@ -21,7 +22,7 @@ use crate::sysdb::SystemDatabase;
 use crate::sysdb::migrations::{Dialect, quote_identifier};
 use crate::sysdb::postgres::PostgresSystemDatabase;
 use crate::sysdb::retry::RetryPolicy;
-use crate::{Error, Result};
+use crate::{Error, QualifiedWorkflowName, Result};
 
 /// The enterprise crate's name, for the launch error.
 const ENTERPRISE_CRATE: &str = "dbos-enterprise";
@@ -125,6 +126,33 @@ pub trait EnterpriseProvider: Send + Sync + 'static {
         let _ = request;
         Err(EntitlementFailure::NotSent)
     }
+
+    /// Builds the auto-upgrade pass. Called during launch, after the system database is migrated,
+    /// when a workflow is enrolled. An error fails the launch. The default has none.
+    fn auto_upgrade(
+        &self,
+        engine: EnterpriseEngine,
+        options: AutoUpgradeOptions,
+    ) -> Result<Box<dyn AutoUpgradePass>> {
+        let _ = (engine, options);
+        Err(Error::Config(format!(
+            "this {ENTERPRISE_CRATE} crate has no auto upgrade"
+        )))
+    }
+}
+
+/// One auto-upgrade pass, which the executor runs once per interval.
+#[async_trait::async_trait]
+pub trait AutoUpgradePass: Send + Sync + 'static {
+    /// Runs one pass, returning how many workflows it moved.
+    async fn run(&self) -> std::result::Result<u64, crate::sysdb::Error>;
+}
+
+/// The auto-upgrade settings a launch resolved.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AutoUpgradeOptions {
+    /// [`Config::auto_upgrade_grace_period`].
+    pub grace_period: Duration,
 }
 
 /// The entitlement check's request to Conductor, for
@@ -250,6 +278,8 @@ pub struct EnterpriseEngine {
     postgres: PostgresAccess,
     /// The workflows this executor was launched with, which a schedule's run is encoded for.
     workflows: RegistrySnapshot,
+    auto_upgrade_workflows: Arc<[QualifiedWorkflowName]>, // the registrations auto upgrade covers
+    background_lease: Arc<BackgroundLease>,               // set by the background-jobs loop
     executor_id: String,
     app_name: String,
     app_version: String,
@@ -257,10 +287,13 @@ pub struct EnterpriseEngine {
 }
 
 impl EnterpriseEngine {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         db_conn: &Arc<DbConnection>,
         postgres: PostgresAccess,
         workflows: &RegistrySnapshot,
+        auto_upgrade_workflows: &Arc<[QualifiedWorkflowName]>,
+        background_lease: &Arc<BackgroundLease>,
         executor_id: &str,
         app_name: &str,
         app_version: &str,
@@ -270,6 +303,8 @@ impl EnterpriseEngine {
             db_conn: Arc::clone(db_conn),
             postgres,
             workflows: Arc::clone(workflows),
+            auto_upgrade_workflows: Arc::clone(auto_upgrade_workflows),
+            background_lease: Arc::clone(background_lease),
             executor_id: executor_id.to_owned(),
             app_name: app_name.to_owned(),
             app_version: app_version.to_owned(),
@@ -301,6 +336,16 @@ impl EnterpriseEngine {
     /// The application version this executor runs.
     pub fn app_version(&self) -> &str {
         &self.app_version
+    }
+
+    /// The registrations auto upgrade covers, sorted.
+    pub fn auto_upgrade_workflows(&self) -> &[QualifiedWorkflowName] {
+        &self.auto_upgrade_workflows
+    }
+
+    /// Whether this process holds its application version's background-jobs lock.
+    pub fn holds_background_jobs_lock(&self) -> bool {
+        self.background_lease.held()
     }
 
     /// This `dbos` crate's version, which Conductor's `executor_info` reports.
@@ -489,6 +534,11 @@ impl PostgresAccess {
             quote_identifier(&self.schema),
             quote_identifier(name)
         )
+    }
+
+    /// The database's clock in epoch milliseconds, as an SQL expression.
+    pub fn now_ms(&self) -> &'static str {
+        crate::sysdb::postgres::NOW_MS_SQL
     }
 
     /// Runs `work` until it succeeds or fails for a reason that will not pass, under the system
