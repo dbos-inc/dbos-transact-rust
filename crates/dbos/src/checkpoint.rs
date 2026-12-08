@@ -75,7 +75,7 @@ use std::task::Poll;
 use serde::Serialize;
 
 use crate::context::Ctx;
-use crate::db_connection::DbConnection;
+use crate::db_connection::{DbConnection, Owner};
 use crate::error::{DurableError, EncodedError, EngineOnly, Error};
 use crate::instance::Executor;
 use crate::serialization::{PayloadEncoding, Serializer, decode_error, encode, encode_error};
@@ -628,6 +628,18 @@ impl StepPlacement {
         }
         let step_id = ctx.next_step_id();
         Ok(Self::Recorded { ctx, step_id })
+    }
+
+    /// Where a call reached through `db_conn` stands: a client's by [`here`](Self::here), an
+    /// application's by [`of`](Self::of).
+    pub(crate) fn through(
+        db_conn: &Arc<DbConnection>,
+        operation: &'static str,
+    ) -> Result<Self, Error> {
+        match db_conn.owner() {
+            Owner::Client => Ok(Self::here()),
+            Owner::Application => Self::of(db_conn, operation),
+        }
     }
 
     /// Where a call served by `executor` stands, with that executor kept beside the placement.

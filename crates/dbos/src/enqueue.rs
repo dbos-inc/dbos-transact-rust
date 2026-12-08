@@ -402,12 +402,13 @@ impl Client {
                     options: &options,
                     debounce: None,
                 };
-                let StepPlacement::Recorded { ctx, step_id } = &placement else {
+                let (StepPlacement::Recorded { ctx, step_id }, Some(db_conn)) =
+                    (&placement, placement.recorder())
+                else {
                     let workflow_id = enqueue.insert_as_root(&client).await?;
                     return Ok(WorkflowHandle::polling(client, workflow_id, true));
                 };
-                let db_conn = Arc::clone(ctx.executor().db_connection());
-                if let Some(recorded) = placement.check(&db_conn, name).await? {
+                if let Some(recorded) = placement.check(db_conn, name).await? {
                     if let Some(error) = recorded.error {
                         let tag = recorded.serialization.as_deref();
                         return Err(revive(&error, tag, db_conn.serializer(), name));

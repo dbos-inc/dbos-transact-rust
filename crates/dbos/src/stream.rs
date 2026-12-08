@@ -20,6 +20,7 @@
 //! engine adds is the step ids, the encoding, the read-ahead buffer, and the checkpoint of what a
 //! reader delivered.
 
+use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::marker::PhantomData;
 use std::sync::Arc;
@@ -29,17 +30,14 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 
 use crate::DBOS;
-use crate::checkpoint::encode_step_error;
-use crate::checkpoint::{Built, PendingStep, StepPlacement, StepWriter, revive};
+use crate::checkpoint::{Built, PendingStep, RecordedOutput, StepCodec, StepPlacement};
 use crate::client_step::names as client_names;
 use crate::context::Ctx;
-use crate::db_connection::DbConnection;
+use crate::db_connection::{DbConnection, Owner};
 use crate::error::{DurableError, EngineOnly, Error, Result};
 use crate::serialization::SerializationFormat;
-use crate::serialization::{PORTABLE_JSON, PayloadEncoding, decode_tagged, encode};
-use crate::sysdb::types::{
-    AwaitedStream, EncodedValue, Outcome, StepTiming, Timestamp, WrittenBy, step_names,
-};
+use crate::serialization::{PORTABLE_JSON, PayloadEncoding, Serializer, decode_tagged, encode};
+use crate::sysdb::types::{AwaitedStream, EncodedValue, Timestamp, WrittenBy, step_names};
 use crate::sysdb::{STREAM_CLOSED, is_stream_closed};
 
 /// How long a reader waits before looking again when nothing wakes it, unless
@@ -256,7 +254,7 @@ where
     E: DurableError,
 {
     StreamReader::new(
-        StepPlacement::ambient_db_connection("read_stream").map(Source::Instance),
+        StepPlacement::ambient_db_connection("read_stream"),
         workflow_id,
         key,
         0,
@@ -285,7 +283,7 @@ where
     E: DurableError,
 {
     StreamReader::new(
-        StepPlacement::ambient_db_connection("read_stream_from").map(Source::Instance),
+        StepPlacement::ambient_db_connection("read_stream_from"),
         workflow_id,
         key,
         offset,
@@ -315,7 +313,7 @@ where
     E: DurableError + 'a,
 {
     read_value(
-        StepPlacement::ambient_db_connection("read_stream_value").map(Source::Instance),
+        StepPlacement::ambient_db_connection("read_stream_value"),
         workflow_id,
         key,
         offset,
@@ -342,7 +340,7 @@ impl DBOS {
     ) -> StreamReader<T> {
         StreamReader::new(
             self.executor("read_stream")
-                .map(|executor| Source::Instance(Arc::clone(executor.db_connection()))),
+                .map(|executor| Arc::clone(executor.db_connection())),
             workflow_id,
             key,
             0,
@@ -364,7 +362,7 @@ impl DBOS {
     ) -> StreamReader<T> {
         StreamReader::new(
             self.executor("read_stream_from")
-                .map(|executor| Source::Instance(Arc::clone(executor.db_connection()))),
+                .map(|executor| Arc::clone(executor.db_connection())),
             workflow_id,
             key,
             offset,
@@ -386,7 +384,7 @@ impl DBOS {
     ) -> PendingStep<'a, T> {
         read_value(
             self.executor("read_stream_value")
-                .map(|executor| Source::Instance(Arc::clone(executor.db_connection()))),
+                .map(|executor| Arc::clone(executor.db_connection())),
             workflow_id,
             key,
             offset,
@@ -410,7 +408,7 @@ impl crate::Client {
         options: ReadStreamOptions,
     ) -> StreamReader<T> {
         StreamReader::new(
-            Ok(Source::Client(Arc::clone(self.db_connection()))),
+            Ok(Arc::clone(self.db_connection())),
             workflow_id,
             key,
             0,
@@ -428,7 +426,7 @@ impl crate::Client {
         options: ReadStreamOptions,
     ) -> StreamReader<T> {
         StreamReader::new(
-            Ok(Source::Client(Arc::clone(self.db_connection()))),
+            Ok(Arc::clone(self.db_connection())),
             workflow_id,
             key,
             offset,
@@ -449,7 +447,7 @@ impl crate::Client {
         options: ReadStreamOptions,
     ) -> PendingStep<'a, T> {
         read_value(
-            Ok(Source::Client(Arc::clone(self.db_connection()))),
+            Ok(Arc::clone(self.db_connection())),
             workflow_id,
             key,
             offset,
@@ -495,7 +493,7 @@ impl crate::Client {
 pub struct StreamReader<T, E = EngineOnly> {
     /// The connection the reads go through, or what stopped the reader being built — reported by
     /// the first `next`, taken out of here as it is.
-    source: std::result::Result<Source, Option<Error>>,
+    source: std::result::Result<Arc<DbConnection>, Option<Error>>,
     /// The name each value's step is recorded under.
     name: &'static str,
     /// The call that made this reader, which a refusal names.
@@ -536,7 +534,7 @@ where
 {
     /// A reader of the stream from `offset` on. `operation` is the call a refusal names.
     fn new(
-        source: Result<Source>,
+        source: Result<Arc<DbConnection>>,
         workflow_id: &str,
         key: &str,
         offset: i32,
@@ -544,7 +542,7 @@ where
         operation: &'static str,
     ) -> Self {
         let name = match &source {
-            Ok(Source::Client(_)) => client_names::READ_STREAM,
+            Ok(client) if client.owner() == Owner::Client => client_names::READ_STREAM,
             _ => step_names::READ_STREAM,
         };
         let read = ReadOf::new(workflow_id, key, options);
@@ -578,8 +576,8 @@ where
         let Some(built) = self.place() else {
             return PendingStep::settled(name, || Ok(None));
         };
-        PendingStep::placed(name, built, move |through, placement| async move {
-            let read = self.read_next(&through, &placement).await;
+        PendingStep::placed(name, built, move |db_conn, placement| async move {
+            let read = self.read_next(&db_conn, &placement).await;
             if read.is_err() {
                 self.ended = true;
             }
@@ -594,7 +592,7 @@ where
     }
 
     /// The next read's placement, or `None` once the stream has ended for this reader.
-    fn place(&mut self) -> Option<Built<ReadThrough>> {
+    fn place(&mut self) -> Option<Built<Arc<DbConnection>>> {
         if self.ended {
             return None;
         }
@@ -612,22 +610,21 @@ where
     /// One value: replayed if this workflow recorded it, otherwise read and then recorded.
     async fn read_next(
         &mut self,
-        through: &ReadThrough,
+        db_conn: &DbConnection,
         placement: &StepPlacement,
     ) -> Result<Option<T>> {
         let name = self.name;
-        let recorder = through.record.as_ref();
         // When the step began, so the recorded step spans the wait for its value.
         let started_at = Timestamp::now();
 
         if self.replaying {
-            match check(recorder, placement, name).await? {
+            match placement.replay(name, &AsDelivered).await? {
                 Some(Replayed::Value(output, tag)) => {
                     self.offset += 1;
                     return decode_tagged(
                         Some(&output),
                         tag.as_deref(),
-                        through.read.serializer(),
+                        db_conn.serializer(),
                         "stream value",
                     )
                     .map(Some);
@@ -642,19 +639,12 @@ where
         }
 
         if self.buffer.is_empty() {
-            match self
+            let awaited = self
                 .read
-                .await_values(
-                    through,
-                    placement,
-                    name,
-                    self.offset,
-                    STREAM_PAGE,
-                    started_at,
-                )
-                .await?
-            {
-                AwaitedStream::Values(values) => {
+                .await_values(db_conn, placement, self.offset, STREAM_PAGE, started_at)
+                .await;
+            match awaited {
+                Ok(AwaitedStream::Values(values)) => {
                     let mut values = values.into_iter();
                     let first = values.next().expect("a page of values is never empty");
                     let closed = is_close(&first);
@@ -664,31 +654,31 @@ where
                             .extend(values.take_while(|later| !is_close(later)));
                     }
                 }
-                AwaitedStream::Ended => {
-                    record_end(recorder, placement, name, started_at).await?;
-                    self.ended = true;
-                    return Ok(None);
+                // Nothing buffered, which the read below delivers as the end.
+                Ok(AwaitedStream::Ended) => {}
+                Ok(AwaitedStream::TimedOut) => {
+                    let timed_out = self.read.timed_out();
+                    return Err(placement.fail(name, started_at, timed_out).await);
                 }
-                AwaitedStream::TimedOut => {
-                    return Err(self
-                        .read
-                        .time_out(recorder, placement, name, started_at)
-                        .await?);
-                }
+                Err(failed) => return Err(placement.fail(name, started_at, failed).await),
             }
         }
 
         // Looked at, not taken: a workflow's read can be dropped while its record is in flight —
         // the losing branch of a `select_step!` — and the value must then still be here, at the
         // offset that has not moved, for the next read.
-        let front = self.buffer.front().expect("a value is buffered by now");
-        if is_close(front) {
-            record_end(recorder, placement, name, started_at).await?;
+        let delivered = match self.buffer.front() {
+            Some(front) if !is_close(front) => Delivered::Value(front),
+            _ => Delivered::Ended,
+        };
+        let delivered = placement
+            .settle(name, &AsDelivered, started_at, Ok(delivered))
+            .await?;
+        if matches!(delivered, Delivered::Ended) {
             self.buffer.clear();
             self.ended = true;
             return Ok(None);
         }
-        record_value(recorder, placement, name, front, started_at).await?;
         let entry = self.buffer.pop_front().expect("the value just recorded");
         self.offset += 1;
         // Decoded only as it is delivered, so a value that cannot be decoded fails its own read
@@ -697,7 +687,7 @@ where
         decode_tagged(
             Some(&entry.value),
             entry.serialization.as_deref(),
-            through.read.serializer(),
+            db_conn.serializer(),
             "stream value",
         )
         .map(Some)
@@ -711,7 +701,7 @@ where
 /// The same steps as one [`StreamReader::next`] — replay, wait, record — with a page of one and
 /// nothing kept afterwards.
 fn read_value<'a, T, E>(
-    source: Result<Source>,
+    source: Result<Arc<DbConnection>>,
     workflow_id: &str,
     key: &str,
     offset: i32,
@@ -722,7 +712,7 @@ where
     E: DurableError + 'a,
 {
     let name = match &source {
-        Ok(Source::Client(_)) => client_names::READ_STREAM_OFFSET,
+        Ok(client) if client.owner() == Owner::Client => client_names::READ_STREAM_OFFSET,
         _ => step_names::READ_STREAM_VALUE,
     };
     let read = ReadOf::new(workflow_id, key, options);
@@ -732,9 +722,8 @@ where
             Ok(source)
         })
         .and_then(|source| place(source, "read_stream_value"));
-    PendingStep::placed(name, built, move |through, placement| async move {
+    PendingStep::placed(name, built, move |db_conn, placement| async move {
         async {
-            let recorder = through.record.as_ref();
             let started_at = Timestamp::now();
             // No value will ever arrive: the stream ended before the offset.
             let ended = || Error::StreamTimeout {
@@ -742,47 +731,35 @@ where
                 key: read.key.clone(),
                 timeout: None,
             };
-            match check(recorder, &placement, name).await? {
-                Some(Replayed::Value(output, tag)) => {
-                    return decode_tagged(
-                        Some(&output),
-                        tag.as_deref(),
-                        through.read.serializer(),
-                        "stream value",
-                    );
-                }
+            let decode = |value: &str, tag: Option<&str>| {
+                decode_tagged(Some(value), tag, db_conn.serializer(), "stream value")
+            };
+            match placement.replay(name, &AsDelivered).await? {
+                Some(Replayed::Value(output, tag)) => return decode(&output, tag.as_deref()),
                 Some(Replayed::Ended) => return Err(ended()),
                 None => {}
             }
             let entry = match read
-                .await_values(&through, &placement, name, offset, 1, started_at)
-                .await?
+                .await_values(&db_conn, &placement, offset, 1, started_at)
+                .await
             {
-                AwaitedStream::Values(values) => values
-                    .into_iter()
-                    .next()
-                    .expect("a page of values is never empty"),
-                AwaitedStream::Ended => {
-                    record_end(recorder, &placement, name, started_at).await?;
-                    return Err(ended());
+                Ok(AwaitedStream::Values(values)) => {
+                    values.into_iter().next().filter(|entry| !is_close(entry))
                 }
-                AwaitedStream::TimedOut => {
-                    return Err(read
-                        .time_out(recorder, &placement, name, started_at)
-                        .await?);
+                Ok(AwaitedStream::Ended) => None,
+                Ok(AwaitedStream::TimedOut) => {
+                    return Err(placement.fail(name, started_at, read.timed_out()).await);
                 }
+                Err(failed) => return Err(placement.fail(name, started_at, failed).await),
             };
-            if is_close(&entry) {
-                record_end(recorder, &placement, name, started_at).await?;
-                return Err(ended());
+            let delivered = entry.as_ref().map_or(Delivered::Ended, Delivered::Value);
+            placement
+                .settle(name, &AsDelivered, started_at, Ok(delivered))
+                .await?;
+            match entry {
+                Some(entry) => decode(&entry.value, entry.serialization.as_deref()),
+                None => Err(ended()),
             }
-            record_value(recorder, &placement, name, &entry, started_at).await?;
-            decode_tagged(
-                Some(&entry.value),
-                entry.serialization.as_deref(),
-                through.read.serializer(),
-                "stream value",
-            )
         }
         .await
         .map_err(Error::lift)
@@ -836,18 +813,10 @@ impl ReadOf {
     ///
     /// A workflow's read also watches its own workflow, and stops if that is cancelled: the wait
     /// takes no step of its own, so nothing else would notice until the stream moved.
-    ///
-    /// **A failure that is an answer is recorded** as the step's error — a stream whose workflow
-    /// does not exist, a permanent failure of the database, a value this build cannot read — so a
-    /// workflow that catches it replays the same branch, rather than reading live once the workflow
-    /// has been created or the database has been fixed. A connection loss or a conflict is not: the
-    /// read ran into it rather than learning anything, and a replay reads again. A client's read
-    /// from a workflow body records every failure, as a client step does.
     async fn await_values(
         &self,
-        through: &ReadThrough,
+        db_conn: &DbConnection,
         placement: &StepPlacement,
-        name: &str,
         offset: i32,
         page: i32,
         started_at: Timestamp,
@@ -858,7 +827,7 @@ impl ReadOf {
                 .checked_add(timeout)
                 .unwrap_or(Timestamp::from_epoch_ms(i64::MAX))
         });
-        let wait = through.read.sysdb().await_stream_values(
+        let wait = db_conn.sysdb().await_stream_values(
             &self.workflow_id,
             &self.key,
             offset,
@@ -877,81 +846,29 @@ impl ReadOf {
             },
             _ => wait.await,
         };
-        match awaited {
-            Err(refused) if refused.should_record() => Err(record_error(
-                &through.record,
-                placement,
-                name,
-                Error::from_sysdb(refused),
-                started_at,
-            )
-            .await?),
-            awaited => awaited.map_err(Error::from_sysdb),
-        }
+        awaited.map_err(Error::from_sysdb)
     }
 
-    /// Records that the wait for a value timed out, and returns the timeout to raise.
-    ///
-    /// An outcome rather than a failure of the read, so it is recorded like one and a replay raises
-    /// it without waiting.
-    async fn time_out(
-        &self,
-        db_conn: &DbConnection,
-        placement: &StepPlacement,
-        name: &str,
-        started_at: Timestamp,
-    ) -> Result<Error> {
-        let timed_out = Error::StreamTimeout {
+    /// The error a wait that timed out answers with.
+    fn timed_out(&self) -> Error {
+        Error::StreamTimeout {
             workflow_id: self.workflow_id.clone(),
             key: self.key.clone(),
             timeout: self.timeout,
-        };
-        record_error(db_conn, placement, name, timed_out, started_at).await
+        }
     }
-}
-
-/// Where a reader's connection came from, which decides how its reads are placed.
-#[derive(Clone)]
-enum Source {
-    /// An application's connection, which reads the stream and records the reads.
-    Instance(Arc<DbConnection>),
-    /// A client's connection, which reads the stream; a read from a workflow body is recorded
-    /// through that workflow's own connection.
-    Client(Arc<DbConnection>),
-}
-
-/// The connections a placed read goes through.
-struct ReadThrough {
-    /// Reads the stream, and decodes its values with its serializer.
-    read: Arc<DbConnection>,
-    /// Checks and records the read's step.
-    record: Arc<DbConnection>,
 }
 
 /// Everything a read does before it runs: the step id, where it takes one.
-fn place(source: Source, operation: &'static str) -> Built<ReadThrough> {
-    match source {
-        Source::Instance(db_conn) => {
-            let placement = StepPlacement::of(&db_conn, operation)?;
-            let through = ReadThrough {
-                read: Arc::clone(&db_conn),
-                record: db_conn,
-            };
-            Ok((through, placement))
-        }
-        Source::Client(client) => {
-            let placement = StepPlacement::here();
-            let record = match &placement {
-                StepPlacement::Recorded { ctx, .. } => Arc::clone(ctx.executor().db_connection()),
-                _ => Arc::clone(&client),
-            };
-            let through = ReadThrough {
-                read: client,
-                record,
-            };
-            Ok((through, placement))
-        }
-    }
+fn place(db_conn: Arc<DbConnection>, operation: &'static str) -> Built<Arc<DbConnection>> {
+    let placement = StepPlacement::through(&db_conn, operation)?;
+    Ok((db_conn, placement))
+}
+
+/// What a read's step delivers: a stream entry, or the end of the stream.
+enum Delivered<'a> {
+    Value(&'a EncodedValue),
+    Ended,
 }
 
 /// What a read's step recorded, found on replay.
@@ -962,146 +879,38 @@ enum Replayed {
     Ended,
 }
 
-/// The read's recorded outcome, if this workflow has run this far before.
-///
-/// The read-back half of the pair whose other half is [`record`], named for the same pair in
-/// `sysdb` (`check_step` / `record_step`).
-///
-/// `None` where the read is not recorded at all — from a step, or outside a workflow —
-/// as well as where it has not run yet. A recorded error — a timeout, or a stream whose workflow
-/// does not exist — is raised again.
-async fn check(
-    db_conn: &DbConnection,
-    placement: &StepPlacement,
-    name: &str,
-) -> Result<Option<Replayed>> {
-    let Some(step) = placement.check(db_conn, name).await? else {
-        return Ok(None);
-    };
-    tracing::debug!(step_id = ?placement.step_id(), name, "replaying a stream read");
-    if let Some(error) = step.error {
-        return Err(revive(
-            &error,
-            step.serialization.as_deref(),
-            db_conn.serializer(),
-            name,
-        ));
+/// A stream entry recorded under the tag it was written with, and the end as the close marker.
+struct AsDelivered;
+
+impl<'d> StepCodec<Delivered<'d>> for AsDelivered {
+    type Out = Replayed;
+
+    fn encode<'a>(
+        &self,
+        answer: &'a Delivered<'d>,
+        _: &'a Serializer,
+    ) -> Result<RecordedOutput<'a>> {
+        let (output, tag) = match answer {
+            Delivered::Value(entry) => (entry.value.as_str(), entry.serialization.as_deref()),
+            Delivered::Ended => (STREAM_CLOSED, Some(PORTABLE_JSON)),
+        };
+        Ok(RecordedOutput {
+            output: Some(Cow::Borrowed(output)),
+            serialization: tag.map(Cow::Borrowed),
+        })
     }
-    let output = step.output.unwrap_or_default();
-    Ok(Some(
-        if is_stream_closed(&output, step.serialization.as_deref()) {
+
+    fn decode(&self, output: Option<&str>, tag: Option<&str>, _: &Serializer) -> Result<Replayed> {
+        let output = output.unwrap_or_default();
+        Ok(if is_stream_closed(output, tag) {
             Replayed::Ended
         } else {
-            Replayed::Value(output, step.serialization)
-        },
-    ))
-}
-
-/// Records a value a read delivers, before it is handed over: the entry's own encoding, under its
-/// own label.
-async fn record_value(
-    db_conn: &DbConnection,
-    placement: &StepPlacement,
-    name: &str,
-    entry: &EncodedValue,
-    started_at: Timestamp,
-) -> Result<()> {
-    record(
-        db_conn,
-        placement,
-        name,
-        Outcome::Output(Some(&entry.value)),
-        entry.serialization.as_deref(),
-        started_at,
-    )
-    .await
-}
-
-/// Records `error` as a read's answer, where the read is recorded, and returns the error to raise:
-/// `error` itself, or, where the encoding refuses it, what a replay reads back from the stand-in
-/// recorded in its place, as for a step's error. A replay that read again could find a value
-/// instead, so the refusal is recorded rather than left for it.
-async fn record_error(
-    db_conn: &DbConnection,
-    placement: &StepPlacement,
-    name: &str,
-    error: Error,
-    started_at: Timestamp,
-) -> Result<Error> {
-    if placement.step_writer().is_none() {
-        return Ok(error);
+            Replayed::Value(output.to_owned(), tag.map(str::to_owned))
+        })
     }
-    let encoding = db_conn.serializer().encoding();
-    let (encoded, answer) = encode_step_error(error, &encoding, db_conn.serializer(), name);
-    record(
-        db_conn,
-        placement,
-        name,
-        Outcome::Error(&encoded),
-        Some(encoding.name()),
-        started_at,
-    )
-    .await?;
-    Ok(answer)
-}
-
-/// Records the end of the stream, so a replay ends at the same place.
-async fn record_end(
-    db_conn: &DbConnection,
-    placement: &StepPlacement,
-    name: &str,
-    started_at: Timestamp,
-) -> Result<()> {
-    record(
-        db_conn,
-        placement,
-        name,
-        Outcome::Output(Some(STREAM_CLOSED)),
-        Some(PORTABLE_JSON),
-        started_at,
-    )
-    .await
 }
 
 /// Whether a stream entry is the close.
 fn is_close(entry: &EncodedValue) -> bool {
     is_stream_closed(&entry.value, entry.serialization.as_deref())
-}
-
-/// Records a read's outcome under its step, where it has one.
-///
-/// Through `record_step` rather than [`StepPlacement::record`], because a value is recorded under
-/// the label it was written with rather than this connection's serializer.
-async fn record(
-    db_conn: &DbConnection,
-    placement: &StepPlacement,
-    name: &str,
-    outcome: Outcome<'_>,
-    serialization: Option<&str>,
-    started_at: Timestamp,
-) -> Result<()> {
-    let Some(StepWriter {
-        workflow_id,
-        step_id,
-        owner_xid,
-    }) = placement.step_writer()
-    else {
-        return Ok(());
-    };
-    db_conn
-        .sysdb()
-        .record_step(
-            workflow_id,
-            step_id,
-            name,
-            outcome,
-            serialization,
-            Some(StepTiming {
-                started_at,
-                completed_at: Timestamp::now(),
-            }),
-            owner_xid,
-        )
-        .await
-        .map_err(Error::from_sysdb)
 }
