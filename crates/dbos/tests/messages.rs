@@ -238,6 +238,80 @@ async fn topics_do_not_cross_and_absence_is_a_value() {
     dbos.shutdown().await;
 }
 
+/// A receive with a zero timeout looks once and records no deadline, but keeps its deadline's id,
+/// so the steps after it land where they would have.
+#[dbos_test_support::test]
+async fn a_zero_timeout_receive_records_no_deadline_and_keeps_its_id() {
+    let reached_gate = Arc::new(tokio::sync::Notify::new());
+    let release_gate = Arc::new(tokio::sync::Notify::new());
+
+    let db = test_database().await;
+    let dbos = DBOS::new(config("zero-timeout-app", &db));
+    let polls = {
+        let (reached, release) = (Arc::clone(&reached_gate), Arc::clone(&release_gate));
+        dbos.register_workflow("polls", move |()| {
+            let (reached, release) = (Arc::clone(&reached), Arc::clone(&release));
+            async move {
+                let empty: Option<String> = dbos::recv(None, Duration::ZERO).await?;
+                // Held until the test has sent, so the second receive has a message waiting.
+                reached.notify_one();
+                release.notified().await;
+                let waiting: Option<String> = dbos::recv(None, Duration::ZERO).await?;
+                dbos::step("after", || async { Ok(()) }).await?;
+                Ok::<_, dbos::Error>((empty, waiting))
+            }
+        })
+        .unwrap()
+    };
+    dbos.launch().await.expect("launch failed");
+
+    let handle = polls.start(()).await.expect("start failed");
+    let workflow_id = handle.workflow_id().to_owned();
+    dbos::__rt::timeout(DEADLINE, reached_gate.notified())
+        .await
+        .expect("the workflow never reached its gate");
+    dbos.send(&workflow_id, &"hello")
+        .await
+        .expect("send failed");
+    release_gate.notify_one();
+
+    let (empty, waiting) = dbos::__rt::timeout(DEADLINE, handle.result())
+        .await
+        .expect("the workflow never finished")
+        .expect("the workflow failed");
+    assert_eq!(
+        empty, None,
+        "nothing had been sent, and a zero timeout does not wait"
+    );
+    assert_eq!(
+        waiting,
+        Some("hello".to_owned()),
+        "a message waiting is taken"
+    );
+
+    let reader = reader(&db).await;
+    assert_eq!(
+        steps(&reader, &workflow_id).await,
+        [
+            (0, "DBOS.recv".to_owned()),
+            (2, "DBOS.recv".to_owned()),
+            (4, "after".to_owned()),
+        ],
+        "no deadline is recorded, and each receive still takes two ids",
+    );
+    let notifications = reader
+        .get_all_notifications(&workflow_id)
+        .await
+        .expect("read failed");
+    assert_eq!(
+        notifications.iter().map(|n| n.consumed).collect::<Vec<_>>(),
+        [true],
+        "the message was consumed",
+    );
+
+    dbos.shutdown().await;
+}
+
 /// **The default topic reads back as no topic, not as the sentinel it is stored under.**
 ///
 /// A message sent with no topic is written under a name every SDK recognises. Listing what a

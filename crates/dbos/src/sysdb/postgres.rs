@@ -9097,24 +9097,34 @@ impl PostgresSystemDatabase {
 
         // Recorded before the wait and replayed on recovery, so a receive that waited fifty of its
         // sixty seconds and crashed has ten left rather than sixty.
-        let deadline = self
-            .checkpoint_sleep(
-                workflow_id,
-                timeout_step_id,
-                timeout,
-                SleepKind::Deadline,
-                owner_xid,
+        //
+        // **A zero timeout records none**: it waits for nothing, so there is nothing to resume,
+        // and it looks once. Its id stays taken, so the steps after it keep theirs, and a deadline
+        // an earlier run recorded there is never read.
+        let deadline = if timeout.is_zero() {
+            None
+        } else {
+            Some(
+                self.checkpoint_sleep(
+                    workflow_id,
+                    timeout_step_id,
+                    timeout,
+                    SleepKind::Deadline,
+                    owner_xid,
+                )
+                .await
+                .inspect_err(|error| {
+                    deadline_answered.store(error.should_record(), Ordering::Relaxed);
+                })?,
             )
-            .await
-            .inspect_err(|error| {
-                deadline_answered.store(error.should_record(), Ordering::Relaxed);
-            })?;
+        };
         // On the monotonic clock from here on: the deadline is an instant on the database's clock,
-        // and this host's wall clock need not agree with it.
-        let until = deadline.arrives();
+        // and this host's wall clock need not agree with it. With no deadline, the time is already
+        // up.
+        let until = deadline.map_or_else(crate::rt::now, WakeTime::arrives);
         // When the step began, for the step it records at the end, on the database's clock as the
-        // deadline's reading carries it.
-        let started_at = deadline.clock.now();
+        // deadline's reading carries it. With no deadline the take reads the clock itself.
+        let started_at = deadline.map(|deadline| deadline.clock.now());
 
         /// What one take came back with.
         enum Take {
@@ -9162,14 +9172,6 @@ impl PostgresSystemDatabase {
             let remaining = until.saturating_duration_since(crate::rt::now());
 
             if has_message || remaining.is_zero() {
-                // Fixed here rather than inside the retry: `completed_at` is also what recognises
-                // this caller's own re-attempt after a lost acknowledgement, so it must not move
-                // between attempts.
-                let timing = StepTiming {
-                    started_at,
-                    completed_at: deadline.clock.now(),
-                };
-
                 // **One commit per take, and it has to be.** A message taken but not recorded is
                 // gone: the row is marked consumed, so a replay finds no step, takes nothing, and
                 // reports a timeout for a message that was delivered to nobody. A take that records
@@ -9192,14 +9194,25 @@ impl PostgresSystemDatabase {
                     let mut tx = pool.begin().await?;
                     // First, so a refusal rolls the consume back with it: the message stays for the
                     // workflow's new owner.
-                    self.check_owner_on(
-                        &mut tx,
-                        WorkflowOwner {
-                            workflow_id,
-                            owner_xid,
-                        },
-                    )
-                    .await?;
+                    let clock = self
+                        .check_owner_on(
+                            &mut tx,
+                            WorkflowOwner {
+                                workflow_id,
+                                owner_xid,
+                            },
+                        )
+                        .await?;
+                    // On the deadline's reading where there is one, and otherwise on this check's,
+                    // so a zero timeout's step is stamped on the database's clock too. Read per
+                    // attempt: the step check below shares this transaction, so an attempt that
+                    // committed and lost its acknowledgement is replayed by the next attempt's
+                    // check and never reaches the write.
+                    let completed_at = deadline.map_or(clock, |deadline| deadline.clock).now();
+                    let timing = StepTiming {
+                        started_at: started_at.unwrap_or(completed_at),
+                        completed_at,
+                    };
 
                     // The check that opened this call cannot stand in for this one: the wait
                     // between them is exactly when another execution of this workflow would have
@@ -9353,8 +9366,12 @@ impl PostgresSystemDatabase {
         // Waited for on the monotonic clock: a recorded deadline is an instant on the database's
         // clock, and this host's wall clock need not agree with it. The reading that comes with it
         // also stamps the step this records, so the stamps are on the database's clock too.
+        //
+        // **A zero timeout records none**: it waits for nothing, so there is nothing to resume,
+        // and it looks once. Its id stays taken, so the steps after it keep theirs, and a deadline
+        // an earlier run recorded there is never read.
         let (until, clock) = match caller {
-            Some(caller) => {
+            Some(caller) if !timeout.is_zero() => {
                 let deadline = self
                     .checkpoint_sleep(
                         caller.workflow_id,
@@ -9371,12 +9388,13 @@ impl PostgresSystemDatabase {
             }
             // Outside a workflow nothing is recorded, so the timeout is this process's alone. One
             // too large to represent is one that never elapses, which is what the caller asked for.
-            None => (crate::rt::now().checked_add(timeout), None),
+            // A zero timeout is up as it starts, in a workflow or not.
+            _ => (crate::rt::now().checked_add(timeout), None),
         };
         // When the step began, for the step it records at the end — so a workflow's timeline shows
-        // the wait, not the instant the answer was written down. A caller always comes with a
-        // reading; the local clock only stands in where nothing is recorded.
-        let started_at = clock.map_or_else(Timestamp::now, DatabaseTime::now);
+        // the wait, not the instant the answer was written down. With no deadline there was no
+        // wait, and the record reads the clock itself.
+        let started_at = clock.map(DatabaseTime::now);
 
         // Look, wait a bounded interval, look again. **This loop is what delivers** — a wakeup only
         // ever shortens the interval, so the wait is correct with nothing pushing at all, which is
@@ -9444,13 +9462,6 @@ impl PostgresSystemDatabase {
             return Ok(found);
         };
 
-        // Fixed here rather than inside the retry: `completed_at` is also what recognises this
-        // caller's own re-attempt after a lost acknowledgement, so it must not move between
-        // attempts.
-        let timing = StepTiming {
-            started_at,
-            completed_at: clock.map_or_else(Timestamp::now, DatabaseTime::now),
-        };
         let found = found.as_ref();
 
         // Two statements, and they have to be one commit: whether to record and the recording. The
@@ -9458,14 +9469,24 @@ impl PostgresSystemDatabase {
         // exactly when another execution of this workflow would have recorded its own answer.
         with_retry(&self.retry, "get_event", move || async move {
             let mut tx = pool.begin().await?;
-            self.check_owner_on(
-                &mut tx,
-                WorkflowOwner {
-                    workflow_id: caller.workflow_id,
-                    owner_xid: caller.owner_xid,
-                },
-            )
-            .await?;
+            let owner_clock = self
+                .check_owner_on(
+                    &mut tx,
+                    WorkflowOwner {
+                        workflow_id: caller.workflow_id,
+                        owner_xid: caller.owner_xid,
+                    },
+                )
+                .await?;
+            // On the deadline's reading where there is one, and otherwise on this check's, so a
+            // zero timeout's step is stamped on the database's clock too. Read per attempt: the
+            // step check below shares this transaction, so an attempt that committed and lost its
+            // acknowledgement is replayed by the next attempt's check and never reaches the write.
+            let completed_at = clock.unwrap_or(owner_clock).now();
+            let timing = StepTiming {
+                started_at: started_at.unwrap_or(completed_at),
+                completed_at,
+            };
             if let Some(step) = self
                 .check_step_on(
                     &mut tx,

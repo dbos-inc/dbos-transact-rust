@@ -279,13 +279,11 @@ async fn a_reading_workflow_is_checkpointed_and_a_reading_step_is_not() {
         }
     };
 
+    // A zero timeout waits for nothing, so the deadline's id is taken and left empty.
     assert_eq!(
         steps_of("in_workflow").await,
-        [
-            (0, "DBOS.getEvent".to_owned()),
-            (1, "DBOS.sleep".to_owned())
-        ],
-        "the read and its deadline are checkpointed"
+        [(0, "DBOS.getEvent".to_owned())],
+        "the read is checkpointed, and a zero timeout records no deadline"
     );
     assert_eq!(
         steps_of("in_step").await,
@@ -294,10 +292,7 @@ async fn a_reading_workflow_is_checkpointed_and_a_reading_step_is_not() {
     );
     assert_eq!(
         steps_of("via_instance").await,
-        [
-            (0, "DBOS.getEvent".to_owned()),
-            (1, "DBOS.sleep".to_owned())
-        ],
+        [(0, "DBOS.getEvent".to_owned())],
         "the instance method checkpoints a workflow's read the same way"
     );
 
@@ -429,7 +424,7 @@ async fn library_calls_driven_out_of_build_order_keep_the_ids_they_were_built_wi
             let d = dbos::step("after", || async { Ok(()) });
             assert_eq!(
                 (a.step_id(), b.step_id(), c.step_id(), d.step_id()),
-                // A read is two steps, so the one after it is two on: the deadline holds id 3.
+                // A read takes two ids, so the one after it is two on: the deadline's is 3.
                 (Some(0), Some(1), Some(2), Some(4)),
                 "the ids were taken at the call, in source order, before anything was polled"
             );
@@ -470,10 +465,10 @@ async fn library_calls_driven_out_of_build_order_keep_the_ids_they_were_built_wi
         [
             (0, "DBOS.sleep"),
             (1, "DBOS.setEvent"),
-            // A read is two steps, and the deadline's id comes from the counter directly behind
-            // the read's — which is what says the pair was not split by the poll order either.
+            // A read takes two ids, and a zero timeout records nothing at the deadline's, so the
+            // step after the read is two on — which is what says the pair was not split by the
+            // poll order either.
             (2, "DBOS.getEvent"),
-            (3, "DBOS.sleep"),
             (4, "after"),
         ],
         "the ids follow the order the calls were built in, not the order they were polled in",
