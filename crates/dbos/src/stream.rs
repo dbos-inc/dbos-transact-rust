@@ -206,7 +206,7 @@ where
                     ctx.owner_xid(),
                     WrittenBy::Step,
                 ),
-                StepPlacement::Outside | StepPlacement::ClientConnection => {
+                StepPlacement::Outside => {
                     unreachable!("a stream write is placed from the ambient workflow's own context")
                 }
             };

@@ -1406,9 +1406,9 @@ pub(crate) fn placed_workflow_id(chosen: Option<&str>, placement: &StepPlacement
                 step_id: *step_id,
             }),
         ),
-        StepPlacement::Outside
-        | StepPlacement::InsideStep { .. }
-        | StepPlacement::ClientConnection => child_workflow_id(chosen, None),
+        StepPlacement::Outside | StepPlacement::InsideStep { .. } => {
+            child_workflow_id(chosen, None)
+        }
     }
 }
 
@@ -1888,12 +1888,8 @@ impl StartPlacement {
                 step_id: *step_id,
             }),
             // `Outside` is a root start, which is the common case. `InsideStep` never reaches
-            // here — [`WorkflowRef::place`] turns it into [`Error::InsideStep`] — and
-            // `ClientConnection` cannot arise at all, since the connection the placement was
-            // taken against is this instance's own and a client's is never that.
-            StepPlacement::Outside
-            | StepPlacement::InsideStep { .. }
-            | StepPlacement::ClientConnection => None,
+            // here — [`WorkflowRef::place`] turns it into [`Error::InsideStep`].
+            StepPlacement::Outside | StepPlacement::InsideStep { .. } => None,
         }
     }
 }
