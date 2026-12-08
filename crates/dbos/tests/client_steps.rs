@@ -12,7 +12,7 @@ use dbos::{
     RunOptions, ScheduleChange, ScheduleFilter, ScheduleSpec, ScheduledWorkflowInput, SendMessage,
     Serializer, StartOptions, WorkflowDelay, WorkflowHandle, WorkflowIdReusePolicy, WorkflowRef,
 };
-use dbos_test_support::{TestDatabase, raw_database, test_database};
+use dbos_test_support::{Backend, TestDatabase, raw_database, test_database};
 
 const APP_VERSION: &str = "1.0.0";
 /// A queue no executor polls, so what is enqueued on it stays where it is.
@@ -1171,8 +1171,28 @@ async fn database_to_break() -> TestDatabase {
 
 /// Renames the `dbos` schema of `db` away, so every call to it fails on an undefined table.
 async fn break_schema(db: &TestDatabase) {
+    let pool = db.pool().await;
+    // CockroachDB refuses to rename a schema while one of its functions reads one of its
+    // tables. The engine calls none of them, so they are dropped and not restored.
+    if db.backend() == Backend::Cockroach {
+        let functions: Vec<(String, String)> = sqlx::query_as(
+            "SELECT proname::text, pg_get_function_identity_arguments(oid)::text \
+             FROM pg_proc WHERE pronamespace = 'dbos'::regnamespace",
+        )
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+        for (name, arguments) in functions {
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                r#"DROP FUNCTION "dbos"."{name}"({arguments})"#
+            )))
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+    }
     sqlx::query(r#"ALTER SCHEMA "dbos" RENAME TO "dbos_gone""#)
-        .execute(&db.pool().await)
+        .execute(&pool)
         .await
         .unwrap();
 }
