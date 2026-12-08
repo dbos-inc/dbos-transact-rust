@@ -33,16 +33,17 @@
 //! its connection goes back to the pool, and a peer takes over within an interval.
 
 use std::future::Future;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::task::Poll;
 use std::time::Duration;
 
 use tracing::Instrument;
 
 use crate::dequeue::random_unit;
 use crate::instance::Executor;
-use crate::scheduler::catch_panic;
 use crate::sysdb::{BackgroundJobLock, Error, SystemDatabase};
 use crate::workflow::{Role, spawn_tracked};
 
@@ -307,6 +308,30 @@ impl BackgroundJobs {
         };
         lock.release().await;
         outcome
+    }
+}
+
+/// Runs the future `work`, with a panic out of it as an error. One that panicked is dropped, which
+/// rolls back a transaction it held.
+async fn catch_panic<Fut: Future>(work: Fut) -> Result<Fut::Output, String> {
+    let mut work = std::pin::pin!(work);
+    std::future::poll_fn(
+        |cx| match catch_unwind(AssertUnwindSafe(|| work.as_mut().poll(cx))) {
+            Ok(polled) => polled.map(Ok),
+            Err(payload) => Poll::Ready(Err(panic_detail(&*payload))),
+        },
+    )
+    .await
+}
+
+fn panic_detail(payload: &(dyn std::any::Any + Send)) -> String {
+    let message = payload
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| payload.downcast_ref::<String>().map(String::as_str));
+    match message {
+        Some(message) => format!("panicked: {message}"),
+        None => "panicked".to_owned(),
     }
 }
 
