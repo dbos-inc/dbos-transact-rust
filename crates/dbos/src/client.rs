@@ -39,6 +39,15 @@
 //! From a workflow body each call is a step of that workflow, named `DBOSClient.<operation>`.
 //! Inside a step, and outside a workflow, a call is plain.
 //!
+//! **A call is recorded after it returns**, through the workflow's own connection, so a workflow
+//! that crashes between the two makes the call again on recovery. A second
+//! [`cancel`](Client::cancel), [`resume`](Client::resume) or [`delete`](Client::delete) is
+//! harmless, and a second [`enqueue`](Client::enqueue) finds the row the first one wrote. A
+//! [`send`](Client::send) without a
+//! [`SendMessage::idempotency_key`](crate::SendMessage::idempotency_key) delivers twice, and a
+//! [`fork`](Client::fork) without a [`Fork::forked_id`](crate::Fork::forked_id) forks twice: give
+//! them one when a duplicate matters.
+//!
 //! What this module holds is the part that is a client's alone: connecting without an executor.
 //! The surfaces a client shares with an application live with their types — enqueueing a workflow
 //! by name in [`enqueue`](crate::enqueue), the queue operations in [`queue`](crate::queue),
