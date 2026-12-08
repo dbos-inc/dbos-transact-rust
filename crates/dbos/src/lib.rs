@@ -283,6 +283,8 @@ mod test_hooks;
 #[cfg(feature = "engine")]
 mod alert;
 #[cfg(feature = "engine")]
+mod auto_upgrade;
+#[cfg(feature = "engine")]
 mod background_jobs;
 #[cfg(feature = "engine")]
 mod checkpoint;

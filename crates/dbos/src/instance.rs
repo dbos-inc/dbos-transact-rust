@@ -446,8 +446,9 @@ impl Executor {
     /// **The monitors outlive the drain** because a workflow still running may be waiting on the
     /// timeout sweep to record that its deadline has passed, and because a draining holder of the
     /// background-jobs lock is still the process its peers wait on to sweep. Aborting them drops
-    /// the lock, so a peer takes over. **The system database closes last**, so everything before it
-    /// could still checkpoint.
+    /// the lock, so a peer takes over. Auto upgrade stops first, so no pass runs once the lock it
+    /// runs under is gone. **The system database closes last**, so everything before it could
+    /// still checkpoint.
     ///
     /// The Conductor client stops between the two: after the drain, so Conductor sees the executor
     /// alive while it runs workflows, and before the pool it reads through.
@@ -619,6 +620,11 @@ impl DBOS {
     /// the Conductor client from [`Config::enterprise`], failing with [`Error::Config`] if none is
     /// registered.
     ///
+    /// With [`Config::auto_upgrade`] on, or a workflow registered with
+    /// [`WorkflowOptions::auto_upgrade`](crate::WorkflowOptions::auto_upgrade), launch also starts
+    /// auto upgrade from [`Config::enterprise`], failing with [`Error::Config`] if none is
+    /// registered.
+    ///
     /// With a Transact Enterprise feature turned on, launch first asks DBOS Conductor whether the
     /// [`transact_enterprise_key`](Config::transact_enterprise_key)'s organization is entitled to
     /// it, before connecting to anything, and fails with [`Error::Entitlement`] if Conductor
@@ -723,8 +729,8 @@ impl DBOS {
     ///    meanwhile. Which ones are still running is logged once a second.
     /// 3. **Whatever is still running at the deadline is cancelled**, and logged by id. Its row is
     ///    left `PENDING`, so it is recovered from its last checkpoint rather than marked failed.
-    /// 4. The background jobs stop, after the wait: a workflow still running may be waiting on the
-    ///    timeout sweep.
+    /// 4. Auto upgrade stops, then the background jobs, after the wait: a workflow still running
+    ///    may be waiting on the timeout sweep.
     /// 5. The Conductor client stops, if there is one.
     /// 6. The system database closes last, so a workflow finishing during the wait can still
     ///    checkpoint.
