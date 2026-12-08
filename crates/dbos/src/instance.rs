@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 
 use crate::alert::AlertHandler;
+use crate::background_jobs::BackgroundLease;
 use crate::config::Config;
 use crate::db_connection::{ApplicationConnection, DbConnection};
 use crate::enterprise::{ConductorConnection, EnterpriseEngine};
@@ -42,6 +43,8 @@ pub struct Executor {
     monitor_tasks: Tasks,
     /// Cancelled when shutdown begins, which is what the producers' loops watch to stop.
     stopping: CancellationToken,
+    /// Whether this process holds its version's background-jobs lock.
+    background_lease: BackgroundLease,
     /// The Conductor client, if configured: built by [`start`](Self::start), stopped by
     /// [`close`](Self::close).
     conductor: std::sync::Mutex<Option<Box<dyn ConductorConnection>>>,
@@ -156,6 +159,7 @@ impl Executor {
             workflow_tasks: Tasks::default(),
             monitor_tasks: Tasks::default(),
             stopping: CancellationToken::new(),
+            background_lease: BackgroundLease::default(),
             conductor: std::sync::Mutex::new(conductor),
         };
         Ok((executor, recovered))
@@ -232,6 +236,12 @@ impl Executor {
             () = self.stopping.cancelled() => false,
             () = crate::rt::sleep(duration) => true,
         }
+    }
+
+    /// Whether this process holds its version's background-jobs lock: set and cleared by the
+    /// background-jobs loop.
+    pub(crate) fn background_lease(&self) -> &BackgroundLease {
+        &self.background_lease
     }
 
     /// Whether shutdown has begun, for a producer about to start a pass.
