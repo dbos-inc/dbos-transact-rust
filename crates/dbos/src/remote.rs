@@ -15,8 +15,8 @@ use crate::sysdb::types::{
 const EVENT_POLLING_INTERVAL: Duration = Duration::from_secs(1);
 
 /// A client's requests through Conductor, with values encoded as stored. Implemented by the
-/// enterprise crate. A failed request is never made again. Dropped with the client and the last
-/// handle made from it, which tells the connection to stop.
+/// enterprise crate. A failed request is never made again. Dropped once the client, its clones and
+/// every handle made from it are gone, which tells the connection to stop.
 #[async_trait::async_trait]
 pub trait ConductorClient: Send + Sync + 'static {
     /// Waits for the connection to Conductor to open, for at most ten seconds. A refusal by

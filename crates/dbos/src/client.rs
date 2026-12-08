@@ -420,6 +420,10 @@ impl ClientConfig {
 /// window may go out after the drop returns or not at all. [`close`](Self::close) is how a client
 /// is put away deliberately, and is what a process that connects repeatedly wants.
 ///
+/// Dropping a client connected through Conductor stops its connection, without waiting for it,
+/// once the client, its clones and every handle made from it are gone; [`close`](Self::close)
+/// stops it and waits.
+///
 /// ```no_run
 /// # async fn f() -> dbos::Result<()> {
 /// use dbos::{Client, ClientConfig, WorkflowHandle};
