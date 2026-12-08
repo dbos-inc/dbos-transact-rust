@@ -123,8 +123,10 @@ type JobFuture = Pin<Box<dyn Future<Output = Result<(), Error>> + Send>>;
 
 /// One job, run once per pass by the holder.
 pub(crate) struct Job {
-    /// What a failure is logged as.
+    /// The `job` field a failure is logged with.
     name: &'static str,
+    /// The message a failure is logged with.
+    failure: &'static str,
     run: Box<dyn Fn() -> JobFuture + Send + Sync>,
 }
 
@@ -136,7 +138,26 @@ impl Job {
     {
         Self {
             name,
+            failure: "a background job failed",
             run: Box::new(move || Box::pin(run())),
+        }
+    }
+
+    /// Logs a failure with `failure` as its message.
+    pub(crate) fn logged_as(self, failure: &'static str) -> Self {
+        Self { failure, ..self }
+    }
+
+    /// Runs the job once. A failure, a panic included, is logged and costs nothing else.
+    pub(crate) async fn run_contained(&self) {
+        match catch_panic(async { (self.run)().await }).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                tracing::warn!(job = self.name, %error, "{}", self.failure);
+            }
+            Err(detail) => {
+                tracing::warn!(job = self.name, "{}: it {detail}", self.failure);
+            }
         }
     }
 }
@@ -281,15 +302,7 @@ impl BackgroundJobs {
             for job in &self.jobs {
                 // A panic is that job's failure too, so it costs neither the jobs after it nor the
                 // loop.
-                match catch_panic(async { (job.run)().await }).await {
-                    Ok(Ok(())) => {}
-                    Ok(Err(error)) => {
-                        tracing::warn!(job = job.name, %error, "a background job failed");
-                    }
-                    Err(detail) => {
-                        tracing::warn!(job = job.name, "a background job failed: it {detail}");
-                    }
-                }
+                job.run_contained().await;
             }
             let elapsed = crate::rt::now().saturating_duration_since(started);
             crate::rt::sleep(self.interval.saturating_sub(elapsed)).await;
@@ -330,7 +343,7 @@ fn panic_detail(payload: &(dyn std::any::Any + Send)) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::sync::Mutex;
     use std::time::Instant;
 
@@ -358,7 +371,7 @@ mod tests {
     }
 
     /// Waits up to five seconds for `condition`, and fails the test if it never holds.
-    async fn eventually(what: &str, mut condition: impl FnMut() -> bool) {
+    pub(crate) async fn eventually(what: &str, mut condition: impl FnMut() -> bool) {
         for _ in 0..100 {
             if condition() {
                 return;

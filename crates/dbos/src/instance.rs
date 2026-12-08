@@ -48,6 +48,7 @@ pub struct Executor {
     /// Whether this process holds its version's background-jobs lock.
     background_lease: Arc<BackgroundLease>,
     auto_upgrade: Option<Arc<dyn AutoUpgradePass>>, // built at launch when a workflow is enrolled
+    auto_upgrade_task: std::sync::Mutex<Option<crate::rt::JoinHandle<()>>>, // stopped by `close`
     /// The Conductor client, if configured: built by [`start`](Self::start), stopped by
     /// [`close`](Self::close).
     conductor: std::sync::Mutex<Option<Box<dyn ConductorConnection>>>,
@@ -186,6 +187,7 @@ impl Executor {
             stopping: CancellationToken::new(),
             background_lease,
             auto_upgrade,
+            auto_upgrade_task: std::sync::Mutex::default(),
             conductor: std::sync::Mutex::new(conductor),
         };
         Ok((executor, recovered))
@@ -268,6 +270,19 @@ impl Executor {
     /// background-jobs loop.
     pub(crate) fn background_lease(&self) -> &BackgroundLease {
         &self.background_lease
+    }
+
+    /// The auto-upgrade pass, if a workflow is enrolled.
+    pub(crate) fn auto_upgrade(&self) -> Option<&Arc<dyn AutoUpgradePass>> {
+        self.auto_upgrade.as_ref()
+    }
+
+    /// Keeps the auto-upgrade loop's task, for [`close`](Self::close) to stop first.
+    pub(crate) fn hold_auto_upgrade_task(&self, task: crate::rt::JoinHandle<()>) {
+        *self
+            .auto_upgrade_task
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(task);
     }
 
     /// Whether shutdown has begun, for a producer about to start a pass.
@@ -437,6 +452,15 @@ impl Executor {
     /// The Conductor client stops between the two: after the drain, so Conductor sees the executor
     /// alive while it runs workflows, and before the pool it reads through.
     pub(crate) async fn close(&self) {
+        let auto_upgrade = self
+            .auto_upgrade_task
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(task) = auto_upgrade {
+            task.abort();
+            let _ = task.await;
+        }
         self.monitor_tasks.abort_all().await;
         let conductor = self.conductor().take();
         if let Some(mut conductor) = conductor
@@ -662,6 +686,7 @@ impl DBOS {
         // version holds their lock, so a workflow nobody is running still times out.
         crate::background_jobs::spawn(Arc::clone(&executor));
         crate::dequeue::spawn(Arc::clone(&executor));
+        crate::auto_upgrade::spawn(&executor, self.0.config.auto_upgrade_interval());
         // Last, so Conductor meets a fully running executor.
         executor.start_conductor();
         Ok(())
