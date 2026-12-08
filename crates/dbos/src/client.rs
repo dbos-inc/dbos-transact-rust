@@ -34,6 +34,11 @@
 //! **It has no application version of its own**, so it stamps none unless an enqueue names one.
 //! A client's binary is not the application's.
 //!
+//! # From a workflow
+//!
+//! From a workflow body each call is a step of that workflow, named `DBOSClient.<operation>`.
+//! Inside a step, and outside a workflow, a call is plain.
+//!
 //! What this module holds is the part that is a client's alone: connecting without an executor.
 //! The surfaces a client shares with an application live with their types — enqueueing a workflow
 //! by name in [`enqueue`](crate::enqueue), the queue operations in [`queue`](crate::queue),
@@ -44,6 +49,8 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::checkpoint::PendingStep;
+use crate::client_step::{AsValue, Via, ViaEach, client_step, names};
 use crate::config::SYSTEM_DATABASE_URL_ENV;
 use crate::db_connection::DbConnection;
 use crate::error::{Error, Result};
@@ -381,14 +388,24 @@ impl Client {
     /// caller who has an id and does not want a handle. Absence is a value here rather than
     /// [`Error::WorkflowNotFound`], because a client asking after an id it was given has every
     /// reason to be told plainly that it does not exist.
-    pub async fn workflow_status(&self, workflow_id: &str) -> Result<Option<WorkflowStatus>> {
-        Ok(self
-            .0
-            .sysdb()
-            .get_workflow(workflow_id)
-            .await
-            .map_err(Error::from_sysdb)?
-            .map(|row| row.status))
+    ///
+    /// From a workflow body it is a step, recorded as `DBOSClient.getWorkflow`.
+    pub fn workflow_status(&self, workflow_id: &str) -> PendingStep<'_, Option<WorkflowStatus>> {
+        let db_conn = Arc::clone(&self.0);
+        let workflow_id = workflow_id.to_owned();
+        client_step(
+            names::GET_WORKFLOW,
+            Ok(()),
+            move |()| async move {
+                Ok(db_conn
+                    .sysdb()
+                    .get_workflow(&workflow_id)
+                    .await
+                    .map_err(Error::from_sysdb)?
+                    .map(|row| row.status))
+            },
+            AsValue,
+        )
     }
 
     /// Registers a queue, or reports the one already registered under this name.

@@ -3574,9 +3574,10 @@ async fn self_targeting_is_refused_through_any_ancestor_and_among_other_ids() {
     dbos.shutdown().await;
 }
 
-/// **A client is outside every workflow, even one driven from inside a workflow's code**, so its
-/// cancel of the very workflow running it is not refused: the cancel lands, and the workflow stops
-/// at its next step.
+/// **A client's cancel of the very workflow running it is not refused**: the cancel lands. The
+/// call is a step of that workflow, and its record is refused because the workflow is now
+/// cancelled, so the call reports [`Error::WorkflowCancelled`] and the workflow stops there,
+/// with nothing recorded.
 #[tokio::test]
 async fn a_client_inside_a_workflow_may_cancel_that_workflow() {
     let db = test_database().await;
@@ -3594,8 +3595,13 @@ async fn a_client_inside_a_workflow_may_cancel_that_workflow() {
             move |own_id: String| {
                 let (client, answer) = (client.clone(), Arc::clone(&answer));
                 async move {
-                    let cancelled = client.cancel(&own_id).await.map_err(|e| e.to_string());
-                    *answer.lock().unwrap() = Some(cancelled);
+                    let cancelled = client.cancel(&own_id).await;
+                    let stopped = matches!(
+                        &cancelled,
+                        Err(Error::WorkflowCancelled { workflow_id }) if *workflow_id == own_id
+                    );
+                    *answer.lock().unwrap() = Some(stopped);
+                    cancelled?;
                     dbos::step("after", || async { Ok::<_, Error>(()) }).await
                 }
             }
@@ -3618,15 +3624,24 @@ async fn a_client_inside_a_workflow_may_cancel_that_workflow() {
     .expect("the workflow never finished");
     assert_eq!(
         *answer.lock().unwrap(),
-        Some(Ok(())),
-        "the client's cancel was refused"
+        Some(true),
+        "the client's cancel did not report its own workflow cancelled"
     );
     assert!(
         outcome.is_err(),
         "the cancelled workflow finished: {outcome:?}"
     );
-    let row = reader(&db).await.get_workflow(id).await.unwrap().unwrap();
+    let reader = reader(&db).await;
+    let row = reader.get_workflow(id).await.unwrap().unwrap();
     assert_eq!(row.status, WorkflowStatus::Cancelled);
+    assert!(
+        reader
+            .list_workflow_steps(id, true, None, None, None)
+            .await
+            .unwrap()
+            .is_empty(),
+        "a step was recorded for a cancelled workflow"
+    );
 
     dbos.shutdown().await;
 }
