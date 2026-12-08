@@ -635,8 +635,9 @@ pub mod __test_hooks {
 pub mod __enterprise {
     pub use crate::alert::AlertHandler;
     pub use crate::enterprise::{
-        ConductorConnection, ConductorOptions, EnterpriseEngine, EnterpriseProvider,
-        EntitlementAnswer, EntitlementFailure, EntitlementRequest, PostgresAccess, RequestHeader,
+        ConductorConnection, ConductorOptions, EncodedEnqueue, EnterpriseEngine,
+        EnterpriseProvider, EntitlementAnswer, EntitlementFailure, EntitlementRequest,
+        PostgresAccess, RequestHeader,
     };
     // The key the enterprise crate's advisory locks take, derived as the queue claims' keys are.
     pub use crate::sysdb::lock_keys::advisory_lock_key;
