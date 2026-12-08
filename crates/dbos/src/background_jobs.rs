@@ -769,14 +769,15 @@ mod tests {
         if skip_lock(&db) {
             return;
         }
-        // Short, so a hold that went idle instead of renewing would lose its session mid-test.
-        let idle_timeout = Duration::from_millis(500);
+        // Shorter than the peer's watch, so a hold that went idle instead of renewing would lose
+        // its session mid-test, and twenty intervals long, so a stalled runner does not.
+        let idle_timeout = Duration::from_secs(2);
         let runs = Arc::new(AtomicU64::new(0));
         let lease = Arc::new(BackgroundLease::default());
         let jobs = BackgroundJobs {
             lock_name: "hold_jobs".to_owned(),
             interval: Duration::from_millis(100),
-            hold: Duration::from_secs(3),
+            hold: Duration::from_secs(5),
             idle_timeout,
             jobs: vec![Job::new("job", {
                 let runs = Arc::clone(&runs);
@@ -794,7 +795,7 @@ mod tests {
         eventually("the lease to be taken", || lease.held()).await;
 
         let peer = handle(db.pool().await);
-        let deadline = Instant::now() + Duration::from_secs(2);
+        let deadline = Instant::now() + Duration::from_secs(3);
         while Instant::now() < deadline {
             let taken = peer
                 .take_background_job_lock("hold_jobs", idle_timeout)
