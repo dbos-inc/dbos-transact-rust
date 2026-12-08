@@ -468,13 +468,6 @@ impl std::fmt::Debug for EnterpriseEngine {
     }
 }
 
-/// The single-`bigint` advisory lock key for the lock named `name`, derived as this crate's queue
-/// claim keys are. The derivation, part of the on-database protocol, is stated on
-/// `crate::sysdb::postgres::lock_keys::advisory_lock_key`.
-pub fn advisory_lock_key(name: &str) -> i64 {
-    crate::sysdb::postgres::lock_keys::advisory_lock_key(name)
-}
-
 /// The enterprise crate and options launch connects to Conductor with, if `target` is set. Fails
 /// when no enterprise crate is registered.
 pub(crate) fn resolve_conductor(
@@ -522,20 +515,6 @@ mod tests {
         ) -> Result<Box<dyn ConductorConnection>> {
             Err(crate::Error::Config("no Conductor here".to_owned()))
         }
-    }
-
-    /// The retention lock's key for schema `dbos`, a fixed vector of the on-database protocol.
-    #[test]
-    fn an_advisory_lock_key_is_the_leading_bytes_of_the_names_sha256() {
-        assert_eq!(
-            advisory_lock_key("dbos.retention.dbos"),
-            7208852302618897048
-        );
-        // SHA-256("") begins e3b0c442 98fc1c14: the sign bit set, so the key is negative.
-        assert_eq!(
-            advisory_lock_key(""),
-            i64::from_be_bytes([0xe3, 0xb0, 0xc4, 0x42, 0x98, 0xfc, 0x1c, 0x14])
-        );
     }
 
     /// The access reads the system database handle's own answer, and an answer it learns first

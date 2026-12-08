@@ -27,7 +27,7 @@ fn sha256(text: &str) -> [u8; 32] {
 /// **Part of the on-database protocol**: every process that names a lock the same way takes the
 /// same key, whatever its language, so they exclude each other. The enterprise crate reaches this
 /// through `dbos::__enterprise::advisory_lock_key`.
-pub(crate) fn advisory_lock_key(name: &str) -> i64 {
+pub fn advisory_lock_key(name: &str) -> i64 {
     let digest = sha256(name);
     i64::from_be_bytes(digest[..8].try_into().expect("eight bytes"))
 }
@@ -49,7 +49,7 @@ pub(crate) fn queue_claim_lock_key(schema: &str, queue: &str, partition: Option<
 ///
 /// Bytes 4–7 of the SHA-256 of `["dbos.partition_claim", schema, queue]`, read as a big-endian
 /// signed integer, which is the low half of that name's `bigint` key.
-pub(super) fn partition_claim_queue_id(schema: &str, queue: &str) -> i32 {
+pub(crate) fn partition_claim_queue_id(schema: &str, queue: &str) -> i32 {
     let name = lock_name(&[Some("dbos.partition_claim"), Some(schema), Some(queue)]);
     let digest = sha256(&name);
     i32::from_be_bytes(digest[4..8].try_into().expect("four bytes"))
@@ -57,7 +57,7 @@ pub(super) fn partition_claim_queue_id(schema: &str, queue: &str) -> i32 {
 
 /// The second of the sweep's two `int` keys: the first four bytes of the SHA-256 of the
 /// partition key itself, read as a big-endian signed integer.
-pub(super) fn partition_claim_lock_id(partition: &str) -> i32 {
+pub(crate) fn partition_claim_lock_id(partition: &str) -> i32 {
     let digest = sha256(partition);
     i32::from_be_bytes(digest[..4].try_into().expect("four bytes"))
 }
@@ -65,8 +65,23 @@ pub(super) fn partition_claim_lock_id(partition: &str) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::{
-        lock_name, partition_claim_lock_id, partition_claim_queue_id, queue_claim_lock_key,
+        advisory_lock_key, lock_name, partition_claim_lock_id, partition_claim_queue_id,
+        queue_claim_lock_key,
     };
+
+    /// The retention lock's key for schema `dbos`, a fixed vector of the on-database protocol.
+    #[test]
+    fn an_advisory_lock_key_is_the_leading_bytes_of_the_names_sha256() {
+        assert_eq!(
+            advisory_lock_key("dbos.retention.dbos"),
+            7208852302618897048
+        );
+        // SHA-256("") begins e3b0c442 98fc1c14: the sign bit set, so the key is negative.
+        assert_eq!(
+            advisory_lock_key(""),
+            i64::from_be_bytes([0xe3, 0xb0, 0xc4, 0x42, 0x98, 0xfc, 0x1c, 0x14])
+        );
+    }
 
     /// **The claim lock keys follow the on-database protocol's formula**, or claimers in different
     /// languages on the same queue would take different locks and both spend the budget.

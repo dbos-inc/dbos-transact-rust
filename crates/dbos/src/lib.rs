@@ -635,8 +635,9 @@ pub mod __enterprise {
     pub use crate::enterprise::{
         ConductorConnection, ConductorOptions, EnterpriseEngine, EnterpriseProvider,
         EntitlementAnswer, EntitlementFailure, EntitlementRequest, PostgresAccess, RequestHeader,
-        advisory_lock_key,
     };
+    // The key the enterprise crate's advisory locks take, derived as the queue claims' keys are.
+    pub use crate::sysdb::lock_keys::advisory_lock_key;
     // What `PostgresAccess::dialect` answers.
     pub use crate::sysdb::migrations::Dialect;
     // The driver `PostgresAccess` speaks, so that the enterprise crate names the same one.

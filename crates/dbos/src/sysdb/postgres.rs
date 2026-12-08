@@ -65,12 +65,6 @@
 mod listener;
 mod notifier;
 
-// The advisory lock keys of the on-database lock protocol: pure derivations, here because advisory
-// locks are this backend's.
-pub(crate) mod lock_keys;
-
-use lock_keys::{partition_claim_lock_id, partition_claim_queue_id, queue_claim_lock_key};
-
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use async_trait::async_trait;
@@ -79,6 +73,7 @@ use sqlx::{AssertSqlSafe, PgPool, Row};
 
 use self::listener::Listener;
 use self::notifier::Notifier;
+use super::lock_keys::{partition_claim_lock_id, partition_claim_queue_id, queue_claim_lock_key};
 use super::migrations::{self, quote_identifier};
 use super::notify::{
     EVENTS_CHANNEL, Registry, STREAMS_CHANNEL, event_key, message_key, stream_key,

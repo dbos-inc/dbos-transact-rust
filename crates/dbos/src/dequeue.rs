@@ -1306,7 +1306,7 @@ mod tests {
         db: &dbos_test_support::TestDatabase,
         partition: Option<&str>,
     ) -> sqlx::Transaction<'static, sqlx::Postgres> {
-        let key = crate::sysdb::postgres::lock_keys::queue_claim_lock_key(
+        let key = crate::sysdb::lock_keys::queue_claim_lock_key(
             crate::sysdb::DEFAULT_SCHEMA,
             "walked",
             partition,
