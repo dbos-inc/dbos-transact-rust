@@ -56,6 +56,7 @@ use crate::db_connection::DbConnection;
 use crate::error::{Error, Result};
 use crate::handle::WorkflowHandle;
 use crate::identity::validate_app_name;
+use crate::queue::QueueCheckpoint;
 use crate::serialization::Serializer;
 use crate::sysdb::DEFAULT_SCHEMA;
 use crate::sysdb::types::WorkflowStatus;
@@ -427,6 +428,9 @@ impl Client {
     /// database. Give the client an [`app_name`](ClientConfig::app_name) to get the refusal
     /// [`QueueConflict`] describes.
     ///
+    /// From a workflow body it is a step, recorded as `DBOSClient.registerQueue` with the queue's
+    /// configuration, from which a replay rebuilds the queue.
+    ///
     /// ```no_run
     /// # async fn f(client: &dbos::Client) -> dbos::Result<()> {
     /// let queue = client.register_queue("fleet", dbos::QueueOptions {
@@ -435,21 +439,31 @@ impl Client {
     /// }, dbos::QueueConflict::AlwaysUpdate).await?;
     /// # Ok(()) }
     /// ```
-    pub async fn register_queue(
+    pub fn register_queue<'a>(
         &self,
-        name: &str,
+        name: &'a str,
         options: QueueOptions,
         on_conflict: QueueConflict,
-    ) -> Result<Queue> {
-        // `None`: a client runs none of the application's code, so it has no version to be the
-        // latest of. That is also what refuses `UpdateIfLatestVersion` — the registration reports
-        // the missing version rather than guessing at an answer.
-        self.0
-            .register_queue(name, options, on_conflict, None)
-            .await
+    ) -> PendingStep<'a, Queue> {
+        let db_conn = Arc::clone(&self.0);
+        client_step(
+            names::REGISTER_QUEUE,
+            Ok(()),
+            // `None`: a client runs none of the application's code, so it has no version to be the
+            // latest of. That is also what refuses `UpdateIfLatestVersion` — the registration
+            // reports the missing version rather than guessing at an answer.
+            move |()| async move {
+                db_conn
+                    .register_queue(name, options, on_conflict, None)
+                    .await
+            },
+            Via::<QueueCheckpoint>::new(),
+        )
     }
 
     /// The queue registered under this name, or `None` if there is none.
+    ///
+    /// A plain read wherever it is called: not a step, from a workflow body either.
     pub async fn queue(&self, name: &str) -> Result<Option<Queue>> {
         self.0.queue(name).await
     }
@@ -457,8 +471,15 @@ impl Client {
     /// Every queue this client's application can see: its own, plus the unclaimed ones.
     ///
     /// A nameless client sees every queue, which is the read half of what namelessness means.
-    pub async fn list_queues(&self) -> Result<Vec<Queue>> {
-        self.0.list_queues().await
+    /// From a workflow body it is a step, recorded as `DBOSClient.listQueues`.
+    pub fn list_queues(&self) -> PendingStep<'_, Vec<Queue>> {
+        let db_conn = Arc::clone(&self.0);
+        client_step(
+            names::LIST_QUEUES,
+            Ok(()),
+            move |()| async move { db_conn.list_queues().await },
+            ViaEach::<QueueCheckpoint>::new(),
+        )
     }
 
     /// Changes a registered queue's limits, leaving what the change does not name.
@@ -466,13 +487,29 @@ impl Client {
     /// The whole fleet picks the change up within a poll, without a restart — which is what makes
     /// this worth having on a client rather than only in the application: the process that decides
     /// a queue should slow down is rarely one of the processes draining it.
-    pub async fn update_queue(&self, name: &str, change: QueueChange) -> Result<Queue> {
-        self.0.update_queue(name, change).await
+    ///
+    /// From a workflow body it is a step, recorded as `DBOSClient.updateQueue`.
+    pub fn update_queue<'a>(&self, name: &'a str, change: QueueChange) -> PendingStep<'a, Queue> {
+        let db_conn = Arc::clone(&self.0);
+        client_step(
+            names::UPDATE_QUEUE,
+            Ok(()),
+            move |()| async move { db_conn.update_queue(name, change).await },
+            Via::<QueueCheckpoint>::new(),
+        )
     }
 
     /// Removes a queue's registration, leaving whatever was enqueued on it where it stands.
-    pub async fn delete_queue(&self, name: &str) -> Result<()> {
-        self.0.delete_queue(name).await
+    ///
+    /// From a workflow body it is a step, recorded as `DBOSClient.deleteQueue`.
+    pub fn delete_queue<'a>(&self, name: &'a str) -> PendingStep<'a, ()> {
+        let db_conn = Arc::clone(&self.0);
+        client_step(
+            names::DELETE_QUEUE,
+            Ok(()),
+            move |()| async move { db_conn.delete_queue(name).await },
+            AsValue,
+        )
     }
 
     /// The connection this client talks through, for surfaces implemented against one.

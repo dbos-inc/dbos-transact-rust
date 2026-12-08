@@ -76,6 +76,66 @@ pub struct Queue {
     polling_interval: Duration,
 }
 
+/// A queue's configuration, as a client step records it and a replay rebuilds the queue from.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) struct QueueCheckpoint {
+    name: String,
+    concurrency: Option<i32>,
+    worker_concurrency: Option<i32>,
+    rate_limit: Option<RateLimitCheckpoint>,
+    partition_concurrency: Option<i32>,
+    partition_worker_concurrency: Option<i32>,
+    partition_rate_limit: Option<RateLimitCheckpoint>,
+    polling_interval: Duration,
+}
+
+/// A [`RateLimit`] in a [`QueueCheckpoint`].
+#[derive(serde::Serialize, serde::Deserialize)]
+struct RateLimitCheckpoint {
+    limit: i32,
+    period: Duration,
+}
+
+impl RateLimitCheckpoint {
+    fn of(limit: Option<RateLimit>) -> Option<Self> {
+        limit.map(|RateLimit { limit, period }| Self { limit, period })
+    }
+
+    fn rate_limit(this: Option<Self>) -> Option<RateLimit> {
+        this.map(|Self { limit, period }| RateLimit { limit, period })
+    }
+}
+
+impl From<&Queue> for QueueCheckpoint {
+    fn from(queue: &Queue) -> Self {
+        Self {
+            name: queue.name.clone(),
+            concurrency: queue.concurrency,
+            worker_concurrency: queue.worker_concurrency,
+            rate_limit: RateLimitCheckpoint::of(queue.rate_limit),
+            partition_concurrency: queue.partition_concurrency,
+            partition_worker_concurrency: queue.partition_worker_concurrency,
+            partition_rate_limit: RateLimitCheckpoint::of(queue.partition_rate_limit),
+            polling_interval: queue.polling_interval,
+        }
+    }
+}
+
+impl From<QueueCheckpoint> for Queue {
+    fn from(checkpoint: QueueCheckpoint) -> Self {
+        Self {
+            name: checkpoint.name,
+            concurrency: checkpoint.concurrency,
+            worker_concurrency: checkpoint.worker_concurrency,
+            rate_limit: RateLimitCheckpoint::rate_limit(checkpoint.rate_limit),
+            partition_concurrency: checkpoint.partition_concurrency,
+            partition_worker_concurrency: checkpoint.partition_worker_concurrency,
+            partition_rate_limit: RateLimitCheckpoint::rate_limit(checkpoint.partition_rate_limit),
+            polling_interval: checkpoint.polling_interval,
+        }
+    }
+}
+
 impl Queue {
     /// Builds the receipt from the row that was read back.
     fn from_record(record: QueueRecord) -> Self {

@@ -2764,7 +2764,9 @@ impl DequeueStop {
 ///
 /// The registry is what lets a firing schedule stamp the *latest* version, so only executors
 /// running that code dequeue it, and what [`WorkflowRecord::app_version`] refers to.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// Serializable so a client's listing from a workflow body can be recorded as a step.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct VersionInfo {
     /// The application that registered this version, or `None` if it is unclaimed.
     pub app_name: Option<String>,

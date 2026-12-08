@@ -4,8 +4,13 @@
 //! Every executor registers its version at launch, and the **latest** version, the one with the
 //! highest timestamp, is what an enqueue that names no version runs on. Promoting a version moves
 //! its timestamp past every other's, so promoting an older one is a rollback. Both an application
-//! and a [`Client`] can read the registry and promote a version.
+//! and a [`Client`] can read the registry and promote a version. A client's call from a workflow
+//! body is a step of that workflow, under a `DBOSClient.` name.
 
+use std::sync::Arc;
+
+use crate::checkpoint::PendingStep;
+use crate::client_step::{AsValue, client_step, names};
 use crate::db_connection::DbConnection;
 use crate::error::{Error, Result};
 use crate::sysdb::types::VersionInfo;
@@ -54,16 +59,31 @@ impl Client {
     /// client answers that question for its own application only — a peer's versions are not in
     /// the listing, and nothing here reads them, which is why a tool that has to see every
     /// application leaves [`app_name`](crate::ClientConfig::app_name) unset.
-    pub async fn list_app_versions(&self) -> Result<Vec<VersionInfo>> {
-        self.db_connection().list_app_versions().await
+    ///
+    /// From a workflow body it is a step, recorded as `DBOSClient.listApplicationVersions`.
+    pub fn list_app_versions(&self) -> PendingStep<'_, Vec<VersionInfo>> {
+        let db_conn = Arc::clone(self.db_connection());
+        client_step(
+            names::LIST_APPLICATION_VERSIONS,
+            Ok(()),
+            move |()| async move { db_conn.list_app_versions().await },
+            AsValue,
+        )
     }
 
     /// The version a rolling deploy currently prefers, or `None` if none is registered.
     ///
     /// Scoped to this client's application, or across all of them when it is nameless. Latest by
     /// its registered timestamp rather than by creation, which is how a rollback is expressed.
-    pub async fn latest_app_version(&self) -> Result<Option<VersionInfo>> {
-        self.db_connection().latest_app_version().await
+    /// From a workflow body it is a step, recorded as `DBOSClient.getLatestApplicationVersion`.
+    pub fn latest_app_version(&self) -> PendingStep<'_, Option<VersionInfo>> {
+        let db_conn = Arc::clone(self.db_connection());
+        client_step(
+            names::GET_LATEST_APPLICATION_VERSION,
+            Ok(()),
+            move |()| async move { db_conn.latest_app_version().await },
+            AsValue,
+        )
     }
 
     /// Promotes an already-registered version to be the latest, by moving its timestamp to now on
@@ -90,16 +110,22 @@ impl Client {
     /// promotes whatever version it names, a peer's included. Whether that is what namelessness is
     /// for or a gap is an open question shared with the other SDKs on the same database.
     ///
+    /// From a workflow body it is a step, recorded as `DBOSClient.setLatestApplicationVersion`.
+    ///
     /// ```no_run
     /// # async fn f(client: &dbos::Client) -> dbos::Result<()> {
     /// // Roll the fleet back to the version before the bad deploy.
     /// client.set_latest_app_version("1.4.2").await?;
     /// # Ok(()) }
     /// ```
-    pub async fn set_latest_app_version(&self, version_name: &str) -> Result<()> {
-        self.db_connection()
-            .set_latest_app_version(version_name, None)
-            .await
+    pub fn set_latest_app_version<'a>(&self, version_name: &'a str) -> PendingStep<'a, ()> {
+        let db_conn = Arc::clone(self.db_connection());
+        client_step(
+            names::SET_LATEST_APPLICATION_VERSION,
+            Ok(()),
+            move |()| async move { db_conn.set_latest_app_version(version_name, None).await },
+            AsValue,
+        )
     }
 
     /// Promotes a version on behalf of the application that registered it.
@@ -116,20 +142,30 @@ impl Client {
     /// A version some *third* application registered is still refused — naming an application is
     /// how a caller says which fleet it means, not a way around ownership.
     ///
+    /// From a workflow body it is a step, recorded as `DBOSClient.setLatestApplicationVersion`.
+    ///
     /// ```no_run
     /// # async fn f(client: &dbos::Client) -> dbos::Result<()> {
     /// // One operator tool, rolling a peer application back.
     /// client.set_latest_app_version_for("1.4.2", "billing").await?;
     /// # Ok(()) }
     /// ```
-    pub async fn set_latest_app_version_for(
+    pub fn set_latest_app_version_for<'a>(
         &self,
-        version_name: &str,
-        app_name: &str,
-    ) -> Result<()> {
-        self.db_connection()
-            .set_latest_app_version(version_name, Some(app_name))
-            .await
+        version_name: &'a str,
+        app_name: &'a str,
+    ) -> PendingStep<'a, ()> {
+        let db_conn = Arc::clone(self.db_connection());
+        client_step(
+            names::SET_LATEST_APPLICATION_VERSION,
+            Ok(()),
+            move |()| async move {
+                db_conn
+                    .set_latest_app_version(version_name, Some(app_name))
+                    .await
+            },
+            AsValue,
+        )
     }
 }
 
