@@ -11,7 +11,7 @@ use crate::config::Config;
 use crate::db_connection::{ApplicationConnection, DbConnection};
 use crate::enterprise::{ConductorConnection, EnterpriseEngine};
 use crate::identity::{Environment, Identity};
-use crate::registry::{Registry, RegistrySnapshot};
+use crate::registry::{QualifiedWorkflowName, Registry, RegistrySnapshot};
 use crate::serialization::Serializer;
 use crate::sysdb::SystemDatabase;
 use crate::workflow::{Role, Tasks};
@@ -62,8 +62,9 @@ impl Executor {
     /// a workflow started the instant launch returns is `PENDING` under this executor's id too,
     /// and a sweep running any later would tear it off its runner and offer it to the fleet. It is
     /// one write rather than a list of workflows to run, so nothing about it is backgrounded.
-    async fn start(
+    pub(crate) async fn start(
         config: &Config,
+        env: &Environment,
         workflows: RegistrySnapshot,
         alert_handler: Option<AlertHandler>,
     ) -> Result<(Self, Vec<String>)> {
@@ -76,7 +77,6 @@ impl Executor {
             );
         }
 
-        let env = Environment::read();
         // The name, the version and the executor id are the deployment's business as much as the
         // configuration's, and one place reconciles them.
         let Identity {
@@ -87,13 +87,21 @@ impl Executor {
             conductor_target,
             self_recovery,
             discarded_executor_id,
-        } = crate::identity::resolve(config, &env)?;
+        } = crate::identity::resolve(config, env)?;
         // Before connecting, so a missing enterprise crate fails fast.
         let conductor = crate::enterprise::resolve_conductor(config, conductor_target)?;
+        let auto_upgrade_workflows: Arc<[QualifiedWorkflowName]> =
+            crate::auto_upgrade::enrolled(&workflows, config.auto_upgrade).into();
+        let mut features = crate::entitlements::enabled_features(config);
+        if !auto_upgrade_workflows.is_empty()
+            && !features.contains(&crate::entitlements::AUTO_UPGRADE)
+        {
+            features.push(crate::entitlements::AUTO_UPGRADE);
+        }
         // Every enterprise feature needs Conductor to report the organization entitled to it.
         // Checked before anything is connected, so a refusal fails launch cleanly.
-        crate::entitlements::require(&crate::entitlements::enabled_features(config), config, &env)
-            .await?;
+        crate::entitlements::require(&features, config, env).await?;
+        let auto_upgrade = crate::auto_upgrade::enterprise(config, &auto_upgrade_workflows)?;
 
         let ApplicationConnection { db_conn, postgres } =
             DbConnection::for_application(config, &executor_id, &app_name).await?;
@@ -588,16 +596,22 @@ impl DBOS {
         // the two and be handed back a `WorkflowRef` for a workflow this executor will not have.
         let workflows = self.0.registry.snapshot();
         let alert_handler = self.0.registry.alert_handler();
-        let (executor, recovered) =
-            match Executor::start(&self.0.config, workflows, alert_handler).await {
-                Ok(started) => started,
-                Err(error) => {
-                    // Nothing was installed, so nothing holds the snapshot and registration is open
-                    // again. Leaving it frozen would make one failed launch permanent.
-                    self.0.registry.thaw();
-                    return Err(error);
-                }
-            };
+        let (executor, recovered) = match Executor::start(
+            &self.0.config,
+            &Environment::read(),
+            workflows,
+            alert_handler,
+        )
+        .await
+        {
+            Ok(started) => started,
+            Err(error) => {
+                // Nothing was installed, so nothing holds the snapshot and registration is open
+                // again. Leaving it frozen would make one failed launch permanent.
+                self.0.registry.thaw();
+                return Err(error);
+            }
+        };
         let executor = Arc::new(executor);
         *self.write_executor() = Some(Arc::clone(&executor));
         // Recovery already happened, inside `Executor::start`: it is one write, and doing it before
