@@ -72,6 +72,7 @@ pub const PARTITIONED_DEQUEUE_BATCH_SIZE: std::num::NonZeroUsize =
     std::num::NonZeroUsize::new(64).unwrap();
 
 pub mod error;
+pub(crate) mod lock_keys;
 mod masked_url;
 pub mod migrations;
 pub(crate) mod notify;

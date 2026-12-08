@@ -17,7 +17,7 @@ use crate::db_connection::DbConnection;
 use crate::identity::ConductorTarget;
 use crate::registry::RegistrySnapshot;
 use crate::sysdb::SystemDatabase;
-use crate::sysdb::migrations::quote_identifier;
+use crate::sysdb::migrations::{Dialect, quote_identifier};
 use crate::sysdb::postgres::PostgresSystemDatabase;
 use crate::sysdb::retry::RetryPolicy;
 use crate::{Error, Result};
@@ -378,6 +378,9 @@ pub struct PostgresAccess {
     pool: sqlx::PgPool,
     schema: String,
     retry: RetryPolicy,
+    /// The system database handle's own cell, so that what it learned at launch is read here
+    /// without asking, and an answer either side learns first serves both.
+    dialect: Arc<tokio::sync::OnceCell<Dialect>>,
 }
 
 impl PostgresAccess {
@@ -386,7 +389,22 @@ impl PostgresAccess {
             pool: sysdb.pool().clone(),
             schema: sysdb.schema().to_owned(),
             retry: sysdb.retry_policy(),
+            dialect: Arc::clone(sysdb.dialect_cell()),
         }
+    }
+
+    /// Which server the system database is: PostgreSQL or CockroachDB.
+    ///
+    /// **CockroachDB accepts the advisory lock functions and grants every call**, so a lock taken
+    /// there excludes nothing while reading as if it did; and it has no `VACUUM`. SQL that relies
+    /// on either asks here first.
+    ///
+    /// An executor's system database learned this when it connected, so the answer is read
+    /// without I/O. Otherwise the first call asks the server, retried as
+    /// [`with_retry`](Self::with_retry) retries, and the answer is kept; a failed ask is not, so
+    /// the next call asks again.
+    pub async fn dialect(&self) -> std::result::Result<Dialect, crate::sysdb::Error> {
+        crate::sysdb::postgres::cached_dialect(&self.dialect, &self.pool, &self.retry).await
     }
 
     /// The executor's pool.
@@ -497,6 +515,56 @@ mod tests {
         ) -> Result<Box<dyn ConductorConnection>> {
             Err(crate::Error::Config("no Conductor here".to_owned()))
         }
+    }
+
+    /// The access reads the system database handle's own answer, and an answer it learns first
+    /// is the handle's too.
+    #[tokio::test]
+    async fn the_dialect_is_the_servers_and_shared_with_the_system_database() {
+        let db = dbos_test_support::test_database().await;
+        let sysdb = PostgresSystemDatabase::from_pool(
+            db.pool().await,
+            &crate::sysdb::postgres::Settings::default(),
+        );
+        let expected = match db.backend() {
+            dbos_test_support::Backend::Postgres => Dialect::Postgres,
+            dbos_test_support::Backend::Cockroach => Dialect::Cockroach,
+        };
+        let access = PostgresAccess::of(&sysdb);
+        assert_eq!(sysdb.dialect_cell().get(), None, "from_pool asks nothing");
+
+        assert_eq!(access.dialect().await.unwrap(), expected);
+        assert_eq!(sysdb.dialect_cell().get(), Some(&expected));
+
+        // A handle made after the answer is known reads it without asking: the pool is closed,
+        // so an ask would fail.
+        let later = PostgresAccess::of(&sysdb);
+        sysdb.pool().close().await;
+        assert_eq!(later.dialect().await.unwrap(), expected);
+    }
+
+    /// An ask that fails leaves no answer behind, so the next call asks again.
+    #[tokio::test]
+    async fn a_failed_ask_for_the_dialect_is_not_remembered() {
+        let db = dbos_test_support::test_database().await;
+        let sysdb = PostgresSystemDatabase::from_pool(
+            db.pool().await,
+            &crate::sysdb::postgres::Settings::default(),
+        );
+        let expected = match db.backend() {
+            dbos_test_support::Backend::Postgres => Dialect::Postgres,
+            dbos_test_support::Backend::Cockroach => Dialect::Cockroach,
+        };
+        let mut access = PostgresAccess::of(&sysdb);
+        sysdb.pool().close().await;
+
+        assert!(access.dialect().await.is_err());
+        assert_eq!(sysdb.dialect_cell().get(), None);
+
+        // The same handle on a working pool: only a fresh ask can answer now.
+        access.pool = db.pool().await;
+        assert_eq!(access.dialect().await, Ok(expected));
+        assert_eq!(sysdb.dialect_cell().get(), Some(&expected));
     }
 
     #[test]

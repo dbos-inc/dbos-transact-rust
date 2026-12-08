@@ -73,6 +73,7 @@ use sqlx::{AssertSqlSafe, PgPool, Row};
 
 use self::listener::Listener;
 use self::notifier::Notifier;
+use super::lock_keys::{partition_claim_lock_id, partition_claim_queue_id, queue_claim_lock_key};
 use super::migrations::{self, quote_identifier};
 use super::notify::{
     EVENTS_CHANNEL, Registry, STREAMS_CHANNEL, event_key, message_key, stream_key,
@@ -537,7 +538,10 @@ pub struct PostgresSystemDatabase {
     /// Set by [`connect`](Self::connect), which asks the server once for everything that needs to
     /// know. A handle made by [`from_pool`](Self::from_pool) does no I/O, so its first caller asks;
     /// see [`dialect`](Self::dialect).
-    dialect: tokio::sync::OnceCell<migrations::Dialect>,
+    ///
+    /// Shared with the enterprise crate's handle on the same pool, so that it reads this answer
+    /// rather than asking again, and an answer either learns first serves both.
+    dialect: Arc<tokio::sync::OnceCell<migrations::Dialect>>,
     retry: RetryPolicy,
     /// See [`Settings::partition_sweep_cap`].
     partition_sweep_cap: u32,
@@ -692,7 +696,7 @@ impl PostgresSystemDatabase {
             notifier_task: std::sync::Mutex::default(),
             tables: Tables::new(config.settings.schema),
             schema: config.settings.schema.to_owned(),
-            dialect: tokio::sync::OnceCell::new_with(Some(dialect)),
+            dialect: Arc::new(tokio::sync::OnceCell::new_with(Some(dialect))),
             retry: config.settings.retry,
             partition_sweep_cap: config.settings.partition_sweep_cap,
             partition_batch_size: config.settings.partition_batch_size,
@@ -799,7 +803,7 @@ impl PostgresSystemDatabase {
 
     /// The pool this handle runs its statements on, for a caller that writes SQL of its own.
     ///
-    /// This and the next two are read only by the enterprise crate's handle, which is part of the
+    /// This and the next three are read only by the enterprise crate's handle, which is part of the
     /// engine.
     #[cfg(feature = "engine")]
     pub(crate) fn pool(&self) -> &PgPool {
@@ -816,6 +820,12 @@ impl PostgresSystemDatabase {
     #[cfg(feature = "engine")]
     pub(crate) fn retry_policy(&self) -> RetryPolicy {
         self.retry
+    }
+
+    /// The cell that holds which server this is, for a handle on the same pool to share.
+    #[cfg(feature = "engine")]
+    pub(crate) fn dialect_cell(&self) -> &Arc<tokio::sync::OnceCell<migrations::Dialect>> {
+        &self.dialect
     }
 
     /// Wraps an existing pool, assuming the schema is already migrated.
@@ -849,7 +859,7 @@ impl PostgresSystemDatabase {
             notifier_task: std::sync::Mutex::default(),
             tables: Tables::new(settings.schema),
             schema: settings.schema.to_owned(),
-            dialect: tokio::sync::OnceCell::new(),
+            dialect: Arc::default(),
             retry: settings.retry,
             partition_sweep_cap: settings.partition_sweep_cap,
             partition_batch_size: settings.partition_batch_size,
@@ -870,70 +880,28 @@ impl PostgresSystemDatabase {
     }
 
     /// Which server this is, asking it only if [`connect`](Self::connect) did not.
-    ///
-    /// The ask is retried like any statement, since a claim that needs the answer should wait out
-    /// a lost connection rather than fail on it. A failed ask is not remembered, so the next caller
-    /// asks again; an answer is, since a handle's server cannot change dialect.
     async fn dialect(&self) -> Result<migrations::Dialect, Error> {
-        let pool = &self.pool;
-        self.dialect
-            .get_or_try_init(|| {
-                with_retry(&self.retry, "detect_dialect", move || async move {
-                    Ok(migrations::runner::ask_dialect(pool).await?)
-                })
-            })
-            .await
-            .copied()
+        cached_dialect(&self.dialect, &self.pool, &self.retry).await
     }
 }
 
-/// A claim lock's name: its parts as a compact JSON array.
+/// Which server `pool` reaches, read from `cell`, or asked once and kept there.
 ///
-/// **A claim lock's name is part of the on-database protocol**, so claimers in any language on the
-/// same queue take the same lock and exclude each other. That makes the exact text part of the
-/// protocol: no whitespace, `null` for a missing part, quotes, backslashes and control characters
-/// escaped, and every other character, non-ASCII included, written as itself — which is what
-/// `serde_json` writes.
-fn lock_name(parts: &[Option<&str>]) -> String {
-    serde_json::to_string(parts).expect("a list of strings always serializes")
-}
-
-/// The SHA-256 of `text`'s UTF-8 bytes, from which the claim lock keys are read.
-fn sha256(text: &str) -> [u8; 32] {
-    use sha2::Digest;
-    sha2::Sha256::digest(text.as_bytes()).into()
-}
-
-/// The `bigint` advisory lock a claim spending a shared budget takes.
-///
-/// The first eight bytes of the SHA-256 of `["dbos.queue_claim", schema, queue, partition]`, read
-/// as a big-endian signed integer. `partition` is `None` for a claim that locks the whole queue.
-pub(crate) fn queue_claim_lock_key(schema: &str, queue: &str, partition: Option<&str>) -> i64 {
-    let name = lock_name(&[
-        Some("dbos.queue_claim"),
-        Some(schema),
-        Some(queue),
-        partition,
-    ]);
-    let digest = sha256(&name);
-    i64::from_be_bytes(digest[..8].try_into().expect("eight bytes"))
-}
-
-/// The first of the two `int` keys the partitioned sweep locks each partition with: the queue's.
-///
-/// Bytes 4–7 of the SHA-256 of `["dbos.partition_claim", schema, queue]`, read as a big-endian
-/// signed integer, which is the low half of that name's `bigint` key.
-fn partition_claim_queue_id(schema: &str, queue: &str) -> i32 {
-    let name = lock_name(&[Some("dbos.partition_claim"), Some(schema), Some(queue)]);
-    let digest = sha256(&name);
-    i32::from_be_bytes(digest[4..8].try_into().expect("four bytes"))
-}
-
-/// The second of the sweep's two `int` keys: the first four bytes of the SHA-256 of the
-/// partition key itself, read as a big-endian signed integer.
-fn partition_claim_lock_id(partition: &str) -> i32 {
-    let digest = sha256(partition);
-    i32::from_be_bytes(digest[..4].try_into().expect("four bytes"))
+/// The ask is retried under `retry` like any statement, since a caller that needs the answer
+/// should wait out a lost connection rather than fail on it. A failed ask is not remembered, so
+/// the next caller asks again; an answer is, since a pool's server cannot change dialect.
+pub(crate) async fn cached_dialect(
+    cell: &tokio::sync::OnceCell<migrations::Dialect>,
+    pool: &PgPool,
+    retry: &RetryPolicy,
+) -> Result<migrations::Dialect, Error> {
+    cell.get_or_try_init(|| {
+        with_retry(retry, "detect_dialect", move || async move {
+            Ok(migrations::runner::ask_dialect(pool).await?)
+        })
+    })
+    .await
+    .copied()
 }
 
 impl Drop for PostgresSystemDatabase {
@@ -9946,7 +9914,6 @@ mod tests {
     use super::{
         AssertSqlSafe, NOW_MS_SQL, PgSeverity, PollingConcurrency, PostgresSystemDatabase,
         RetryPolicy, Settings, classify_sqlstate, is_transport_failure, latest_version_sql,
-        lock_name, partition_claim_lock_id, partition_claim_queue_id, queue_claim_lock_key,
         split_database, status_list_sql, step_listing_query, timed_out_sweep_sql, with_retry,
     };
     use crate::sysdb::types::{
@@ -11758,64 +11725,6 @@ mod tests {
             ),
             "the adoption is the parent's alone"
         );
-    }
-
-    /// **The claim lock keys follow the on-database protocol's formula**, or claimers in different
-    /// languages on the same queue would take different locks and both spend the budget.
-    ///
-    /// The expected values pin that formula: the name as compact JSON, then the SHA-256 of its
-    /// UTF-8 bytes read big-endian — its first eight bytes for a claim lock, bytes 4–7 of the
-    /// partition-claim name and bytes 0–3 of the partition key's own hash for the sweep's pair.
-    #[test]
-    fn claim_lock_keys_follow_the_shared_formula() {
-        // The name itself, character for character.
-        assert_eq!(
-            lock_name(&[Some("dbos.queue_claim"), Some("dbos"), Some("orders"), None]),
-            r#"["dbos.queue_claim","dbos","orders",null]"#
-        );
-        assert_eq!(
-            lock_name(&[Some("q\"\u{1}\u{8}\u{c}\u{7f}\u{2028}é😀")]),
-            "[\"q\\\"\\u0001\\b\\f\u{7f}\u{2028}é😀\"]",
-            "quotes and control characters escaped, nothing else"
-        );
-
-        for (schema, queue, partition, key) in [
-            ("dbos", "orders", None, 8929993115748756812),
-            ("dbos", "orders", Some("alpha"), -5914539597006512337),
-            (
-                "my_schema",
-                "queue \"q\"",
-                Some("ключ-é😀"),
-                -5686958513727008818,
-            ),
-            (
-                "dbos",
-                "tab\tq",
-                Some("line\nbreak\\"),
-                -3481558939802086868,
-            ),
-            (
-                "dbos",
-                "q\u{1}\u{8}\u{c}\u{7f}\u{2028}",
-                None,
-                -6693096782072589637,
-            ),
-        ] {
-            assert_eq!(
-                queue_claim_lock_key(schema, queue, partition),
-                key,
-                "{schema} {queue:?} {partition:?}"
-            );
-        }
-
-        assert_eq!(partition_claim_queue_id("dbos", "orders"), 90898642);
-        for (partition, id) in [
-            ("alpha", -1898711379),
-            ("p0", 379280258),
-            ("ключ-é😀", 1192220896),
-        ] {
-            assert_eq!(partition_claim_lock_id(partition), id, "{partition:?}");
-        }
     }
 
     /// A plain `ENQUEUED` row of `queue`, under the partition key `key` when given.
