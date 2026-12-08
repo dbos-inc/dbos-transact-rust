@@ -470,9 +470,9 @@ impl std::fmt::Debug for EnterpriseEngine {
 
 /// The single-`bigint` advisory lock key for the lock named `name`, derived as this crate's queue
 /// claim keys are. The derivation, part of the on-database protocol, is stated on
-/// `crate::sysdb::postgres::advisory_lock_key`.
+/// `crate::sysdb::postgres::lock_keys::advisory_lock_key`.
 pub fn advisory_lock_key(name: &str) -> i64 {
-    crate::sysdb::postgres::advisory_lock_key(name)
+    crate::sysdb::postgres::lock_keys::advisory_lock_key(name)
 }
 
 /// The enterprise crate and options launch connects to Conductor with, if `target` is set. Fails
