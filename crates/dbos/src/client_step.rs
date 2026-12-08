@@ -1,5 +1,6 @@
 //! A [`Client`](crate::Client)'s calls from a workflow body, as steps of that workflow.
 
+use std::borrow::Cow;
 use std::future::Future;
 use std::marker::PhantomData;
 use std::sync::Arc;
@@ -7,13 +8,13 @@ use std::sync::Arc;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
-use crate::checkpoint::{PendingStep, StepPlacement, StepWriter, revive};
+use crate::checkpoint::{PendingStep, RecordedOutput, StepCodec, StepPlacement};
 use crate::context::Ctx;
 use crate::db_connection::DbConnection;
-use crate::error::{EncodedError, EngineOnly, Error, Result};
+use crate::error::{Error, Result};
 use crate::handle::WorkflowHandle;
-use crate::serialization::{Serializer, decode_tagged, encode, encode_error};
-use crate::sysdb::types::{EncodedValue, Outcome, StepTiming, Timestamp};
+use crate::serialization::{Serializer, decode_tagged};
+use crate::sysdb::types::{EncodedValue, Timestamp};
 
 /// The step names a client's calls record.
 pub(crate) mod names {
@@ -63,57 +64,38 @@ pub(crate) mod names {
         "DBOSClient.setLatestApplicationVersion";
 }
 
-/// What a client step records of its answer: the output column and the tag it is encoded under.
-pub(crate) struct RecordedOutput {
-    pub(crate) output: Option<String>,
-    pub(crate) serialization: Option<String>,
-}
-
-impl RecordedOutput {
-    /// `value` in the workflow's serializer.
-    pub(crate) fn encoded<T: Serialize>(value: &T, serializer: &Serializer) -> Result<Self> {
-        Ok(Self {
-            output: Some(encode(value, &serializer.encoding(), "client step output")?),
-            serialization: Some(serializer.name().to_owned()),
-        })
-    }
-}
-
-/// How a client step records what its call answered, and how a replay rebuilds the answer from the
-/// record.
-pub(crate) trait ClientRecord<T>: Send {
-    /// What the caller is handed: the call's answer, or the record's on a replay.
-    type Out;
-    /// What to record of `answer`, in the workflow's `serializer`.
-    fn record(&self, answer: &T, serializer: &Serializer) -> Result<RecordedOutput>;
-    /// What the caller is handed for the call's `answer`.
+/// What a client's first run hands back for its call's answer, where a replay hands back what the
+/// codec decodes.
+pub(crate) trait ClientRecord<T>: StepCodec<T> {
     fn finish(self, answer: T) -> Result<Self::Out>;
-    /// The answer a replay returns: from the recorded output and its tag, read with the workflow's
-    /// `serializer`.
-    fn replay(
-        self,
-        output: Option<&str>,
-        tag: Option<&str>,
-        serializer: &Serializer,
-    ) -> Result<Self::Out>;
 }
+
+/// What the client steps name their output in a refusal.
+const OUTPUT: &str = "client step output";
 
 /// A value that records as itself.
 pub(crate) struct AsValue;
 
-impl<T: Serialize + DeserializeOwned> ClientRecord<T> for AsValue {
+impl<T: Serialize + DeserializeOwned> StepCodec<T> for AsValue {
     type Out = T;
 
+    fn encode<'a>(&self, answer: &'a T, serializer: &'a Serializer) -> Result<RecordedOutput<'a>> {
+        RecordedOutput::encoded(answer, serializer, OUTPUT)
+    }
+
+    fn decode(
+        &self,
+        output: Option<&str>,
+        tag: Option<&str>,
+        serializer: &Serializer,
+    ) -> Result<T> {
+        decode_tagged(output, tag, serializer, OUTPUT)
+    }
+}
+
+impl<T: Serialize + DeserializeOwned> ClientRecord<T> for AsValue {
     fn finish(self, answer: T) -> Result<T> {
         Ok(answer)
-    }
-
-    fn record(&self, answer: &T, serializer: &Serializer) -> Result<RecordedOutput> {
-        RecordedOutput::encoded(answer, serializer)
-    }
-
-    fn replay(self, output: Option<&str>, tag: Option<&str>, serializer: &Serializer) -> Result<T> {
-        decode_tagged(output, tag, serializer, "client step output")
     }
 }
 
@@ -126,24 +108,35 @@ impl<C> Via<C> {
     }
 }
 
-impl<T, C> ClientRecord<T> for Via<C>
+impl<T, C> StepCodec<T> for Via<C>
 where
     C: for<'x> From<&'x T> + Serialize + DeserializeOwned,
     T: From<C>,
 {
     type Out = T;
 
+    fn encode<'a>(&self, answer: &'a T, serializer: &'a Serializer) -> Result<RecordedOutput<'a>> {
+        RecordedOutput::encoded(&C::from(answer), serializer, OUTPUT)
+    }
+
+    fn decode(
+        &self,
+        output: Option<&str>,
+        tag: Option<&str>,
+        serializer: &Serializer,
+    ) -> Result<T> {
+        let checkpoint: C = decode_tagged(output, tag, serializer, OUTPUT)?;
+        Ok(T::from(checkpoint))
+    }
+}
+
+impl<T, C> ClientRecord<T> for Via<C>
+where
+    C: for<'x> From<&'x T> + Serialize + DeserializeOwned,
+    T: From<C>,
+{
     fn finish(self, answer: T) -> Result<T> {
         Ok(answer)
-    }
-
-    fn record(&self, answer: &T, serializer: &Serializer) -> Result<RecordedOutput> {
-        RecordedOutput::encoded(&C::from(answer), serializer)
-    }
-
-    fn replay(self, output: Option<&str>, tag: Option<&str>, serializer: &Serializer) -> Result<T> {
-        let checkpoint: C = decode_tagged(output, tag, serializer, "client step output")?;
-        Ok(T::from(checkpoint))
     }
 }
 
@@ -156,30 +149,66 @@ impl<C> ViaEach<C> {
     }
 }
 
-impl<T, C> ClientRecord<Vec<T>> for ViaEach<C>
+impl<T, C> StepCodec<Vec<T>> for ViaEach<C>
 where
     C: for<'x> From<&'x T> + Serialize + DeserializeOwned,
     T: From<C>,
 {
     type Out = Vec<T>;
 
-    fn finish(self, answer: Vec<T>) -> Result<Vec<T>> {
-        Ok(answer)
-    }
-
-    fn record(&self, answer: &Vec<T>, serializer: &Serializer) -> Result<RecordedOutput> {
+    fn encode<'a>(
+        &self,
+        answer: &'a Vec<T>,
+        serializer: &'a Serializer,
+    ) -> Result<RecordedOutput<'a>> {
         let checkpoints: Vec<C> = answer.iter().map(C::from).collect();
-        RecordedOutput::encoded(&checkpoints, serializer)
+        RecordedOutput::encoded(&checkpoints, serializer, OUTPUT)
     }
 
-    fn replay(
-        self,
+    fn decode(
+        &self,
         output: Option<&str>,
         tag: Option<&str>,
         serializer: &Serializer,
     ) -> Result<Vec<T>> {
-        let checkpoints: Vec<C> = decode_tagged(output, tag, serializer, "client step output")?;
+        let checkpoints: Vec<C> = decode_tagged(output, tag, serializer, OUTPUT)?;
         Ok(checkpoints.into_iter().map(T::from).collect())
+    }
+}
+
+impl<T, C> ClientRecord<Vec<T>> for ViaEach<C>
+where
+    C: for<'x> From<&'x T> + Serialize + DeserializeOwned,
+    T: From<C>,
+{
+    fn finish(self, answer: Vec<T>) -> Result<Vec<T>> {
+        Ok(answer)
+    }
+}
+
+impl<T, C> StepCodec<Option<T>> for ViaEach<C>
+where
+    C: for<'x> From<&'x T> + Serialize + DeserializeOwned,
+    T: From<C>,
+{
+    type Out = Option<T>;
+
+    fn encode<'a>(
+        &self,
+        answer: &'a Option<T>,
+        serializer: &'a Serializer,
+    ) -> Result<RecordedOutput<'a>> {
+        RecordedOutput::encoded(&answer.as_ref().map(C::from), serializer, OUTPUT)
+    }
+
+    fn decode(
+        &self,
+        output: Option<&str>,
+        tag: Option<&str>,
+        serializer: &Serializer,
+    ) -> Result<Option<T>> {
+        let checkpoint: Option<C> = decode_tagged(output, tag, serializer, OUTPUT)?;
+        Ok(checkpoint.map(T::from))
     }
 }
 
@@ -188,24 +217,8 @@ where
     C: for<'x> From<&'x T> + Serialize + DeserializeOwned,
     T: From<C>,
 {
-    type Out = Option<T>;
-
     fn finish(self, answer: Option<T>) -> Result<Option<T>> {
         Ok(answer)
-    }
-
-    fn record(&self, answer: &Option<T>, serializer: &Serializer) -> Result<RecordedOutput> {
-        RecordedOutput::encoded(&answer.as_ref().map(C::from), serializer)
-    }
-
-    fn replay(
-        self,
-        output: Option<&str>,
-        tag: Option<&str>,
-        serializer: &Serializer,
-    ) -> Result<Option<T>> {
-        let checkpoint: Option<C> = decode_tagged(output, tag, serializer, "client step output")?;
-        Ok(checkpoint.map(T::from))
     }
 }
 
@@ -217,101 +230,98 @@ impl<T> AsEncoded<T> {
     pub(crate) fn new(client: Arc<DbConnection>) -> Self {
         Self(client, PhantomData)
     }
+}
 
-    fn decode(
+impl<T: DeserializeOwned> StepCodec<Option<EncodedValue>> for AsEncoded<T> {
+    type Out = Option<T>;
+
+    fn encode<'a>(
         &self,
-        output: Option<&str>,
-        tag: Option<&str>,
-        what: &'static str,
-    ) -> Result<Option<T>>
-    where
-        T: DeserializeOwned,
-    {
+        answer: &'a Option<EncodedValue>,
+        _: &'a Serializer,
+    ) -> Result<RecordedOutput<'a>> {
+        Ok(RecordedOutput {
+            output: answer.as_ref().map(|found| Cow::Borrowed(&*found.value)),
+            serialization: answer
+                .as_ref()
+                .and_then(|found| found.serialization.as_deref())
+                .map(Cow::Borrowed),
+        })
+    }
+
+    fn decode(&self, output: Option<&str>, tag: Option<&str>, _: &Serializer) -> Result<Option<T>> {
         match output {
             None => Ok(None),
-            Some(value) => decode_tagged(Some(value), tag, self.0.serializer(), what).map(Some),
+            Some(value) => {
+                decode_tagged(Some(value), tag, self.0.serializer(), "event value").map(Some)
+            }
         }
     }
 }
 
 impl<T: DeserializeOwned> ClientRecord<Option<EncodedValue>> for AsEncoded<T> {
-    type Out = Option<T>;
-
-    fn record(&self, answer: &Option<EncodedValue>, _: &Serializer) -> Result<RecordedOutput> {
-        Ok(RecordedOutput {
-            output: answer.as_ref().map(|found| found.value.clone()),
-            serialization: answer
-                .as_ref()
-                .and_then(|found| found.serialization.clone()),
-        })
-    }
-
     fn finish(self, answer: Option<EncodedValue>) -> Result<Option<T>> {
-        match answer {
-            None => Ok(None),
-            Some(found) => self.decode(
-                Some(&found.value),
-                found.serialization.as_deref(),
-                "event value",
-            ),
-        }
-    }
-
-    fn replay(self, output: Option<&str>, tag: Option<&str>, _: &Serializer) -> Result<Option<T>> {
-        self.decode(output, tag, "event value")
+        let found = answer.as_ref();
+        self.decode(
+            found.map(|found| &*found.value),
+            found.and_then(|found| found.serialization.as_deref()),
+            self.0.serializer(),
+        )
     }
 }
 
 /// A handle, recorded as its workflow id and rebuilt on the client's connection.
 pub(crate) struct AsHandle(pub(crate) Arc<DbConnection>);
 
-impl<R, E> ClientRecord<WorkflowHandle<R, E>> for AsHandle {
+impl<R, E> StepCodec<WorkflowHandle<R, E>> for AsHandle {
     type Out = WorkflowHandle<R, E>;
 
-    fn finish(self, answer: WorkflowHandle<R, E>) -> Result<WorkflowHandle<R, E>> {
-        Ok(answer)
-    }
-
-    fn record(
+    fn encode<'a>(
         &self,
-        answer: &WorkflowHandle<R, E>,
-        serializer: &Serializer,
-    ) -> Result<RecordedOutput> {
-        RecordedOutput::encoded(&answer.workflow_id(), serializer)
+        answer: &'a WorkflowHandle<R, E>,
+        serializer: &'a Serializer,
+    ) -> Result<RecordedOutput<'a>> {
+        RecordedOutput::encoded(&answer.workflow_id(), serializer, OUTPUT)
     }
 
-    fn replay(
-        self,
+    fn decode(
+        &self,
         output: Option<&str>,
         tag: Option<&str>,
         serializer: &Serializer,
     ) -> Result<WorkflowHandle<R, E>> {
         let workflow_id: String = decode_tagged(output, tag, serializer, "workflow id")?;
-        Ok(WorkflowHandle::polling(self.0, workflow_id, false))
+        Ok(WorkflowHandle::polling(
+            Arc::clone(&self.0),
+            workflow_id,
+            false,
+        ))
+    }
+}
+
+impl<R, E> ClientRecord<WorkflowHandle<R, E>> for AsHandle {
+    fn finish(self, answer: WorkflowHandle<R, E>) -> Result<WorkflowHandle<R, E>> {
+        Ok(answer)
     }
 }
 
 /// Handles, recorded as their workflow ids and rebuilt on the client's connection.
 pub(crate) struct AsHandles(pub(crate) Arc<DbConnection>);
 
-impl<R, E> ClientRecord<Vec<WorkflowHandle<R, E>>> for AsHandles {
+impl<R, E> StepCodec<Vec<WorkflowHandle<R, E>>> for AsHandles {
     type Out = Vec<WorkflowHandle<R, E>>;
 
-    fn finish(self, answer: Vec<WorkflowHandle<R, E>>) -> Result<Vec<WorkflowHandle<R, E>>> {
-        Ok(answer)
-    }
-
-    fn record(
+    fn encode<'a>(
         &self,
-        answer: &Vec<WorkflowHandle<R, E>>,
-        serializer: &Serializer,
-    ) -> Result<RecordedOutput> {
+        answer: &'a Vec<WorkflowHandle<R, E>>,
+        serializer: &'a Serializer,
+    ) -> Result<RecordedOutput<'a>> {
         let ids: Vec<&str> = answer.iter().map(WorkflowHandle::workflow_id).collect();
-        RecordedOutput::encoded(&ids, serializer)
+        RecordedOutput::encoded(&ids, serializer, OUTPUT)
     }
 
-    fn replay(
-        self,
+    fn decode(
+        &self,
         output: Option<&str>,
         tag: Option<&str>,
         serializer: &Serializer,
@@ -321,6 +331,12 @@ impl<R, E> ClientRecord<Vec<WorkflowHandle<R, E>>> for AsHandles {
             .into_iter()
             .map(|id| WorkflowHandle::polling(Arc::clone(&self.0), id, false))
             .collect())
+    }
+}
+
+impl<R, E> ClientRecord<Vec<WorkflowHandle<R, E>>> for AsHandles {
+    fn finish(self, answer: Vec<WorkflowHandle<R, E>>) -> Result<Vec<WorkflowHandle<R, E>>> {
+        Ok(answer)
     }
 }
 
@@ -345,111 +361,14 @@ where
 {
     let built = built.map(|built| (built, StepPlacement::here()));
     PendingStep::placed(name, built, move |built, placement| async move {
-        let StepPlacement::Recorded { ctx, .. } = &placement else {
-            return record.finish(call(built).await?);
-        };
-        let db_conn = Arc::clone(ctx.executor().db_connection());
-        let serializer = db_conn.serializer();
-        if let Some(recorded) = placement.check(&db_conn, name).await? {
-            let tag = recorded.serialization.as_deref();
-            return match recorded.error {
-                Some(error) => Err(revive(&error, tag, serializer, name)),
-                None => record.replay(recorded.output.as_deref(), tag, serializer),
-            };
+        if let Some(replayed) = placement.replay::<T, _, _>(name, &record).await? {
+            return Ok(replayed);
         }
         let started_at = Timestamp::now();
         let answer = call(built).await;
-        let failed = match answer {
-            Ok(value) => match record.record(&value, serializer) {
-                Ok(output) => {
-                    record_output(&db_conn, &placement, name, &output, started_at).await?;
-                    return record.finish(value);
-                }
-                Err(refused) => refused,
-            },
-            Err(error) => error,
-        };
-        record_error(&db_conn, &placement, name, failed, started_at).await
+        let answer = placement.settle(name, &record, started_at, answer).await?;
+        record.finish(answer)
     })
-}
-
-/// Records `output` as the step's answer.
-async fn record_output(
-    db_conn: &DbConnection,
-    placement: &StepPlacement,
-    name: &str,
-    output: &RecordedOutput,
-    started_at: Timestamp,
-) -> Result<()> {
-    let Some(StepWriter {
-        workflow_id,
-        step_id,
-        owner_xid,
-    }) = placement.step_writer()
-    else {
-        return Ok(());
-    };
-    db_conn
-        .sysdb()
-        .record_step(
-            workflow_id,
-            step_id,
-            name,
-            Outcome::Output(output.output.as_deref()),
-            output.serialization.as_deref(),
-            Some(StepTiming {
-                started_at,
-                completed_at: Timestamp::now(),
-            }),
-            owner_xid,
-        )
-        .await
-        .map_err(Error::from_sysdb)
-}
-
-/// Records the call's error as the step's, and hands back what a replay returns.
-pub(crate) async fn record_error<T>(
-    db_conn: &DbConnection,
-    placement: &StepPlacement,
-    name: &str,
-    error: Error,
-    started_at: Timestamp,
-) -> Result<T> {
-    let error = answer(name, error);
-    let encoding = db_conn.serializer().encoding();
-    let (encoded, answered) = match encode_error::<EngineOnly, EngineOnly>(&error, &encoding) {
-        Ok(encoded) => (encoded, error),
-        Err(refused) => {
-            let stand_in = EncodedError::refused(&error, refused, encoding, "client step error");
-            let replayed = revive(
-                &stand_in.encoded,
-                Some(stand_in.encoding.name()),
-                db_conn.serializer(),
-                name,
-            );
-            (stand_in.encoded, replayed)
-        }
-    };
-    placement
-        .record(db_conn, name, Outcome::Error(&encoded), started_at)
-        .await?;
-    Err(answered)
-}
-
-/// A client call's error as its step answers it: a control error, or a failure of the client's
-/// database, becomes [`Error::StepFailed`].
-pub(crate) fn answer(name: &str, error: Error) -> Error {
-    let database_failed = matches!(
-        error,
-        Error::SystemDatabase(crate::sysdb::Error::Backend(_))
-    );
-    if error.control().is_none() && !database_failed {
-        return error;
-    }
-    Error::StepFailed {
-        step: name.to_owned(),
-        message: error.to_string(),
-    }
 }
 
 /// [`Error::InWorkflowBody`] for `operation` called from a workflow body; a call inside a step or

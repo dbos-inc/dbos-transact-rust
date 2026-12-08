@@ -19,7 +19,7 @@ use serde::Serialize;
 use tracing::Instrument;
 
 use crate::checkpoint::{PendingStep, StepPlacement, revive};
-use crate::client_step::{names, record_error};
+use crate::client_step::names;
 use crate::db_connection::DbConnection;
 use crate::error::{Error, Result};
 use crate::handle::WorkflowHandle;
@@ -438,9 +438,7 @@ impl Client {
                     .await;
                 let child = match inserted {
                     Ok(child) => child,
-                    Err(error) => {
-                        return record_error(&db_conn, &placement, name, error, started_at).await;
-                    }
+                    Err(error) => return Err(placement.fail(name, started_at, error).await),
                 };
                 db_conn
                     .sysdb()

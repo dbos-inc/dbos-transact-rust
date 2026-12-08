@@ -51,10 +51,10 @@ use std::time::SystemTime;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
-use crate::checkpoint::{PendingStep, StepPlacement, StepWriter};
+use crate::checkpoint::{PendingStep, RecordedOutput, StepCodec, StepPlacement, StepWriter};
 use crate::client::Client;
 use crate::client_step::{
-    AsHandle, AsHandles, AsValue, ClientRecord, RecordedOutput, client_step, names as client_names,
+    AsHandle, AsHandles, AsValue, ClientRecord, client_step, names as client_names,
     refuse_in_workflow_body,
 };
 use crate::context::Ctx;
@@ -1012,59 +1012,66 @@ impl Client {
 /// Schedules, recorded as the rows they were read from and built with the client's serializer.
 struct AsSchedules(Arc<DbConnection>);
 
-impl ClientRecord<Vec<ScheduleRecord>> for AsSchedules {
+impl StepCodec<Vec<ScheduleRecord>> for AsSchedules {
     type Out = Vec<Schedule>;
 
-    fn record(
+    fn encode<'a>(
         &self,
-        answer: &Vec<ScheduleRecord>,
-        serializer: &Serializer,
-    ) -> Result<RecordedOutput> {
-        RecordedOutput::encoded(answer, serializer)
+        answer: &'a Vec<ScheduleRecord>,
+        serializer: &'a Serializer,
+    ) -> Result<RecordedOutput<'a>> {
+        RecordedOutput::encoded(answer, serializer, "schedules")
     }
 
-    fn finish(self, answer: Vec<ScheduleRecord>) -> Result<Vec<Schedule>> {
-        let serializer = self.0.serializer();
-        Ok(answer
-            .into_iter()
-            .map(|record| Schedule::from_record(record, serializer))
-            .collect())
-    }
-
-    fn replay(
-        self,
+    fn decode(
+        &self,
         output: Option<&str>,
         tag: Option<&str>,
         serializer: &Serializer,
     ) -> Result<Vec<Schedule>> {
         let records: Vec<ScheduleRecord> = decode_tagged(output, tag, serializer, "schedules")?;
-        self.finish(records)
+        Ok(records.into_iter().map(|r| self.schedule(r)).collect())
     }
 }
 
-impl ClientRecord<Option<ScheduleRecord>> for AsSchedules {
+impl ClientRecord<Vec<ScheduleRecord>> for AsSchedules {
+    fn finish(self, answer: Vec<ScheduleRecord>) -> Result<Vec<Schedule>> {
+        Ok(answer.into_iter().map(|r| self.schedule(r)).collect())
+    }
+}
+
+impl StepCodec<Option<ScheduleRecord>> for AsSchedules {
     type Out = Option<Schedule>;
 
-    fn record(
+    fn encode<'a>(
         &self,
-        answer: &Option<ScheduleRecord>,
-        serializer: &Serializer,
-    ) -> Result<RecordedOutput> {
-        RecordedOutput::encoded(answer, serializer)
+        answer: &'a Option<ScheduleRecord>,
+        serializer: &'a Serializer,
+    ) -> Result<RecordedOutput<'a>> {
+        RecordedOutput::encoded(answer, serializer, "schedule")
     }
 
-    fn finish(self, answer: Option<ScheduleRecord>) -> Result<Option<Schedule>> {
-        Ok(answer.map(|record| Schedule::from_record(record, self.0.serializer())))
-    }
-
-    fn replay(
-        self,
+    fn decode(
+        &self,
         output: Option<&str>,
         tag: Option<&str>,
         serializer: &Serializer,
     ) -> Result<Option<Schedule>> {
         let record: Option<ScheduleRecord> = decode_tagged(output, tag, serializer, "schedule")?;
-        self.finish(record)
+        Ok(record.map(|r| self.schedule(r)))
+    }
+}
+
+impl ClientRecord<Option<ScheduleRecord>> for AsSchedules {
+    fn finish(self, answer: Option<ScheduleRecord>) -> Result<Option<Schedule>> {
+        Ok(answer.map(|r| self.schedule(r)))
+    }
+}
+
+impl AsSchedules {
+    /// `record` as a schedule, built with the client's serializer.
+    fn schedule(&self, record: ScheduleRecord) -> Schedule {
+        Schedule::from_record(record, self.0.serializer())
     }
 }
 

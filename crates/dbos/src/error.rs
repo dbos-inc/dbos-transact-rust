@@ -422,9 +422,6 @@ pub enum Error<E = EngineOnly> {
     ///
     /// Raised on replay against a row another SDK wrote, whose serializer chose its own shape. The
     /// stored text is what survives. A step error that decodes replays as the error itself.
-    ///
-    /// Also what a [`Client`](crate::Client) call from a workflow body fails with when the client's
-    /// database fails or the call meets a control error.
     #[error("the step {step} failed: {message}")]
     StepFailed {
         /// The step's name.

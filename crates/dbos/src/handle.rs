@@ -13,7 +13,7 @@ use std::sync::Arc;
 use serde::de::DeserializeOwned;
 
 use crate::checkpoint::{PendingStep, StepPlacement, StepPosition, StepWriter};
-use crate::client_step::{AsValue, answer, client_step, names as client_names};
+use crate::client_step::{AsValue, client_step, names as client_names};
 use crate::db_connection::{DbConnection, Owner};
 use crate::error::EngineOnly;
 use crate::error::{DurableError, EncodedError, Error, Failure, Result};
@@ -289,10 +289,9 @@ where
             polled = true;
         }
 
-        let outcome = awaiting.client_answer(outcome);
         // Recorded before it is decoded: the child's outcome goes into the parent's row as the
         // child's own row holds it, under the child's own tag, so the two copies cannot disagree
-        // about what the child returned. A client's own failures are encoded by `client_answer`.
+        // about what the child returned.
         let stand_in = awaiting
             .record(
                 &self.db_conn,
@@ -475,37 +474,14 @@ impl ChildResultPlacement {
             .map(DbConnection::serializer)
     }
 
-    /// A client's await answers each failure as its step's error, in the workflow's serializer.
-    fn client_answer(
-        &self,
-        settled: std::result::Result<EncodedOutput, Failure>,
-    ) -> std::result::Result<EncodedOutput, Failure> {
-        match (&self.client_recorder, settled) {
-            (Some(recorder), Err(Failure::Control(failure))) => {
-                let answered = match failure {
-                    Error::WorkflowCancelled { workflow_id } => {
-                        Error::AwaitedWorkflowCancelled { workflow_id }
-                    }
-                    failure => answer(client_names::GET_RESULT, failure),
-                };
-                Err(Failure::Recorded(EncodedError::of(
-                    &answered,
-                    recorder.serializer().encoding(),
-                )))
-            }
-            (_, settled) => settled,
-        }
-    }
-
     /// Records the await's answer, and only that.
     ///
     /// A success, a failure and a cancellation are all things the child is finished doing and
     /// cannot take back, so the parent may safely be replayed straight past them. So is a failure
     /// to read the outcome that asking again would not change, such as a permanent database error,
     /// a deleted row, or a tag this build cannot read, when `polled` says the await read the
-    /// child's row: that failure is the await's answer, as a step's would be. A client's await
-    /// records every failure, which `client_answer` has turned into its step's error. What a
-    /// workflow's own await leaves unrecorded is whatever a replay must not be pinned to:
+    /// child's row: that failure is the await's answer, as a step's would be. What an await leaves
+    /// unrecorded is whatever a replay must not be pinned to:
     ///
     /// - **the parent being interrupted** — shutdown aborted the task, nothing is decided, and a
     ///   recovered parent must await again, since nothing was checkpointed;
@@ -532,7 +508,8 @@ impl ChildResultPlacement {
     /// [`Error::MaxRecoveryAttemptsExceeded`], the same error a workflow gets for its own parking,
     /// whereas a cancelled child has an error of its own, [`Error::AwaitedWorkflowCancelled`].
     ///
-    /// An error of this await's own that the configured encoding refuses is recorded as
+    /// An error of this await's own is encoded by the connection that records it, which for a
+    /// client's await is the calling workflow's. One that encoding refuses is recorded as
     /// [`EncodedError::refused`] records it, and that stand-in is returned, for the await to hand
     /// back in the error's place. Otherwise `None`.
     async fn record(
@@ -553,6 +530,7 @@ impl ChildResultPlacement {
         };
         let failed;
         let mut stand_in = None;
+        let recorder = self.client_recorder.as_deref().unwrap_or(db_conn);
         // Under the child's own tag, whatever this executor would write: the bytes are the child's,
         // and the tag is what says how to read them.
         let (outcome, encoding) = match settled {
@@ -568,7 +546,7 @@ impl ChildResultPlacement {
                     &Error::AwaitedWorkflowCancelled {
                         workflow_id: workflow_id.clone(),
                     },
-                    db_conn,
+                    recorder,
                 );
                 (Outcome::Error(&failed.encoded), &failed.encoding)
             }
@@ -577,7 +555,7 @@ impl ChildResultPlacement {
                     && failure.control().is_none()
                     && !matches!(failure, Error::MaxRecoveryAttemptsExceeded { .. }) =>
             {
-                (failed, stand_in) = encode_failure(failure, db_conn);
+                (failed, stand_in) = encode_failure(failure, recorder);
                 (Outcome::Error(&failed.encoded), &failed.encoding)
             }
             Err(Failure::Control(_)) => return Ok(None),
@@ -586,7 +564,7 @@ impl ChildResultPlacement {
             started_at,
             completed_at: Timestamp::now(),
         });
-        if let Some(recorder) = &self.client_recorder {
+        if self.client_recorder.is_some() {
             recorder
                 .sysdb()
                 .record_step(
@@ -600,7 +578,7 @@ impl ChildResultPlacement {
                 )
                 .await
                 .map_err(Error::from_sysdb)?;
-            return Ok(None);
+            return Ok(stand_in);
         }
         db_conn
             .sysdb()

@@ -29,14 +29,14 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 
 use crate::DBOS;
+use crate::checkpoint::encode_step_error;
 use crate::checkpoint::{Built, PendingStep, StepPlacement, StepWriter, revive};
-use crate::client_step::{names as client_names, record_error as record_client_error};
+use crate::client_step::names as client_names;
 use crate::context::Ctx;
-use crate::db_connection::{DbConnection, Owner};
+use crate::db_connection::DbConnection;
 use crate::error::{DurableError, EngineOnly, Error, Result};
 use crate::serialization::SerializationFormat;
 use crate::serialization::{PORTABLE_JSON, PayloadEncoding, decode_tagged, encode};
-use crate::step::encode_step_error;
 use crate::sysdb::types::{
     AwaitedStream, EncodedValue, Outcome, StepTiming, Timestamp, WrittenBy, step_names,
 };
@@ -877,13 +877,7 @@ impl ReadOf {
             },
             _ => wait.await,
         };
-        let client_step = through.read.owner() == Owner::Client
-            && matches!(placement, StepPlacement::Recorded { .. });
         match awaited {
-            Err(failed) if client_step => {
-                let failed = Error::from_sysdb(failed);
-                record_client_error(&through.record, placement, name, failed, started_at).await
-            }
             Err(refused) if refused.should_record() => Err(record_error(
                 &through.record,
                 placement,

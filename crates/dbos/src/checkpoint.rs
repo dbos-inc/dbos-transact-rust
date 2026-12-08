@@ -66,17 +66,59 @@
 //! a runtime's own race, such as `tokio::select!`, which takes any future — there the prose is what
 //! stands between a body and the mistake.
 
+use std::borrow::Cow;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::Poll;
 
+use serde::Serialize;
+
 use crate::context::Ctx;
 use crate::db_connection::DbConnection;
-use crate::error::{DurableError, Error};
+use crate::error::{DurableError, EncodedError, EngineOnly, Error};
 use crate::instance::Executor;
-use crate::serialization::{PayloadEncoding, Serializer, decode_error};
+use crate::serialization::{PayloadEncoding, Serializer, decode_error, encode, encode_error};
 use crate::sysdb::types::{Outcome, StepRecord, StepTiming, Timestamp, WorkflowOwner};
+
+/// What a recorded call writes of its answer: the output column and the tag it is encoded under.
+pub(crate) struct RecordedOutput<'a> {
+    pub(crate) output: Option<Cow<'a, str>>,
+    pub(crate) serialization: Option<Cow<'a, str>>,
+}
+
+impl<'a> RecordedOutput<'a> {
+    /// `value` in `serializer`; `what` names it in a refusal.
+    pub(crate) fn encoded<T: Serialize>(
+        value: &T,
+        serializer: &'a Serializer,
+        what: &'static str,
+    ) -> Result<Self, Error> {
+        Ok(Self {
+            output: Some(Cow::Owned(encode(value, &serializer.encoding(), what)?)),
+            serialization: Some(Cow::Borrowed(serializer.name())),
+        })
+    }
+}
+
+/// How a recorded call writes its answer `T`, and what a replay reads back from the record.
+pub(crate) trait StepCodec<T>: Send + Sync {
+    /// What a replay returns.
+    type Out;
+    /// What to record of `answer`; `serializer` is the recording workflow's.
+    fn encode<'a>(
+        &self,
+        answer: &'a T,
+        serializer: &'a Serializer,
+    ) -> Result<RecordedOutput<'a>, Error>;
+    /// The recorded output and its tag, as a replay returns them.
+    fn decode(
+        &self,
+        output: Option<&str>,
+        tag: Option<&str>,
+        serializer: &Serializer,
+    ) -> Result<Self::Out, Error>;
+}
 
 /// Where a recorded call sits in its workflow: what a replay reads back, and all it needs.
 #[derive(Debug, Clone, Copy)]
@@ -483,6 +525,34 @@ pub(crate) fn revive<E: DurableError>(
     }
 }
 
+/// A step's error as its row records it, and the error to hand the body.
+///
+/// **The error itself, encoded, not a description of it**: a replay gives back the error that
+/// failed exactly as it gives back the value that succeeded, and the body gets the error as it was.
+///
+/// **Total, like a workflow's**, because a step that ran owes its position an outcome. An error the
+/// encoding refuses is recorded as [`EncodedError::refused`] records it, and the body is then handed
+/// what a replay will read back from that, not the error it could not record: a body that handles
+/// the error and carries on has to take the same branch on every execution.
+///
+/// Also how a stream read records the failures that are its answer, a stream read being a step of
+/// its own whose replay revives what it recorded as a step's is revived.
+pub(crate) fn encode_step_error<E: DurableError>(
+    error: Error<E>,
+    encoding: &PayloadEncoding,
+    configured: &Serializer,
+    name: &str,
+) -> (String, Error<E>) {
+    match encode_error::<E, EngineOnly>(&error, encoding) {
+        Ok(encoded) => (encoded, error),
+        Err(refused) => {
+            let recorded = EncodedError::refused(&error, refused, encoding.clone(), "step error");
+            let replayed = revive(&recorded.encoded, Some(encoding.name()), configured, name);
+            (recorded.encoded, replayed)
+        }
+    }
+}
+
 /// Where a durable call stands: which of the workflow's step ids it occupies, if any.
 ///
 /// **One type for both kinds of step.** A *user step* is what [`step`](crate::step()) and
@@ -872,6 +942,20 @@ impl StepPlacement {
         outcome: Outcome<'_>,
         started_at: Timestamp,
     ) -> Result<(), Error> {
+        let tag = Some(db_conn.serializer().name());
+        self.write(db_conn, step_name, outcome, tag, started_at)
+            .await
+    }
+
+    /// [`record`](Self::record) under `serialization` rather than the connection's own tag.
+    async fn write(
+        &self,
+        db_conn: &DbConnection,
+        step_name: &str,
+        outcome: Outcome<'_>,
+        serialization: Option<&str>,
+        started_at: Timestamp,
+    ) -> Result<(), Error> {
         let Some(StepWriter {
             workflow_id,
             step_id,
@@ -887,7 +971,7 @@ impl StepPlacement {
                 step_id,
                 step_name,
                 outcome,
-                Some(db_conn.serializer().name()),
+                serialization,
                 Some(StepTiming {
                     started_at,
                     completed_at: Timestamp::now(),
@@ -896,6 +980,114 @@ impl StepPlacement {
             )
             .await
             .map_err(Error::from_sysdb)
+    }
+
+    /// The connection a recorded call checks and records through: the workflow's own.
+    pub(crate) fn recorder(&self) -> Option<&Arc<DbConnection>> {
+        match self {
+            Self::Recorded { ctx, .. } => Some(ctx.executor().db_connection()),
+            Self::Outside | Self::InsideStep { .. } => None,
+        }
+    }
+
+    /// What this call recorded, read back through `codec`; `None` where it recorded nothing.
+    pub(crate) async fn replay<T, C, E>(
+        &self,
+        name: &str,
+        codec: &C,
+    ) -> crate::Result<Option<C::Out>, E>
+    where
+        C: StepCodec<T>,
+        E: DurableError,
+    {
+        let Some(recorder) = self.recorder() else {
+            return Ok(None);
+        };
+        let Some(recorded) = self.check(recorder, name).await.map_err(Error::lift)? else {
+            return Ok(None);
+        };
+        tracing::debug!(
+            step_id = ?self.step_id(),
+            step_name = name,
+            "the step replays from its checkpoint"
+        );
+        let tag = recorded.serialization.as_deref();
+        match recorded.error {
+            Some(error) => Err(revive(&error, tag, recorder.serializer(), name)),
+            None => codec
+                .decode(recorded.output.as_deref(), tag, recorder.serializer())
+                .map(Some)
+                .map_err(Error::lift),
+        }
+    }
+
+    /// Records `answer` through `codec` and hands it back. An answer the codec refuses is
+    /// recorded as the call's error; an error goes through [`fail`](Self::fail).
+    pub(crate) async fn settle<T, C, E>(
+        &self,
+        name: &str,
+        codec: &C,
+        started_at: Timestamp,
+        answer: crate::Result<T, E>,
+    ) -> crate::Result<T, E>
+    where
+        C: StepCodec<T>,
+        E: DurableError,
+    {
+        let Some(recorder) = self.recorder() else {
+            return answer;
+        };
+        let value = match answer {
+            Ok(value) => value,
+            Err(error) => return Err(self.fail(name, started_at, error).await),
+        };
+        let refused = match codec.encode(&value, recorder.serializer()) {
+            Ok(encoded) => {
+                let outcome = Outcome::Output(encoded.output.as_deref());
+                let tag = encoded.serialization.as_deref();
+                self.write(recorder, name, outcome, tag, started_at)
+                    .await
+                    .map_err(Error::lift)?;
+                None
+            }
+            Err(refused) => Some(refused),
+        };
+        let Some(refused) = refused else {
+            return Ok(value);
+        };
+        tracing::warn!(
+            step_id = ?self.step_id(),
+            step_name = name,
+            error = %refused,
+            "the step's result could not be encoded; it is recorded as the step's error"
+        );
+        Err(self.fail(name, started_at, refused.lift()).await)
+    }
+
+    /// Records `error` as this call's answer and returns what the call answers with. A control
+    /// error is returned unrecorded, and so is a failure of the record itself.
+    pub(crate) async fn fail<E: DurableError>(
+        &self,
+        name: &str,
+        started_at: Timestamp,
+        error: Error<E>,
+    ) -> Error<E> {
+        let Some(recorder) = self.recorder() else {
+            return error;
+        };
+        if error.control().is_some() {
+            return error;
+        }
+        let encoding = recorder.serializer().encoding();
+        let (encoded, answer) = encode_step_error(error, &encoding, recorder.serializer(), name);
+        let outcome = Outcome::Error(&encoded);
+        match self
+            .write(recorder, name, outcome, Some(encoding.name()), started_at)
+            .await
+        {
+            Ok(()) => answer,
+            Err(unrecorded) => unrecorded.lift(),
+        }
     }
 
     /// Records `error` as this call's answer, where the system database's own runner would have

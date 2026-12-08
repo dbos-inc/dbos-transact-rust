@@ -10,10 +10,10 @@ use tracing::Instrument;
 
 use tokio_util::sync::CancellationToken;
 
-use crate::checkpoint::{PendingStep, StepDurability, StepPlacement, revive};
+use crate::checkpoint::{PendingStep, StepDurability, StepPlacement, encode_step_error, revive};
 use crate::context::{Ctx, StepStatus};
-use crate::error::{DurableError, EncodedError, EngineOnly, Error, Result};
-use crate::serialization::{PayloadEncoding, Serializer, decode_tagged, encode, encode_error};
+use crate::error::{DurableError, EngineOnly, Error, Result};
+use crate::serialization::{decode_tagged, encode};
 use crate::sysdb::types::{AwaitedOutcome, Outcome, StepTiming, Timestamp};
 
 /// A step's retry predicate: given a failure, whether to try again.
@@ -586,34 +586,6 @@ where
         );
     }
     outcome
-}
-
-/// A step's error as its row records it, and the error to hand the body.
-///
-/// **The error itself, encoded, not a description of it**: a replay gives back the error that
-/// failed exactly as it gives back the value that succeeded, and the body gets the error as it was.
-///
-/// **Total, like a workflow's**, because a step that ran owes its position an outcome. An error the
-/// encoding refuses is recorded as [`EncodedError::refused`] records it, and the body is then handed
-/// what a replay will read back from that, not the error it could not record: a body that handles
-/// the error and carries on has to take the same branch on every execution.
-///
-/// Also how a stream read records the failures that are its answer, a stream read being a step of
-/// its own whose replay revives what it recorded as a step's is revived.
-pub(crate) fn encode_step_error<E: DurableError>(
-    error: Error<E>,
-    encoding: &PayloadEncoding,
-    configured: &Serializer,
-    name: &str,
-) -> (String, Error<E>) {
-    match encode_error::<E, EngineOnly>(&error, encoding) {
-        Ok(encoded) => (encoded, error),
-        Err(refused) => {
-            let recorded = EncodedError::refused(&error, refused, encoding.clone(), "step error");
-            let replayed = revive(&recorded.encoded, Some(encoding.name()), configured, name);
-            (recorded.encoded, replayed)
-        }
-    }
 }
 
 /// Runs one attempt under the watchdogs its options ask for.
