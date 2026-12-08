@@ -368,7 +368,7 @@ async fn each_client_call_from_a_workflow_body_is_its_named_step() {
         );
         assert_eq!(
             steps[0].child_workflow_id.as_deref(),
-            Some(format!("{app}:{caller_id}-0").as_str()),
+            Some(format!("{caller_id}-0").as_str()),
             "the enqueue's child"
         );
         assert_eq!(steps[0].output, None);
@@ -529,8 +529,7 @@ async fn a_handle_from_a_client_call_is_rebuilt_from_the_recorded_id() {
 }
 
 /// **An enqueue from a workflow body records its child, and a replay does not enqueue again.** The
-/// child's id is `{application}:{parent}-{step}`, after the application running the calling
-/// workflow, where a child the workflow starts itself is `{parent}-{step}`. The child's row names
+/// child's id is `{parent}-{step}`, as a child the workflow starts itself is. The child's row names
 /// its parent, and the step names the child with no output. An enqueue that fails records its
 /// error and no child.
 #[tokio::test]
@@ -582,7 +581,7 @@ async fn an_enqueue_from_a_workflow_records_its_child_once() {
 
         let parent = "cs-parent";
         let (child, started) = enqueuer.run_with(None, run(parent)).await.unwrap();
-        assert_eq!(child, format!("{app}:{parent}-0"), "the client's child");
+        assert_eq!(child, format!("{parent}-0"), "the client's child");
         assert_eq!(started, format!("{parent}-1"), "the workflow's own child");
         let steps = steps_of(&db, parent).await;
         assert_eq!(
@@ -1110,7 +1109,7 @@ async fn a_client_on_another_database_records_in_the_workflows_own() {
 
         let parent = "cs-elsewhere-1";
         let (child, listed) = caller.run_with((), run(parent)).await.unwrap();
-        assert_eq!(child, format!("{app}:{parent}-0"));
+        assert_eq!(child, format!("{parent}-0"));
         assert_eq!(listed, 1, "the listing did not read the client's database");
         let steps = steps_of(&db, parent).await;
         assert_eq!(

@@ -276,10 +276,9 @@ impl Client {
     ///
     /// **Called from a workflow body, the enqueue is a step of that workflow**, recorded as
     /// `DBOSClient.enqueue`, and the enqueued workflow is its child: its id is
-    /// `{application}:{parent_id}-{step_id}`, after the application running the calling workflow,
-    /// unless [`workflow_id`](EnqueueOptions::workflow_id) names one, its row names the parent, and
-    /// a replay hands back a handle to the same workflow without enqueueing again. Inside a step,
-    /// and outside a workflow, it is a plain enqueue.
+    /// `{parent_id}-{step_id}` unless [`workflow_id`](EnqueueOptions::workflow_id) names one, its
+    /// row names the parent, and a replay hands back a handle to the same workflow without
+    /// enqueueing again. Inside a step, and outside a workflow, it is a plain enqueue.
     pub fn enqueue<'a, P, R, E>(
         &self,
         workflow: impl Into<QualifiedWorkflowName>,
@@ -423,19 +422,12 @@ impl Client {
                 }
                 let app_name = ctx.executor().app_name();
                 let parent_id = ctx.workflow_id();
-                let derived;
-                let workflow_id = match options.workflow_id {
-                    Some(id) => id,
-                    None => {
-                        derived = format!("{app_name}:{parent_id}-{step_id}");
-                        &derived
-                    }
-                };
+                let workflow_id = placed_workflow_id(options.workflow_id, &placement);
                 // Named after the parent's step, so an enqueue that runs again recognises its own row.
                 let creator_xid = format!("{app_name}::{parent_id}:{step_id}");
                 let started_at = Timestamp::now();
                 let inserted = enqueue
-                    .insert(&client, workflow_id, Some(parent_id), &creator_xid)
+                    .insert(&client, &workflow_id, Some(parent_id), &creator_xid)
                     .await;
                 let child = match inserted {
                     Ok(child) => child,
