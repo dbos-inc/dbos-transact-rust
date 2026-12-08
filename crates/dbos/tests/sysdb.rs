@@ -6992,6 +6992,123 @@ async fn a_recovered_recv_resumes_the_original_deadline() {
     );
 }
 
+/// A read with a zero timeout waits for nothing, so it records no deadline: the read's own step is
+/// the only row, stamped, and the deadline's id is left empty.
+#[tokio::test]
+async fn a_zero_timeout_read_records_no_deadline() {
+    let (sys, _db) = sysdb().await;
+    publisher_and_reader(&sys, "wf-publisher", "wf-reader").await;
+    let owner = owner_token(&sys, "wf-reader").await;
+
+    let taken = sys
+        .recv("wf-reader", 0, 1, None, std::time::Duration::ZERO, &owner)
+        .await
+        .unwrap();
+    assert_eq!(taken, None);
+    let found = sys
+        .get_event(
+            "wf-publisher",
+            "progress",
+            std::time::Duration::ZERO,
+            Some(GetEventCaller {
+                workflow_id: "wf-reader",
+                step_id: 2,
+                timeout_step_id: 3,
+                owner_xid: &owner,
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(found, None);
+
+    let steps = sys
+        .list_workflow_steps("wf-reader", true, None, None, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        steps
+            .iter()
+            .map(|s| (s.step_id, s.step_name.as_str(), s.output.as_deref()))
+            .collect::<Vec<_>>(),
+        [(0, "DBOS.recv", None), (2, "DBOS.getEvent", None)],
+        "each read is recorded with what it found, and neither records a deadline",
+    );
+    for step in &steps {
+        let (started, completed) = (step.started_at.unwrap(), step.completed_at.unwrap());
+        assert!(
+            completed >= started,
+            "{} is stamped: started {started:?}, completed {completed:?}",
+            step.step_name,
+        );
+    }
+}
+
+/// A read with a zero timeout never reads its deadline's id, so a deadline an earlier build
+/// recorded there cannot make it wait.
+///
+/// Set up the way a crash under that build leaves it: a ten-minute deadline recorded, and the read
+/// itself not. Reading the deadline would wait the ten minutes out.
+#[tokio::test]
+async fn a_zero_timeout_read_ignores_a_deadline_an_earlier_build_recorded() {
+    let (sys, _db) = sysdb().await;
+    publisher_and_reader(&sys, "wf-publisher", "wf-reader").await;
+    let owner = owner_token(&sys, "wf-reader").await;
+    let long = std::time::Duration::from_secs(600);
+    for timeout_step_id in [1, 3] {
+        sys.record_sleep(
+            support::step_caller("wf-reader", timeout_step_id, &owner),
+            long,
+        )
+        .await
+        .unwrap();
+    }
+
+    let taken = tokio::time::timeout(
+        RECHECK * 10,
+        sys.recv("wf-reader", 0, 1, None, std::time::Duration::ZERO, &owner),
+    )
+    .await
+    .expect("the receive waited for the recorded deadline")
+    .unwrap();
+    assert_eq!(taken, None);
+    let found = tokio::time::timeout(
+        RECHECK * 10,
+        sys.get_event(
+            "wf-publisher",
+            "progress",
+            std::time::Duration::ZERO,
+            Some(GetEventCaller {
+                workflow_id: "wf-reader",
+                step_id: 2,
+                timeout_step_id: 3,
+                owner_xid: &owner,
+            }),
+        ),
+    )
+    .await
+    .expect("the read waited for the recorded deadline")
+    .unwrap();
+    assert_eq!(found, None);
+
+    let steps = sys
+        .list_workflow_steps("wf-reader", true, None, None, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        steps
+            .iter()
+            .map(|s| (s.step_id, s.step_name.as_str()))
+            .collect::<Vec<_>>(),
+        [
+            (0, "DBOS.recv"),
+            (1, "DBOS.sleep"),
+            (2, "DBOS.getEvent"),
+            (3, "DBOS.sleep"),
+        ],
+        "the reads are recorded beside the deadlines, which are left as they were",
+    );
+}
+
 /// A receiver waiting at a cap of one does not hold its permit across the wait.
 #[tokio::test]
 async fn a_capped_recv_does_not_hold_its_permit_across_the_wait() {

@@ -410,3 +410,65 @@ async fn a_first_get_event_is_timed_on_the_database_clock_when_it_runs_ahead() {
 async fn a_first_get_event_is_timed_on_the_database_clock_when_it_runs_behind() {
     a_first_get_event_is_timed_on_the_database_clock_off_by(-3600).await;
 }
+
+/// **A read with a zero timeout is stamped on the database's clock**, though it records no deadline
+/// to take a reading from.
+async fn a_zero_timeout_read_is_stamped_on_the_database_clock_off_by(seconds: i64) {
+    let id = "clock-zero-reader";
+    let Some((sys, db, owner)) = skewed_sysdb(seconds, id).await else {
+        return;
+    };
+
+    let before = db_now_ms(&db).await;
+    let received = sys
+        .recv(id, 0, 1, Some("nothing-sent"), Duration::ZERO, &owner)
+        .await
+        .unwrap();
+    assert_eq!(received, None);
+    let read = sys
+        .get_event(
+            "nobody",
+            "unset",
+            Duration::ZERO,
+            Some(GetEventCaller {
+                workflow_id: id,
+                step_id: 2,
+                timeout_step_id: 3,
+                owner_xid: &owner,
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(read, None);
+    let after = db_now_ms(&db).await;
+
+    let steps = sys
+        .list_workflow_steps(id, true, None, None, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        steps.len(),
+        2,
+        "each read records its own step and no deadline"
+    );
+    for step in &steps {
+        for stamp in [step.started_at, step.completed_at] {
+            let stamp = stamp.expect("the step is stamped").as_epoch_ms();
+            assert!(
+                (before..=after).contains(&stamp),
+                "{} stamped {stamp}, not on the database's clock ({before}..={after})",
+                step.step_name,
+            );
+        }
+    }
+}
+
+#[dbos_test_support::test]
+async fn a_zero_timeout_read_is_stamped_on_the_database_clock_when_it_runs_ahead() {
+    a_zero_timeout_read_is_stamped_on_the_database_clock_off_by(3600).await;
+}
+
+#[dbos_test_support::test]
+async fn a_zero_timeout_read_is_stamped_on_the_database_clock_when_it_runs_behind() {
+    a_zero_timeout_read_is_stamped_on_the_database_clock_off_by(-3600).await;
+}

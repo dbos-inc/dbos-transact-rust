@@ -247,7 +247,9 @@ where
 /// error, and `Duration::ZERO` makes this a poll: look once, do not wait.
 ///
 /// The receive is checkpointed as two steps (the read and its deadline), so a replay returns the
-/// message the first run took, including a timeout's `None`, instead of consuming a second one.
+/// message the first run took, including a timeout's `None`, instead of consuming a second one. A
+/// zero timeout waits for nothing and records no deadline, but its id is still taken, so the steps
+/// after it keep theirs.
 /// **Both ids are taken at the call, not at the first poll** — see [`PendingStep`] — so a receive
 /// built beside another durable call and driven with it takes the same slots on every execution.
 /// The error is the *workflow's* channel, like [`step`](crate::step())'s, so `?` needs no

@@ -167,10 +167,11 @@ fn place_set_event<T: Serialize>(
 /// error, and `Duration::ZERO` makes this a poll: look once, do not wait.
 ///
 /// The read is checkpointed as two steps (the read and its deadline), so a replay returns what the
-/// first run saw, including a timeout's `None`, instead of waiting again. The error is the
-/// *workflow's* channel, like [`step`](crate::step())'s and [`set_event`]'s, so `?` needs no
-/// conversion. From inside a *step* it reads plainly with no checkpoint, the step's own checkpoint
-/// standing for everything its body did — the same leaf rule as a nested step.
+/// first run saw, including a timeout's `None`, instead of waiting again. A zero timeout waits for
+/// nothing and records no deadline, but its id is still taken, so the steps after it keep theirs.
+/// The error is the *workflow's* channel, like [`step`](crate::step())'s and [`set_event`]'s, so
+/// `?` needs no conversion. From inside a *step* it reads plainly with no checkpoint, the step's
+/// own checkpoint standing for everything its body did — the same leaf rule as a nested step.
 ///
 /// Outside a workflow there is no context to read, so this is [`Error::NotInWorkflow`]. That is
 /// where [`DBOS::get_event`] is the call.

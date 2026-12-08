@@ -917,7 +917,8 @@ pub trait SystemDatabase: Send + Sync {
     ///
     /// `step_id` records the receive, so a replay returns the message rather than taking another.
     /// `timeout_step_id` records the deadline, so a recovery resumes it rather than restarting the
-    /// timeout.
+    /// timeout. A zero timeout records none, since it waits for nothing: it looks once, and writes
+    /// nothing at `timeout_step_id`.
     ///
     /// `topic` of `None` is the default topic, stored as the same sentinel
     /// [`send_messages`](Self::send_messages) writes — a real string rather than SQL `NULL`,
@@ -1212,7 +1213,8 @@ pub trait SystemDatabase: Send + Sync {
     /// original deadline instead of restarting the timeout. It is stamped complete now rather than
     /// at the deadline — see [`record_sleep`](Self::record_sleep) for the distinction. The deadline
     /// is recorded whether or not the value happens to be there already, so the steps a run records
-    /// do not depend on how a race went.
+    /// do not depend on how a race went. A zero timeout records none, since it waits for nothing:
+    /// it looks once, and writes nothing at `caller.timeout_step_id`.
     ///
     /// Outside a workflow there is neither: the deadline is the wall clock, nothing is recorded,
     /// and the look that ended the wait is the whole answer.
