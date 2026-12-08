@@ -2851,6 +2851,82 @@ pub(crate) fn encode_step_value<T: serde::Serialize + ?Sized>(
     codec.encode(value)
 }
 
+/// How a step's recorded error is keyed in its row.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum ErrorRecord {
+    /// The error itself, as a step runner, a sleep or a send records it.
+    Plain,
+    /// Under [`CHILD_START_FAILED`], as a failed child start records it.
+    ChildStart,
+}
+
+impl ErrorRecord {
+    fn encode(self, error: &Error, codec: &dyn StepCodec) -> Result<EncodedValue, Error> {
+        match self {
+            ErrorRecord::Plain => encode_step_value(error, codec, "an error"),
+            ErrorRecord::ChildStart => {
+                encode_step_value(&ChildStartFailed(error), codec, "an error")
+            }
+        }
+    }
+}
+
+/// `error`, encoded by `codec` to record as the outcome of `step_name` at `step_id`, keyed as
+/// `record` says, and the error the call answers with in its place if it is not `error` itself.
+///
+/// **A refusal is recorded too**, because a call whose answer is unrecorded may give another one
+/// on its replay: the work runs again, and a listing whose rows have changed, or a read that now
+/// succeeds, takes a branch the first run did not. So an error `codec` refuses is recorded as an
+/// [`Error::Malformed`] stand-in that says so and gives the error's message, and the call answers
+/// with the stand-in, which is what a replay reads back. The details go to the log as well.
+///
+/// **Nothing is recorded** when `codec` refuses the stand-in too, or refuses for a reason that is
+/// not an answer, such as a connection loss in a custom serializer: that refusal is returned
+/// instead, marked [`Error::Unrecorded`] where it is an answer, so the workflow is left for
+/// recovery rather than continuing with an answer its replay need not give.
+pub(crate) fn encode_step_error(
+    workflow_id: &str,
+    step_id: i32,
+    step_name: &str,
+    codec: &dyn StepCodec,
+    error: &Error,
+    record: ErrorRecord,
+) -> Result<(EncodedValue, Option<Error>), Error> {
+    let refused = match record.encode(error, codec) {
+        Ok(encoded) => return Ok((encoded, None)),
+        Err(refused) if refused.should_record() => refused,
+        Err(failed) => return Err(failed),
+    };
+    let stand_in = Error::Malformed(format!(
+        "the step's error could not be encoded to record it ({refused}); the error was: {error}"
+    ));
+    match record.encode(&stand_in, codec) {
+        Ok(encoded) => {
+            tracing::warn!(
+                workflow_id,
+                step_id,
+                step_name,
+                %error,
+                %refused,
+                "the step's error could not be encoded; a stand-in is recorded in its place"
+            );
+            Ok((encoded, Some(stand_in)))
+        }
+        Err(again) => {
+            tracing::warn!(
+                workflow_id,
+                step_id,
+                step_name,
+                %error,
+                %refused,
+                %again,
+                "neither the step's error nor its stand-in could be encoded; nothing is recorded"
+            );
+            Err(refused.unrecorded())
+        }
+    }
+}
+
 /// Reads one of `step`'s recorded values back through the caller's codec, by the tag the row was
 /// stored under, and says which step it came from if it cannot. `what` names the value for that
 /// message: `an error` or `an output`.

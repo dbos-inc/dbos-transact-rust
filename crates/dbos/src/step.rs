@@ -539,9 +539,9 @@ where
                     error = %refused,
                     "the step's result could not be encoded; it is recorded as the step's error"
                 );
-                let (encoded, outcome) =
+                let (encoded, answer) =
                     encode_step_error(refused, &encoding, executor.serializer(), name);
-                (encoded, true, outcome)
+                (encoded, true, Err(answer))
             }
         },
         Err(error) => {
@@ -549,9 +549,9 @@ where
             // itself, precisely so that a cancelled workflow's step is not recorded as *failed* and
             // replayed as permanently so. What reaches this arm is the step's own outcome.
             debug_assert!(error.control().is_none());
-            let (encoded, outcome) =
+            let (encoded, answer) =
                 encode_step_error(error, &encoding, executor.serializer(), name);
-            (encoded, true, outcome)
+            (encoded, true, Err(answer))
         }
     };
 
@@ -597,18 +597,21 @@ where
 /// encoding refuses is recorded as [`EncodedError::refused`] records it, and the body is then handed
 /// what a replay will read back from that, not the error it could not record: a body that handles
 /// the error and carries on has to take the same branch on every execution.
-fn encode_step_error<T, E: DurableError>(
+///
+/// Also how a stream read records the failures that are its answer, a stream read being a step of
+/// its own whose replay revives what it recorded as a step's is revived.
+pub(crate) fn encode_step_error<E: DurableError>(
     error: Error<E>,
     encoding: &PayloadEncoding,
     configured: &Serializer,
     name: &str,
-) -> (String, Result<T, E>) {
+) -> (String, Error<E>) {
     match encode_error::<E, EngineOnly>(&error, encoding) {
-        Ok(encoded) => (encoded, Err(error)),
+        Ok(encoded) => (encoded, error),
         Err(refused) => {
             let recorded = EncodedError::refused(&error, refused, encoding.clone(), "step error");
             let replayed = revive(&recorded.encoded, Some(encoding.name()), configured, name);
-            (recorded.encoded, Err(replayed))
+            (recorded.encoded, replayed)
         }
     }
 }

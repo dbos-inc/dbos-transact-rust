@@ -35,6 +35,7 @@ use crate::db_connection::DbConnection;
 use crate::error::{DurableError, EngineOnly, Error, Result};
 use crate::serialization::SerializationFormat;
 use crate::serialization::{PORTABLE_JSON, PayloadEncoding, decode_tagged, encode};
+use crate::step::encode_step_error;
 use crate::sysdb::types::{
     AwaitedStream, EncodedValue, Outcome, StepTiming, Timestamp, WrittenBy, step_names,
 };
@@ -861,21 +862,14 @@ impl ReadOf {
             _ => wait.await,
         };
         match awaited {
-            Err(refused) if refused.should_record() => {
-                let refused = Error::from_sysdb(refused);
-                let encoding = db_conn.serializer().encoding();
-                let encoded = encode(&refused, &encoding, "stream read refusal")?;
-                record(
-                    db_conn,
-                    placement,
-                    name,
-                    Outcome::Error(&encoded),
-                    Some(encoding.name()),
-                    started_at,
-                )
-                .await?;
-                Err(refused)
-            }
+            Err(refused) if refused.should_record() => Err(record_error(
+                db_conn,
+                placement,
+                name,
+                Error::from_sysdb(refused),
+                started_at,
+            )
+            .await?),
             awaited => awaited.map_err(Error::from_sysdb),
         }
     }
@@ -896,18 +890,7 @@ impl ReadOf {
             key: self.key.clone(),
             timeout: self.timeout,
         };
-        let encoding = db_conn.serializer().encoding();
-        let encoded = encode(&timed_out, &encoding, "stream timeout")?;
-        record(
-            db_conn,
-            placement,
-            name,
-            Outcome::Error(&encoded),
-            Some(encoding.name()),
-            started_at,
-        )
-        .await?;
-        Ok(timed_out)
+        record_error(db_conn, placement, name, timed_out, started_at).await
     }
 }
 
@@ -978,6 +961,34 @@ async fn record_value(
         started_at,
     )
     .await
+}
+
+/// Records `error` as a read's answer, where the read is recorded, and returns the error to raise:
+/// `error` itself, or, where the encoding refuses it, what a replay reads back from the stand-in
+/// recorded in its place, as for a step's error. A replay that read again could find a value
+/// instead, so the refusal is recorded rather than left for it.
+async fn record_error(
+    db_conn: &DbConnection,
+    placement: &StepPlacement,
+    name: &str,
+    error: Error,
+    started_at: Timestamp,
+) -> Result<Error> {
+    if placement.step_writer().is_none() {
+        return Ok(error);
+    }
+    let encoding = db_conn.serializer().encoding();
+    let (encoded, answer) = encode_step_error(error, &encoding, db_conn.serializer(), name);
+    record(
+        db_conn,
+        placement,
+        name,
+        Outcome::Error(&encoded),
+        Some(encoding.name()),
+        started_at,
+    )
+    .await?;
+    Ok(answer)
 }
 
 /// Records the end of the stream, so a replay ends at the same place.

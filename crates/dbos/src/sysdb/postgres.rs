@@ -79,7 +79,6 @@ use super::notify::{
 };
 use super::retry::{RetryPolicy, with_retry};
 use super::{PARTITIONED_DEQUEUE_BATCH_SIZE, PARTITIONED_DEQUEUE_SWEEP_CAP};
-use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, OnceLock};
 use std::time::Duration;
@@ -87,16 +86,16 @@ use std::time::Duration;
 use super::types::step_names;
 use super::types::{
     AppScope, ApplicationRowCounts, AttributeUpdate, AwaitedOutcome, AwaitedStream, Change,
-    ChildStartFailed, DatabaseTime, Debounce, DebounceHolder, DebounceRequest, DequeueStop,
-    Dequeued, EncodedValue, EventRecord, Fork, ForkOptions, ForkPoint, GetEventCaller,
-    IdleTransactionTimeout, InitWorkflowCaller, Message, NewQueue, NewSchedule, NewWorkflow,
-    NotificationRecord, OnExistingQueue, Outcome, PollingConcurrency, QueueRecord, QueueUpdate,
-    RateLimit, RenameBatching, RenameFrom, Rewind, RewindOptions, ScheduleFilter, ScheduleRecord,
+    DatabaseTime, Debounce, DebounceHolder, DebounceRequest, DequeueStop, Dequeued, EncodedValue,
+    ErrorRecord, EventRecord, Fork, ForkOptions, ForkPoint, GetEventCaller, IdleTransactionTimeout,
+    InitWorkflowCaller, Message, NewQueue, NewSchedule, NewWorkflow, NotificationRecord,
+    OnExistingQueue, Outcome, PollingConcurrency, QueueRecord, QueueUpdate, RateLimit,
+    RenameBatching, RenameFrom, Rewind, RewindOptions, ScheduleFilter, ScheduleRecord,
     ScheduleStatus, ScheduleUpdate, StepCaller, StepCodec, StepRecord, StepTiming, StreamRead,
     StreamRecord, Timestamp, UpdatedQueue, UpsertedQueue, VersionInfo, WakeTime, WorkflowDelay,
     WorkflowFilter, WorkflowIdReusePolicy, WorkflowOwner, WorkflowRecord, WorkflowStatus,
     WrittenBy, decode_step_value, duration_from_ms, duration_from_secs, duration_to_ms,
-    encode_step_value, is_valid_application_name,
+    encode_step_error, encode_step_value, is_valid_application_name,
 };
 use super::{
     BackendError, BackendErrorKind, DEFAULT_SCHEMA, Error, INTERNAL_QUEUE, NULL_TOPIC,
@@ -1045,35 +1044,6 @@ impl std::ops::DerefMut for StepConn {
     }
 }
 
-/// `error`, encoded by `codec` to record as the outcome of `step_name` at `step_id`, or the
-/// failure to encode it.
-///
-/// An [`Error`], or the record that wraps one, such as a failed child start's
-/// ([`ChildStartFailed`]).
-///
-/// A custom serializer may fail to encode an error. Then nothing is recorded, and the encoding
-/// failure is what the caller sees. The error itself is logged, since the one returned does not
-/// carry it.
-fn encode_step_error(
-    workflow_id: &str,
-    step_id: i32,
-    step_name: &str,
-    codec: &dyn StepCodec,
-    error: &(impl serde::Serialize + fmt::Display + ?Sized),
-) -> Result<EncodedValue, Error> {
-    encode_step_value(error, codec, "an error").map_err(|encode_error| {
-        tracing::warn!(
-            workflow_id,
-            step_id,
-            step_name,
-            %error,
-            %encode_error,
-            "the step failed, but its error could not be encoded to record it"
-        );
-        encode_error
-    })
-}
-
 /// What a replayed step hands back, decoded from the row that recorded it.
 ///
 /// A recorded failure comes back as the error it was, so the replay takes the branch the original
@@ -1382,9 +1352,18 @@ impl PostgresSystemDatabase {
             }
         };
 
-        // Encoded before the checkpoint: a value the codec cannot encode fails the same way on
-        // every replay, so that failure is the step's answer.
-        let recorded = encode_step_value(&value, caller.codec, "an output")?;
+        // Encoded before the checkpoint. A value the codec refuses is the step's failure, and is
+        // recorded as one: the work rolls back with the transaction, and a replay reads the
+        // refusal back rather than running the work again for an answer that may differ.
+        let recorded = match encode_step_value(&value, caller.codec, "an output") {
+            Ok(recorded) => recorded,
+            Err(refused) => {
+                drop(tx);
+                return Err(self
+                    .record_step_failure(caller, step_name, refused, started_at)
+                    .await);
+            }
+        };
         // Then record, commit. The commit is where the work and its record land together, so a
         // failure there is the record's: nothing of either is kept.
         async {
@@ -1506,7 +1485,8 @@ impl PostgresSystemDatabase {
     }
 
     /// Records a step runner's failed work as the step's outcome, when [`Error::should_record`]
-    /// says to, and gives back the error the caller should see.
+    /// says to, and gives back the error the caller should see. A result the codec refuses is
+    /// such a failure too, with the work rolled back.
     ///
     /// Shared by [`run_transactional_step`](Self::run_transactional_step) and
     /// [`run_single_statement_step`](Self::run_single_statement_step). By the time this runs, the
@@ -1521,7 +1501,10 @@ impl PostgresSystemDatabase {
     ///
     /// - **Not to be recorded** — returned as it is. A connection loss or a conflict goes back to
     ///   [`with_retry`], which runs the whole step again.
-    /// - **Recorded** — the failure itself is returned, and a replay raises it again.
+    /// - **Recorded** — the failure itself is returned, and a replay raises it again. One the
+    ///   codec refuses is recorded as a stand-in, which is returned in its place: see
+    ///   [`encode_step_error`]. If the codec refuses the stand-in too, nothing is recorded, and the
+    ///   refusal reaches the workflow as [`Error::Unrecorded`].
     /// - **The record fails** — that failure is returned instead, and the step stays unrecorded.
     ///   A connection loss or a conflict has `with_retry` run the step again from the check;
     ///   anything else reaches the workflow as [`Error::Unrecorded`].
@@ -1553,8 +1536,15 @@ impl PostgresSystemDatabase {
             codec,
             ..
         } = caller;
-        let recorded = match encode_step_error(workflow_id, step_id, step_name, codec, &error) {
-            Ok(recorded) => recorded,
+        let (recorded, stand_in) = match encode_step_error(
+            workflow_id,
+            step_id,
+            step_name,
+            codec,
+            &error,
+            ErrorRecord::Plain,
+        ) {
+            Ok(encoded) => encoded,
             Err(not_recorded) => return not_recorded,
         };
         let record = async {
@@ -1586,7 +1576,7 @@ impl PostgresSystemDatabase {
                     error = %error,
                     "the step failed; its error is recorded"
                 );
-                error
+                stand_in.unwrap_or(error)
             }
             Err(record_error) => record_error.unrecorded(),
         }
@@ -1654,8 +1644,17 @@ impl PostgresSystemDatabase {
                     .await);
             }
         };
-        // As in `run_transactional_step`: encoded first, then the checkpoint.
-        let recorded = encode_step_value(&value, caller.codec, "an output")?;
+        // As in `run_transactional_step`: encoded first, then the checkpoint, and a refusal is the
+        // step's recorded failure, with the work rolled back.
+        let recorded = match encode_step_value(&value, caller.codec, "an output") {
+            Ok(recorded) => recorded,
+            Err(refused) => {
+                drop(conn);
+                return Err(self
+                    .record_step_failure(caller, step_name, refused, started_at)
+                    .await);
+            }
+        };
         async {
             self.record_step_output(&mut conn, caller, step_name, &recorded, started_at)
                 .await?;
@@ -3532,6 +3531,8 @@ impl PostgresSystemDatabase {
             // recorded in the sleep's place, so a replay reads it back rather than deciding again
             // against a later clock, which could let through the sleep this run refused.
             let encoded: EncodedValue;
+            // What the sleep answers with in place of its refusal, if the codec refused that.
+            let mut stand_in = None;
             let (outcome, completed_at) = match (wake_at, kind) {
                 (Ok(wake_at), kind) => {
                     // The one value this layer writes and reads back on its own, so it is stored
@@ -3556,8 +3557,14 @@ impl PostgresSystemDatabase {
                     (Outcome::Output(Some(&encoded.value)), completed_at)
                 }
                 (Err(refusal), SleepKind::Durable(codec)) => {
-                    encoded =
-                        encode_step_error(workflow_id, step_id, step_names::SLEEP, codec, refusal)?;
+                    (encoded, stand_in) = encode_step_error(
+                        workflow_id,
+                        step_id,
+                        step_names::SLEEP,
+                        codec,
+                        refusal,
+                        ErrorRecord::Plain,
+                    )?;
                     (Outcome::Error(&encoded.value), started_at)
                 }
                 // A deadline too far out is held at the largest instant above, never refused.
@@ -3581,7 +3588,10 @@ impl PostgresSystemDatabase {
             {
                 Ok(()) => {
                     conn.commit().await?;
-                    Ok(wake_at.clone().map(answer))
+                    Ok(match stand_in {
+                        Some(stand_in) => Err(stand_in),
+                        None => wake_at.clone().map(answer),
+                    })
                 }
                 // The sleep was recorded between our check and our write. Its answer is the one
                 // every replay must agree on, so adopt it rather than returning ours.
@@ -3903,26 +3913,32 @@ impl PostgresSystemDatabase {
 
 impl PostgresSystemDatabase {
     /// Records `error` as the outcome of `caller`'s step, encoded by its codec: the record of a
-    /// failed send, or of a failed child start wrapped as [`ChildStartFailed`], which goes in on
-    /// its own since the failed write left nothing behind.
+    /// failed send, or of a failed child start keyed as [`ErrorRecord::ChildStart`], which goes in
+    /// on its own since the failed write left nothing behind.
     ///
     /// Through [`record_step`](SystemDatabase::record_step), so the write is retried, holds the
     /// owner check, and recognises its own earlier attempt by `timing`'s completion. A failure to
-    /// encode the error, or to record it, is returned instead, and nothing is recorded.
+    /// record it is returned instead, and nothing is recorded.
+    ///
+    /// An error the codec refuses is recorded as a stand-in, as [`encode_step_error`] describes,
+    /// and the stand-in is returned for the call to answer with in the error's place. Otherwise
+    /// `None`.
     async fn record_step_error(
         &self,
         caller: StepCaller<'_>,
         step_name: &str,
-        error: &(impl serde::Serialize + fmt::Display + Sync + ?Sized),
+        error: &Error,
+        record: ErrorRecord,
         timing: StepTiming,
-    ) -> Result<(), Error> {
+    ) -> Result<Option<Error>, Error> {
         let StepCaller {
             workflow_id,
             step_id,
             codec,
             owner_xid,
         } = caller;
-        let recorded = encode_step_error(workflow_id, step_id, step_name, codec, error)?;
+        let (recorded, stand_in) =
+            encode_step_error(workflow_id, step_id, step_name, codec, error, record)?;
         self.record_step(
             workflow_id,
             step_id,
@@ -3932,7 +3948,8 @@ impl PostgresSystemDatabase {
             Some(timing),
             owner_xid,
         )
-        .await
+        .await?;
+        Ok(stand_in)
     }
 
     /// Whether the row `init_workflow` met is a child `caller`'s parent started at a step it no
@@ -4372,16 +4389,17 @@ impl PostgresSystemDatabase {
             started_at: caller.started_at,
             completed_at: Timestamp::now(),
         };
-        match self
+        let stand_in = match self
             .record_step_error(
                 caller.step_caller(),
                 caller.step_name,
-                &ChildStartFailed(error),
+                error,
+                ErrorRecord::ChildStart,
                 timing,
             )
             .await
         {
-            Ok(()) => {}
+            Ok(stand_in) => stand_in,
             // **An earlier attempt of this start committed**, the child and the parent's record of
             // it, and lost its acknowledgement; this attempt then failed before its insert could
             // find the row. The record holds the owner check, so the step it met is this
@@ -4407,14 +4425,17 @@ impl PostgresSystemDatabase {
                 return started.map_err(Error::unrecorded);
             }
             Err(record_error) => return Err(record_error.unrecorded()),
-        }
+        };
         tracing::debug!(
             parent_workflow_id = caller.parent_workflow_id,
             step_id = caller.step_id,
             %error,
             "the child workflow start failed; the replay returns the same error"
         );
-        started
+        match stand_in {
+            Some(stand_in) => Err(stand_in),
+            None => started,
+        }
     }
 
     /// One attempt of [`enqueue_workflows`](SystemDatabase::enqueue_workflows): reserves each
@@ -7963,21 +7984,26 @@ impl SystemDatabase for PostgresSystemDatabase {
             started_at: caller.started_at,
             completed_at: Timestamp::now(),
         };
-        self.record_step_error(
-            caller.step_caller(),
-            caller.step_name,
-            &ChildStartFailed(error),
-            timing,
-        )
-        .await
-        .map_err(Error::unrecorded)?;
+        let stand_in = self
+            .record_step_error(
+                caller.step_caller(),
+                caller.step_name,
+                error,
+                ErrorRecord::ChildStart,
+                timing,
+            )
+            .await
+            .map_err(Error::unrecorded)?;
         tracing::debug!(
             parent_workflow_id = caller.parent_workflow_id,
             step_id = caller.step_id,
             %error,
             "reading the deduplication key's holder failed; the replay returns the same error"
         );
-        read
+        match stand_in {
+            Some(stand_in) => Err(stand_in),
+            None => read,
+        }
     }
 
     async fn get_queue(&self, name: &str) -> Result<Option<QueueRecord>, Error> {
@@ -9880,7 +9906,8 @@ impl PostgresSystemDatabase {
             started_at: timing.started_at,
             completed_at: Timestamp::now(),
         };
-        self.record_step_error(caller, step_name, &failed, timing)
+        let stand_in = self
+            .record_step_error(caller, step_name, &failed, ErrorRecord::Plain, timing)
             .await
             .map_err(Error::unrecorded)?;
         tracing::debug!(
@@ -9889,7 +9916,7 @@ impl PostgresSystemDatabase {
             error = %failed,
             "the send failed; the replay returns the same error"
         );
-        Err(failed)
+        Err(stand_in.unwrap_or(failed))
     }
 }
 
@@ -9902,11 +9929,12 @@ mod tests {
         split_database, status_list_sql, step_listing_query, timed_out_sweep_sql, with_retry,
     };
     use crate::sysdb::types::{
-        EncodedValue, NewWorkflow, Outcome, StepCaller, StepCodec, StepTiming, Timestamp,
-        WorkflowIdReusePolicy, WorkflowStatus,
+        ChildStartFailed, EncodedValue, ErrorRecord, NewWorkflow, Outcome, StepCaller, StepCodec,
+        StepTiming, Timestamp, WorkflowIdReusePolicy, WorkflowStatus, decode_step_value,
     };
     use crate::sysdb::{BackendError, BackendErrorKind, Error, SystemDatabase};
-    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+    use std::time::Duration;
     use tokio::sync::Semaphore;
 
     /// A status list is literals spelled into the SQL, so a quote in a status is escaped rather
@@ -10487,7 +10515,8 @@ mod tests {
 
     /// **A record that fails returns its own failure**, whether the work succeeded or failed: the
     /// step stays unrecorded, the work's writes roll back, and the caller sees why the record
-    /// failed.
+    /// failed, marked as unrecorded. Here the codec refuses the output or the error, and the
+    /// stand-in recorded in its place too.
     #[tokio::test]
     async fn a_record_that_fails_returns_its_failure_and_records_nothing() {
         let (sys, _db) = caller().await;
@@ -10515,7 +10544,13 @@ mod tests {
             .unwrap_err();
 
         for outcome in [succeeded, failed] {
-            assert!(matches!(outcome, Error::Malformed(_)), "{outcome:?}");
+            assert!(
+                matches!(
+                    &outcome,
+                    Error::Unrecorded(inner) if matches!(**inner, Error::Malformed(_))
+                ),
+                "{outcome:?}"
+            );
         }
         assert_eq!(
             sys.check_step("wf-caller", 0, STEP).await.unwrap(),
@@ -10525,9 +10560,9 @@ mod tests {
         assert_eq!(name_of_caller(sys).await.as_deref(), Some("checkout"));
     }
 
-    /// **An error that can't be encoded is not recorded** when a caller records it as a step's
-    /// outcome itself, as a refused child start is: nothing is written, and the caller sees the
-    /// encoding failure.
+    /// **An error that can't be encoded, nor its stand-in, is not recorded** when a caller records
+    /// it as a step's outcome itself, as a refused child start is: nothing is written, and the
+    /// caller sees the encoding failure, marked as unrecorded.
     #[tokio::test]
     async fn an_error_its_codec_cannot_encode_is_not_recorded() {
         let (sys, _db) = caller().await;
@@ -10546,6 +10581,7 @@ mod tests {
                 broken,
                 STEP,
                 &refused,
+                ErrorRecord::Plain,
                 StepTiming {
                     started_at,
                     completed_at: started_at,
@@ -10554,12 +10590,197 @@ mod tests {
             .await
             .unwrap_err();
 
-        assert!(matches!(outcome, Error::Malformed(_)), "{outcome:?}");
+        assert!(
+            matches!(
+                &outcome,
+                Error::Unrecorded(inner) if matches!(**inner, Error::Malformed(_))
+            ),
+            "{outcome:?}"
+        );
         assert_eq!(
             sys.check_step("wf-caller", 0, STEP).await.unwrap(),
             None,
             "nothing is recorded"
         );
+    }
+
+    /// A codec that refuses a number and an [`Error::InvalidInput`], and writes everything else as
+    /// [`UnitCodec`] does: so a step's output or error is refused while the stand-in recorded in
+    /// its place is not.
+    #[derive(Debug)]
+    struct PickyCodec;
+
+    impl StepCodec for PickyCodec {
+        fn encode(&self, value: serde_json::Value) -> Result<EncodedValue, Error> {
+            if value.is_number() || value.to_string().contains("\"InvalidInput\":") {
+                return Err(Error::Malformed(
+                    "this codec refuses numbers and invalid inputs".to_owned(),
+                ));
+            }
+            UnitCodec.encode(value)
+        }
+
+        fn decode(
+            &self,
+            value: &str,
+            serialization: Option<&str>,
+        ) -> Result<serde_json::Value, Error> {
+            UnitCodec.decode(value, serialization)
+        }
+    }
+
+    /// Step `step_id` of `wf-caller`, recorded through [`PickyCodec`].
+    fn picky_caller(step_id: i32) -> StepCaller<'static> {
+        StepCaller {
+            workflow_id: "wf-caller",
+            step_id,
+            codec: &PickyCodec,
+            owner_xid: crate::context::TEST_OWNER,
+        }
+    }
+
+    /// The error recorded at step `step_id` of `wf-caller`, decoded.
+    async fn recorded_error(sys: &PostgresSystemDatabase, step_id: i32) -> Error {
+        let step = sys
+            .check_step("wf-caller", step_id, STEP)
+            .await
+            .unwrap()
+            .unwrap_or_else(|| panic!("step {step_id} is not recorded"));
+        let recorded = step.error.as_deref().expect("an error is recorded");
+        decode_step_value(&step, recorded, picky_caller(step_id), STEP, "an error").unwrap()
+    }
+
+    /// **An output the codec refuses is the step's failure, and is recorded as one**, in either
+    /// runner: the work's writes roll back, the refusal is the step's error, and a replay returns
+    /// it without running the work again, which could find an output the codec accepts.
+    #[tokio::test]
+    async fn an_output_its_codec_refuses_is_recorded_as_the_steps_error() {
+        let (sys, _db) = caller().await;
+        let sys = &sys;
+        let ran = AtomicUsize::new(0);
+        let ran = &ran;
+
+        for replay in [false, true] {
+            let transactional = sys
+                .run_transactional_step(
+                    Some(picky_caller(0)),
+                    STEP,
+                    Timestamp::now(),
+                    |mut tx| async move {
+                        ran.fetch_add(1, Ordering::SeqCst);
+                        touch(sys, &mut tx).await?;
+                        Ok((tx, 1_i64))
+                    },
+                )
+                .await
+                .unwrap_err();
+            let single = sys
+                .run_single_statement_step(
+                    Some(picky_caller(1)),
+                    STEP,
+                    Timestamp::now(),
+                    |mut conn| async move {
+                        ran.fetch_add(1, Ordering::SeqCst);
+                        let one: i64 = sqlx::query_scalar("SELECT 1::BIGINT")
+                            .fetch_one(&mut *conn)
+                            .await?;
+                        Ok((conn, one))
+                    },
+                )
+                .await
+                .unwrap_err();
+
+            let refused = Error::Malformed("this codec refuses numbers and invalid inputs".into());
+            assert_eq!(transactional, refused, "replay: {replay}");
+            assert_eq!(single, refused, "replay: {replay}");
+            assert_eq!(recorded_error(sys, 0).await, refused);
+            assert_eq!(recorded_error(sys, 1).await, refused);
+            assert_eq!(ran.load(Ordering::SeqCst), 2, "the replay runs no work");
+        }
+        assert_eq!(
+            name_of_caller(sys).await.as_deref(),
+            Some("checkout"),
+            "the refused step's writes rolled back"
+        );
+    }
+
+    /// **An error the codec refuses is recorded as a stand-in that it accepts**, and the call
+    /// answers with the stand-in, which is what a replay reads back: a step runner's failed work,
+    /// an error a caller records itself (here as a failed child start), and a sleep's refusal.
+    #[tokio::test]
+    async fn an_error_its_codec_refuses_is_recorded_as_a_stand_in() {
+        let (sys, _db) = caller().await;
+        let sys = &sys;
+        let invalid = || Error::InvalidInput {
+            field: "queue".into(),
+            detail: "is not registered".to_owned(),
+        };
+        let is_stand_in = |error: &Error| {
+            matches!(error, Error::Malformed(message)
+                if message.contains("this codec refuses")
+                    && message.contains("the error was:")
+                    && message.contains("is not registered"))
+        };
+
+        for replay in [false, true] {
+            let failed = sys
+                .run_transactional_step(
+                    Some(picky_caller(0)),
+                    STEP,
+                    Timestamp::now(),
+                    |_tx| async move { Err::<(_, ()), _>(invalid()) },
+                )
+                .await
+                .unwrap_err();
+            assert!(is_stand_in(&failed), "replay {replay}: {failed:?}");
+            assert_eq!(recorded_error(sys, 0).await, failed);
+        }
+
+        let started_at = Timestamp::now();
+        let stand_in = sys
+            .record_step_error(
+                picky_caller(1),
+                STEP,
+                &invalid(),
+                ErrorRecord::ChildStart,
+                StepTiming {
+                    started_at,
+                    completed_at: started_at,
+                },
+            )
+            .await
+            .unwrap()
+            .expect("the codec refused the error, so a stand-in was recorded");
+        assert!(is_stand_in(&stand_in), "{stand_in:?}");
+        let step = sys.check_step("wf-caller", 1, STEP).await.unwrap().unwrap();
+        let recorded: serde_json::Value =
+            serde_json::from_str(step.error.as_deref().unwrap()).expect("recorded as plain JSON");
+        let recorded =
+            ChildStartFailed::recorded_error(&recorded).expect("recorded as a failed child start");
+        assert_eq!(
+            serde_json::from_value::<Error>(recorded.clone()).unwrap(),
+            stand_in
+        );
+
+        let mut slept = Vec::new();
+        for _ in 0..2 {
+            slept.push(
+                sys.record_sleep(picky_caller(2), Duration::MAX)
+                    .await
+                    .unwrap_err(),
+            );
+        }
+        assert!(is_stand_in_of_duration(&slept[0]), "{:?}", slept[0]);
+        assert_eq!(slept[0], slept[1], "the replay reads the stand-in back");
+    }
+
+    /// A stand-in for a sleep's refusal: the duration, refused, which [`PickyCodec`] refuses in
+    /// turn.
+    fn is_stand_in_of_duration(error: &Error) -> bool {
+        matches!(error, Error::Malformed(message)
+            if message.contains("this codec refuses")
+                && message.contains("the error was:")
+                && message.contains("duration"))
     }
 
     /// **A check or a commit that fails returns its own failure**, in either runner, marked as

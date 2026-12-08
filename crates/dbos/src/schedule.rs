@@ -830,12 +830,11 @@ async fn refuse_unknown_queue(
     let started_at = Timestamp::now();
     match unknown_queue(db_conn, queue).await {
         Ok(()) => Ok(()),
-        Err(refused) if refused.should_record() => {
+        Err(refused) if refused.should_record() => Err(Error::from_sysdb(
             placement
-                .record_error(db_conn, step_name, &refused, started_at)
-                .await?;
-            Err(Error::from_sysdb(refused))
-        }
+                .record_error(db_conn, step_name, refused, started_at)
+                .await?,
+        )),
         Err(failed) => Err(Error::from_sysdb(failed)),
     }
 }
