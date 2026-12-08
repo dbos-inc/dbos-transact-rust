@@ -63,7 +63,11 @@ impl Client {
     /// From a workflow body it is a step, recorded as `DBOSClient.listApplicationVersions`.
     pub fn list_app_versions(&self) -> PendingStep<'_, Vec<VersionInfo>> {
         let Some(db_conn) = self.database() else {
-            return not_through_conductor(names::LIST_APPLICATION_VERSIONS);
+            return not_through_conductor(
+                names::LIST_APPLICATION_VERSIONS,
+                "list_app_versions",
+                Ok(()),
+            );
         };
         let db_conn = Arc::clone(db_conn);
         client_step(
@@ -81,7 +85,11 @@ impl Client {
     /// From a workflow body it is a step, recorded as `DBOSClient.getLatestApplicationVersion`.
     pub fn latest_app_version(&self) -> PendingStep<'_, Option<VersionInfo>> {
         let Some(db_conn) = self.database() else {
-            return not_through_conductor(names::GET_LATEST_APPLICATION_VERSION);
+            return not_through_conductor(
+                names::GET_LATEST_APPLICATION_VERSION,
+                "latest_app_version",
+                Ok(()),
+            );
         };
         let db_conn = Arc::clone(db_conn);
         client_step(
@@ -126,7 +134,11 @@ impl Client {
     /// ```
     pub fn set_latest_app_version<'a>(&self, version_name: &'a str) -> PendingStep<'a, ()> {
         let Some(db_conn) = self.database() else {
-            return not_through_conductor(names::SET_LATEST_APPLICATION_VERSION);
+            return not_through_conductor(
+                names::SET_LATEST_APPLICATION_VERSION,
+                "set_latest_app_version",
+                Ok(()),
+            );
         };
         let db_conn = Arc::clone(db_conn);
         client_step(
@@ -165,7 +177,11 @@ impl Client {
         app_name: &'a str,
     ) -> PendingStep<'a, ()> {
         let Some(db_conn) = self.database() else {
-            return not_through_conductor(names::SET_LATEST_APPLICATION_VERSION);
+            return not_through_conductor(
+                names::SET_LATEST_APPLICATION_VERSION,
+                "set_latest_app_version_for",
+                Ok(()),
+            );
         };
         let db_conn = Arc::clone(db_conn);
         client_step(

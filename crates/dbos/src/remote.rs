@@ -244,7 +244,7 @@ impl Remote {
         Some(outcome)
     }
 
-    /// Polls until one of the workflows is no longer active, and returns its id.
+    /// Polls until one of the workflows has finished, and returns its id.
     pub(crate) async fn select_workflow(&self, workflow_ids: &[&str]) -> Result<String> {
         if workflow_ids.is_empty() {
             return Err(Error::InvalidArgument {
@@ -260,7 +260,8 @@ impl Remote {
         }
     }
 
-    /// Polls until none of the workflows is active, leaving each found settled out of later polls.
+    /// Polls until every one of the workflows has finished, leaving each found finished out of later
+    /// polls.
     pub(crate) async fn join_workflows(&self, workflow_ids: &[&str]) -> Result<()> {
         let mut waiting: Vec<&str> = Vec::new();
         for workflow_id in workflow_ids {
@@ -278,7 +279,8 @@ impl Remote {
         Ok(())
     }
 
-    /// The ids among `workflow_ids` of the workflows that are no longer active.
+    /// The ids among `workflow_ids` of the workflows that have finished. A workflow listed with no
+    /// status, or one this build does not know, has not.
     async fn settled(&self, workflow_ids: &[&str]) -> Result<Vec<String>> {
         let filter = WorkflowFilter {
             workflow_ids: workflow_ids.to_vec(),
@@ -290,7 +292,7 @@ impl Remote {
             .list_workflows(&filter)
             .await?
             .into_iter()
-            .filter(|workflow| !workflow.status.is_active())
+            .filter(|workflow| workflow.status.is_terminal())
             .map(|workflow| workflow.workflow_id)
             .collect())
     }
@@ -302,12 +304,15 @@ impl Remote {
         key: &str,
         timeout: Duration,
     ) -> Result<Option<EncodedValue>> {
-        let deadline = Instant::now() + timeout;
+        // A timeout too large to add is one that never elapses.
+        let deadline = Instant::now().checked_add(timeout);
         loop {
             if let Some(value) = self.conductor.get_event(workflow_id, key).await? {
                 return Ok(Some(value));
             }
-            let remaining = deadline.saturating_duration_since(Instant::now());
+            let remaining = deadline.map_or(EVENT_POLLING_INTERVAL, |deadline| {
+                deadline.saturating_duration_since(Instant::now())
+            });
             if remaining.is_zero() {
                 return Ok(None);
             }
@@ -343,6 +348,6 @@ fn refuse_unlisted_filters(filter: &WorkflowFilter<'_>) -> Result<()> {
         return Ok(());
     }
     Err(Error::NotSupportedThroughConductor {
-        operation: format!("list_workflows filtering on {}", unlisted.join(", ")).into(),
+        operation: format!("list_workflows ({})", unlisted.join(", ")).into(),
     })
 }

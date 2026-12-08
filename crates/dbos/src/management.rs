@@ -2243,9 +2243,19 @@ async fn fork_through<R, E>(
     fork: Fork<'_>,
     options: &ForkOptions<'_>,
 ) -> Result<WorkflowHandle<R, E>> {
-    if !options.replacement_children.is_empty() || options.timeout.is_some() {
+    let unsent: Vec<&str> = [
+        (
+            "replacement_children",
+            !options.replacement_children.is_empty(),
+        ),
+        ("timeout", options.timeout.is_some()),
+    ]
+    .into_iter()
+    .filter_map(|(name, set)| set.then_some(name))
+    .collect();
+    if !unsent.is_empty() {
         return Err(Error::NotSupportedThroughConductor {
-            operation: "fork with replacement_children or a timeout".into(),
+            operation: format!("fork_with ({})", unsent.join(", ")).into(),
         });
     }
     let generated;

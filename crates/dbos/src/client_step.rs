@@ -1,6 +1,7 @@
 //! A [`Client`](crate::Client)'s calls from a workflow body, as steps of that workflow.
 
 use std::borrow::Cow;
+use std::convert::Infallible;
 use std::future::Future;
 use std::marker::PhantomData;
 
@@ -365,13 +366,21 @@ where
 }
 
 /// What a client connected through Conductor answers for a call only a client of the system
-/// database serves: a step whose call fails as not supported, and records that.
-pub(crate) fn not_through_conductor<'a, T: Send + 'a>(name: &'static str) -> PendingStep<'a, T> {
+/// database serves: a step named `name` whose call fails as not supported, naming `operation`, the
+/// method called, and records that. A `checked` error refuses the call before its step.
+pub(crate) fn not_through_conductor<'a, T: 'a>(
+    name: &'static str,
+    operation: &'static str,
+    checked: Result<()>,
+) -> PendingStep<'a, T> {
     client_step(
         name,
-        Ok(()),
-        move |()| async move { Err::<T, _>(not_supported(name)) },
-        Refused(PhantomData),
+        checked,
+        move |()| async move { Err::<Infallible, _>(not_supported(operation)) },
+        Refused {
+            operation,
+            marker: PhantomData,
+        },
     )
 }
 
@@ -382,23 +391,26 @@ fn not_supported(operation: &'static str) -> Error {
 }
 
 /// The recorder of a call that is always refused, so records nothing but its error.
-struct Refused<T>(PhantomData<fn() -> T>);
+struct Refused<T> {
+    operation: &'static str,
+    marker: PhantomData<fn() -> T>,
+}
 
-impl<T> AnswerCodec<T> for Refused<T> {
+impl<T> AnswerCodec<Infallible> for Refused<T> {
     type Out = T;
 
-    fn encode<'a>(&self, _: &'a T, _: &'a Serializer) -> Result<RecordedOutput<'a>> {
-        Err(not_supported("a refused call"))
+    fn encode<'a>(&self, answer: &'a Infallible, _: &'a Serializer) -> Result<RecordedOutput<'a>> {
+        match *answer {}
     }
 
     fn decode(&self, _: Option<&str>, _: Option<&str>, _: &Serializer) -> Result<T> {
-        Err(not_supported("a refused call"))
+        Err(not_supported(self.operation))
     }
 }
 
-impl<T> ClientRecord<T> for Refused<T> {
-    fn finish(self, answer: T) -> Result<T> {
-        Ok(answer)
+impl<T> ClientRecord<Infallible> for Refused<T> {
+    fn finish(self, answer: Infallible) -> Result<T> {
+        match answer {}
     }
 }
 

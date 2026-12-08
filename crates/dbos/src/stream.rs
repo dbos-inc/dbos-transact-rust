@@ -31,7 +31,7 @@ use serde::de::DeserializeOwned;
 
 use crate::DBOS;
 use crate::checkpoint::{AnswerCodec, Built, PendingStep, RecordedOutput, StepPlacement};
-use crate::client_step::names as client_names;
+use crate::client_step::{names as client_names, not_through_conductor};
 use crate::context::Ctx;
 use crate::db_connection::{DbConnection, Owner};
 use crate::error::{DurableError, EngineOnly, Error, Result};
@@ -254,7 +254,7 @@ where
     E: DurableError,
 {
     StreamReader::new(
-        StepPlacement::ambient_db_connection("read_stream"),
+        StepPlacement::ambient_db_connection("read_stream").map(Source::Database),
         workflow_id,
         key,
         0,
@@ -283,7 +283,7 @@ where
     E: DurableError,
 {
     StreamReader::new(
-        StepPlacement::ambient_db_connection("read_stream_from"),
+        StepPlacement::ambient_db_connection("read_stream_from").map(Source::Database),
         workflow_id,
         key,
         offset,
@@ -313,7 +313,7 @@ where
     E: DurableError + 'a,
 {
     read_value(
-        StepPlacement::ambient_db_connection("read_stream_value"),
+        StepPlacement::ambient_db_connection("read_stream_value").map(Source::Database),
         workflow_id,
         key,
         offset,
@@ -340,7 +340,7 @@ impl DBOS {
     ) -> StreamReader<T> {
         StreamReader::new(
             self.executor("read_stream")
-                .map(|executor| Arc::clone(executor.db_connection())),
+                .map(|executor| Source::Database(Arc::clone(executor.db_connection()))),
             workflow_id,
             key,
             0,
@@ -362,7 +362,7 @@ impl DBOS {
     ) -> StreamReader<T> {
         StreamReader::new(
             self.executor("read_stream_from")
-                .map(|executor| Arc::clone(executor.db_connection())),
+                .map(|executor| Source::Database(Arc::clone(executor.db_connection()))),
             workflow_id,
             key,
             offset,
@@ -384,7 +384,7 @@ impl DBOS {
     ) -> PendingStep<'a, T> {
         read_value(
             self.executor("read_stream_value")
-                .map(|executor| Arc::clone(executor.db_connection())),
+                .map(|executor| Source::Database(Arc::clone(executor.db_connection()))),
             workflow_id,
             key,
             offset,
@@ -394,13 +394,12 @@ impl DBOS {
 }
 
 impl crate::Client {
-    /// Where a client reads streams from: only its system database.
-    fn stream_source(&self) -> Result<Arc<DbConnection>> {
+    /// Where a client reads streams from: its system database, which a client connected through
+    /// Conductor does not have.
+    fn stream_source(&self) -> Source {
         match self.database() {
-            Some(db_conn) => Ok(Arc::clone(db_conn)),
-            None => Err(Error::NotSupportedThroughConductor {
-                operation: "read_stream".into(),
-            }),
+            Some(db_conn) => Source::Database(Arc::clone(db_conn)),
+            None => Source::Conductor,
         }
     }
 
@@ -418,7 +417,7 @@ impl crate::Client {
         options: ReadStreamOptions,
     ) -> StreamReader<T> {
         StreamReader::new(
-            self.stream_source(),
+            Ok(self.stream_source()),
             workflow_id,
             key,
             0,
@@ -436,7 +435,7 @@ impl crate::Client {
         options: ReadStreamOptions,
     ) -> StreamReader<T> {
         StreamReader::new(
-            self.stream_source(),
+            Ok(self.stream_source()),
             workflow_id,
             key,
             offset,
@@ -456,7 +455,7 @@ impl crate::Client {
         offset: i32,
         options: ReadStreamOptions,
     ) -> PendingStep<'a, T> {
-        read_value(self.stream_source(), workflow_id, key, offset, options)
+        read_value(Ok(self.stream_source()), workflow_id, key, offset, options)
     }
 }
 
@@ -497,7 +496,7 @@ impl crate::Client {
 pub struct StreamReader<T, E = EngineOnly> {
     /// The connection the reads go through, or what stopped the reader being built — reported by
     /// the first `next`, taken out of here as it is.
-    source: std::result::Result<Arc<DbConnection>, Option<Error>>,
+    source: std::result::Result<Source, Option<Error>>,
     /// The name each value's step is recorded under.
     name: &'static str,
     /// The call that made this reader, which a refusal names.
@@ -538,7 +537,7 @@ where
 {
     /// A reader of the stream from `offset` on. `operation` is the call a refusal names.
     fn new(
-        source: Result<Arc<DbConnection>>,
+        source: Result<Source>,
         workflow_id: &str,
         key: &str,
         offset: i32,
@@ -546,7 +545,7 @@ where
         operation: &'static str,
     ) -> Self {
         let name = match &source {
-            Ok(client) if client.owner() == Owner::Client => client_names::READ_STREAM,
+            Ok(source) if source.is_client() => client_names::READ_STREAM,
             _ => step_names::READ_STREAM,
         };
         let read = ReadOf::new(workflow_id, key, options);
@@ -577,6 +576,11 @@ where
     #[allow(clippy::should_implement_trait)]
     pub fn next(&mut self) -> PendingStep<'_, Option<T>, E> {
         let name = self.name;
+        if matches!(self.source, Ok(Source::Conductor)) && !self.ended {
+            // Refused once, as the step's error from a workflow body, and the reader ends.
+            self.ended = true;
+            return not_through_conductor(name, self.operation, Ok(())).lift();
+        }
         let Some(built) = self.place() else {
             return PendingStep::settled(name, || Ok(None));
         };
@@ -705,7 +709,7 @@ where
 /// The same steps as one [`StreamReader::next`] — replay, wait, record — with a page of one and
 /// nothing kept afterwards.
 fn read_value<'a, T, E>(
-    source: Result<Arc<DbConnection>>,
+    source: Result<Source>,
     workflow_id: &str,
     key: &str,
     offset: i32,
@@ -716,10 +720,14 @@ where
     E: DurableError + 'a,
 {
     let name = match &source {
-        Ok(client) if client.owner() == Owner::Client => client_names::READ_STREAM_OFFSET,
+        Ok(source) if source.is_client() => client_names::READ_STREAM_OFFSET,
         _ => step_names::READ_STREAM_VALUE,
     };
     let read = ReadOf::new(workflow_id, key, options);
+    if let Ok(Source::Conductor) = source {
+        let checked = read.validate(offset, "read_stream_value");
+        return not_through_conductor(name, "read_stream_value", checked).lift();
+    }
     let built = source
         .and_then(|source| {
             read.validate(offset, "read_stream_value")?;
@@ -863,10 +871,36 @@ impl ReadOf {
     }
 }
 
+/// Where a reader's values come from.
+#[derive(Clone)]
+enum Source {
+    /// A connection to the system database, an application's or a client's.
+    Database(Arc<DbConnection>),
+    /// A client connected through Conductor, which refuses each read.
+    Conductor,
+}
+
+impl Source {
+    /// Whether the reads are a client's, which names their steps.
+    fn is_client(&self) -> bool {
+        match self {
+            Self::Database(db_conn) => db_conn.owner() == Owner::Client,
+            Self::Conductor => true,
+        }
+    }
+}
+
 /// Everything a read does before it runs: the step id, where it takes one.
-fn place(db_conn: Arc<DbConnection>, operation: &'static str) -> Built<Arc<DbConnection>> {
-    let placement = StepPlacement::through(&db_conn, operation)?;
-    Ok((db_conn, placement))
+fn place(source: Source, operation: &'static str) -> Built<Arc<DbConnection>> {
+    match source {
+        Source::Database(db_conn) => {
+            let placement = StepPlacement::through(&db_conn, operation)?;
+            Ok((db_conn, placement))
+        }
+        Source::Conductor => Err(Error::NotSupportedThroughConductor {
+            operation: operation.into(),
+        }),
+    }
 }
 
 /// What a read's step delivers: a stream entry, or the end of the stream.

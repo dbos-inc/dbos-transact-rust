@@ -755,7 +755,7 @@ impl<'a> DebouncerClient<'a> {
 
         let Some(db_conn) = self.client.database() else {
             return Err(Error::NotSupportedThroughConductor {
-                operation: DEBOUNCE_OPERATION.into(),
+                operation: "debounce".into(),
             });
         };
         let encoding =

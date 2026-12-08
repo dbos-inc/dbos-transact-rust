@@ -857,7 +857,7 @@ impl Client {
     /// recorded as `DBOSClient.createSchedule`.
     pub fn create_schedule<'a>(&self, spec: &'a ScheduleSpec) -> PendingStep<'a, ()> {
         let Some(db_conn) = self.database() else {
-            return not_through_conductor(client_names::CREATE_SCHEDULE);
+            return not_through_conductor(client_names::CREATE_SCHEDULE, "create_schedule", Ok(()));
         };
         let db_conn = Arc::clone(db_conn);
         client_step(
@@ -872,7 +872,7 @@ impl Client {
     /// From a workflow body it is a step, recorded as `DBOSClient.applySchedules`.
     pub fn apply_schedules<'a>(&self, specs: &'a [ScheduleSpec]) -> PendingStep<'a, ()> {
         let Some(db_conn) = self.database() else {
-            return not_through_conductor(client_names::APPLY_SCHEDULES);
+            return not_through_conductor(client_names::APPLY_SCHEDULES, "apply_schedules", Ok(()));
         };
         let db_conn = Arc::clone(db_conn);
         let validated = specs
@@ -893,7 +893,7 @@ impl Client {
         filter: &'a ScheduleFilter<'a>,
     ) -> PendingStep<'a, Vec<Schedule>> {
         let Some(db_conn) = self.database() else {
-            return not_through_conductor(client_names::LIST_SCHEDULES);
+            return not_through_conductor(client_names::LIST_SCHEDULES, "list_schedules", Ok(()));
         };
         let db_conn = Arc::clone(db_conn);
         let recorder = AsSchedules(Arc::clone(&db_conn));
@@ -909,7 +909,7 @@ impl Client {
     /// `DBOSClient.getSchedule` with the row read.
     pub fn get_schedule<'a>(&self, name: &'a str) -> PendingStep<'a, Option<Schedule>> {
         let Some(db_conn) = self.database() else {
-            return not_through_conductor(client_names::GET_SCHEDULE);
+            return not_through_conductor(client_names::GET_SCHEDULE, "get_schedule", Ok(()));
         };
         let db_conn = Arc::clone(db_conn);
         let recorder = AsSchedules(Arc::clone(&db_conn));
@@ -929,7 +929,7 @@ impl Client {
         change: &'a ScheduleChange<'a>,
     ) -> PendingStep<'a, ()> {
         let Some(db_conn) = self.database() else {
-            return not_through_conductor(client_names::UPDATE_SCHEDULE);
+            return not_through_conductor(client_names::UPDATE_SCHEDULE, "update_schedule", Ok(()));
         };
         let db_conn = Arc::clone(db_conn);
         let context = change
@@ -951,7 +951,7 @@ impl Client {
     /// recorded as `DBOSClient.pauseSchedule`.
     pub fn pause_schedule<'a>(&self, name: &'a str) -> PendingStep<'a, ()> {
         let Some(db_conn) = self.database() else {
-            return not_through_conductor(client_names::PAUSE_SCHEDULE);
+            return not_through_conductor(client_names::PAUSE_SCHEDULE, "pause_schedule", Ok(()));
         };
         let db_conn = Arc::clone(db_conn);
         client_step(
@@ -970,7 +970,7 @@ impl Client {
     /// `DBOSClient.resumeSchedule`.
     pub fn resume_schedule<'a>(&self, name: &'a str) -> PendingStep<'a, ()> {
         let Some(db_conn) = self.database() else {
-            return not_through_conductor(client_names::RESUME_SCHEDULE);
+            return not_through_conductor(client_names::RESUME_SCHEDULE, "resume_schedule", Ok(()));
         };
         let db_conn = Arc::clone(db_conn);
         client_step(
@@ -989,7 +989,7 @@ impl Client {
     /// it is a step, recorded as `DBOSClient.deleteSchedule`.
     pub fn delete_schedule<'a>(&self, name: &'a str) -> PendingStep<'a, ()> {
         let Some(db_conn) = self.database() else {
-            return not_through_conductor(client_names::DELETE_SCHEDULE);
+            return not_through_conductor(client_names::DELETE_SCHEDULE, "delete_schedule", Ok(()));
         };
         let db_conn = Arc::clone(db_conn);
         client_step(
@@ -1011,7 +1011,11 @@ impl Client {
         end: SystemTime,
     ) -> PendingStep<'a, Vec<WorkflowHandle<R, E>>> {
         let Some(db_conn) = self.database() else {
-            return not_through_conductor(client_names::BACKFILL_SCHEDULE);
+            return not_through_conductor(
+                client_names::BACKFILL_SCHEDULE,
+                "backfill_schedule",
+                refuse_in_workflow_body(client_names::BACKFILL_SCHEDULE),
+            );
         };
         let db_conn = Arc::clone(db_conn);
         let recorder = AsHandles(Transport::Database(Arc::clone(&db_conn)));
@@ -1031,7 +1035,11 @@ impl Client {
         name: &'a str,
     ) -> PendingStep<'a, WorkflowHandle<R, E>> {
         let Some(db_conn) = self.database() else {
-            return not_through_conductor(client_names::TRIGGER_SCHEDULE);
+            return not_through_conductor(
+                client_names::TRIGGER_SCHEDULE,
+                "trigger_schedule",
+                refuse_in_workflow_body(client_names::TRIGGER_SCHEDULE),
+            );
         };
         let db_conn = Arc::clone(db_conn);
         let recorder = AsHandle(Transport::Database(Arc::clone(&db_conn)));

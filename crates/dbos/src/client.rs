@@ -67,7 +67,7 @@ use crate::config::SYSTEM_DATABASE_URL_ENV;
 use crate::db_connection::DbConnection;
 use crate::error::{Error, Result};
 use crate::handle::WorkflowHandle;
-use crate::identity::{Environment, default_conductor_url, validate_app_name};
+use crate::identity::{Environment, default_conductor_url, non_blank, validate_app_name};
 use crate::queue::QueueCheckpoint;
 use crate::remote::{ConductorClientOptions, Remote};
 use crate::serialization::Serializer;
@@ -123,11 +123,12 @@ pub struct ClientConfig {
 
     /// A key for DBOS Conductor. Set, the client reaches the application through Conductor rather
     /// than its system database: it needs [`app_name`](Self::app_name) and
-    /// [`enterprise`](Self::enterprise), and no [`database_url`](Self::database_url).
+    /// [`enterprise`](Self::enterprise), and no [`database_url`](Self::database_url). A blank key
+    /// is unset.
     pub conductor_key: Option<String>,
 
-    /// Conductor's websocket URL, for a self-hosted Conductor. `None` is DBOS's hosted one, on
-    /// `DBOS_DOMAIN` if set. Needs a [`conductor_key`](Self::conductor_key).
+    /// Conductor's websocket URL, for a self-hosted Conductor. `None`, or a blank URL, is DBOS's
+    /// hosted one, on `DBOS_DOMAIN` if set. Needs a [`conductor_key`](Self::conductor_key).
     pub conductor_url: Option<String>,
 
     /// The enterprise crate, which a client connected through Conductor needs.
@@ -307,17 +308,21 @@ impl ClientConfig {
         }
     }
 
-    /// Whether this client reaches the application through Conductor.
+    /// Whether this client reaches the application through Conductor. A blank key or URL is unset.
     pub(crate) fn through_conductor(&self) -> bool {
-        self.conductor_key.is_some() || self.conductor_url.is_some()
+        self.key().is_some() || non_blank(self.conductor_url.as_deref()).is_some()
+    }
+
+    /// The Conductor key, unless blank.
+    fn key(&self) -> Option<&str> {
+        non_blank(self.conductor_key.as_deref())
     }
 
     /// The Conductor URL a client connected through Conductor dials: the configured one, or the
     /// hosted one on `env`'s `DBOS_DOMAIN`.
     fn conductor_url(&self, env: &Environment) -> String {
-        self.conductor_url
-            .clone()
-            .unwrap_or_else(|| default_conductor_url(env))
+        non_blank(self.conductor_url.as_deref())
+            .map_or_else(|| default_conductor_url(env), str::to_owned)
     }
 
     /// Checks what can be checked before anything is connected.
@@ -361,7 +366,7 @@ impl ClientConfig {
                     .to_owned(),
             ));
         }
-        if self.conductor_key.is_none() || self.app_name.is_none() {
+        if self.key().is_none() || self.app_name.is_none() {
             return Err(Error::Config(
                 "A DBOS client connecting through Conductor requires a conductor_key and an \
                  app_name."
@@ -594,7 +599,7 @@ impl Client {
         on_conflict: QueueConflict,
     ) -> PendingStep<'a, Queue> {
         let Some(db_conn) = self.database() else {
-            return not_through_conductor(names::REGISTER_QUEUE);
+            return not_through_conductor(names::REGISTER_QUEUE, "register_queue", Ok(()));
         };
         let db_conn = Arc::clone(db_conn);
         client_step(
@@ -630,7 +635,7 @@ impl Client {
     /// From a workflow body it is a step, recorded as `DBOSClient.listQueues`.
     pub fn list_queues(&self) -> PendingStep<'_, Vec<Queue>> {
         let Some(db_conn) = self.database() else {
-            return not_through_conductor(names::LIST_QUEUES);
+            return not_through_conductor(names::LIST_QUEUES, "list_queues", Ok(()));
         };
         let db_conn = Arc::clone(db_conn);
         client_step(
@@ -650,7 +655,7 @@ impl Client {
     /// From a workflow body it is a step, recorded as `DBOSClient.updateQueue`.
     pub fn update_queue<'a>(&self, name: &'a str, change: QueueChange) -> PendingStep<'a, Queue> {
         let Some(db_conn) = self.database() else {
-            return not_through_conductor(names::UPDATE_QUEUE);
+            return not_through_conductor(names::UPDATE_QUEUE, "update_queue", Ok(()));
         };
         let db_conn = Arc::clone(db_conn);
         client_step(
@@ -666,7 +671,7 @@ impl Client {
     /// From a workflow body it is a step, recorded as `DBOSClient.deleteQueue`.
     pub fn delete_queue<'a>(&self, name: &'a str) -> PendingStep<'a, ()> {
         let Some(db_conn) = self.database() else {
-            return not_through_conductor(names::DELETE_QUEUE);
+            return not_through_conductor(names::DELETE_QUEUE, "delete_queue", Ok(()));
         };
         let db_conn = Arc::clone(db_conn);
         client_step(
@@ -706,7 +711,7 @@ impl Client {
 async fn connect_conductor(config: &ClientConfig, env: &Environment) -> Result<Remote> {
     config.validate()?;
     let (Some(key), Some(app_name), Some(enterprise)) =
-        (&config.conductor_key, &config.app_name, &config.enterprise)
+        (config.key(), &config.app_name, &config.enterprise)
     else {
         return Err(Error::Config(
             "a client connected through Conductor needs a key, an application name and the \
@@ -718,7 +723,7 @@ async fn connect_conductor(config: &ClientConfig, env: &Environment) -> Result<R
         .provider()
         .conductor_client(ConductorClientOptions {
             url: config.conductor_url(env),
-            key: key.clone(),
+            key: key.to_owned(),
             app_name: app_name.clone(),
         })?;
     if let Err(error) = conductor.check_connection().await {
@@ -968,6 +973,42 @@ mod tests {
         );
         let missing = refused(through_conductor());
         assert!(missing.contains("dbos-enterprise"), "{missing}");
+    }
+
+    #[test]
+    fn a_blank_key_or_url_is_unset() {
+        let blank = ClientConfig {
+            database_url: Some("postgres://localhost/app".to_owned()),
+            conductor_key: Some(String::new()),
+            conductor_url: Some("  ".to_owned()),
+            ..ClientConfig::new("")
+        };
+        assert!(!blank.through_conductor());
+        blank.validate().unwrap();
+        let without_database = ClientConfig {
+            database_url: None,
+            ..blank
+        };
+        let refused = without_database.validate().unwrap_err().to_string();
+        assert!(refused.contains("no database URL"), "{refused}");
+        let blank_key = ClientConfig {
+            conductor_key: Some(" ".to_owned()),
+            conductor_url: Some("ws://localhost:8090".to_owned()),
+            ..through_conductor()
+        };
+        let refused = blank_key.validate().unwrap_err().to_string();
+        assert!(
+            refused.contains("requires a conductor_key and an app_name"),
+            "{refused}"
+        );
+        let blank_url = ClientConfig {
+            conductor_url: Some(String::new()),
+            ..through_conductor()
+        };
+        assert_eq!(
+            blank_url.conductor_url(&Environment::default()),
+            "wss://cloud.dbos.dev/conductor/v1alpha1"
+        );
     }
 
     #[test]

@@ -4,20 +4,22 @@
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use dbos::__enterprise::{
     ConductorClient, ConductorClientOptions, ConductorConnection, ConductorFork, ConductorOptions,
     EncodedEnqueue, EnterpriseEngine, EnterpriseProvider, async_trait,
 };
 use dbos::sysdb::types::{
-    EncodedValue, Message, StepRecord, Timestamp, WorkflowFilter, WorkflowRecord, WorkflowStatus,
+    EncodedValue, Message, ScheduleFilter, StepRecord, Timestamp, WorkflowFilter, WorkflowRecord,
+    WorkflowStatus,
 };
 use dbos::{
-    Children, Client, ClientConfig, Config, DBOS, DebouncerClient, EngineOnly, EnqueueOptions,
-    Enterprise, Error, Fork, ForkOptions, Forks, ListWorkflowStepsOptions, PortableWorkflowArgs,
-    QueueConflict, QueueOptions, ReadStreamOptions, ResumeOptions, RewindOptions, RunOptions,
-    SendMessage, SendOptions, WorkflowDelay, WorkflowHandle,
+    Children, Client, ClientConfig, Config, DBOS, DebouncerClient, DuplicationPolicy, EngineOnly,
+    EnqueueOptions, Enterprise, Error, Fork, ForkOptions, Forks, ListWorkflowStepsOptions,
+    PortableWorkflowArgs, QueueChange, QueueConflict, QueueOptions, ReadStreamOptions,
+    ResumeOptions, RewindOptions, RunOptions, ScheduleChange, ScheduleSpec, SendMessage,
+    SendOptions, Timeout, WorkflowDelay, WorkflowHandle, WorkflowIdReusePolicy,
 };
 use dbos_test_support::{TestDatabase, test_database};
 use serde_json::{Value, json};
@@ -162,6 +164,18 @@ impl ConductorClient for Fake {
             "serialization": enqueue.serialization,
             "parent": enqueue.parent_workflow_id,
             "creator_xid": enqueue.creator_xid,
+            "options": {
+                "deduplication_id": enqueue.options.deduplication_id,
+                "duplication_policy": format!("{:?}", enqueue.options.duplication_policy),
+                "priority": enqueue.options.priority,
+                "partition_key": enqueue.options.partition_key,
+                "delay_ms": enqueue.options.delay.map(|delay| delay.as_millis() as u64),
+                "reuse_policy": format!("{:?}", enqueue.options.workflow_id_reuse_policy),
+                "app_name": enqueue.options.app_name,
+                "app_version": enqueue.options.app_version,
+                "timeout": format!("{:?}", enqueue.options.timeout),
+                "attributes": enqueue.options.attributes,
+            },
         }))?;
         Ok(workflow_id)
     }
@@ -319,10 +333,11 @@ async fn bounded<T>(body: impl std::future::Future<Output = T>) -> T {
         .unwrap_or_else(|_| panic!("the test did not finish within {TEST_DEADLINE:?}"))
 }
 
-fn not_supported(result: dbos::Result<impl std::fmt::Debug>, what: &str) {
+/// The operation a refusal names, failing on any other answer.
+fn refused_as(result: dbos::Result<impl std::fmt::Debug>) -> String {
     match result {
-        Err(Error::NotSupportedThroughConductor { .. }) => {}
-        other => panic!("{what}: expected a refusal, got {other:?}"),
+        Err(Error::NotSupportedThroughConductor { operation }) => operation.into_owned(),
+        other => panic!("expected a refusal, got {other:?}"),
     }
 }
 
@@ -377,67 +392,187 @@ async fn a_failed_connection_check_fails_connect_and_stops_the_client() {
 
 #[tokio::test]
 async fn what_the_mode_cannot_serve_is_refused_before_anything_is_sent() {
-    let (client, script) = connected().await;
-    let by_class = WorkflowFilter {
-        class_names: vec!["C"],
-        ..WorkflowFilter::default()
-    };
-    not_supported(
-        client.list_workflows(&by_class).await,
-        "a class-name filter",
-    );
-    let debounced = WorkflowFilter {
-        is_debounced: Some(true),
-        ..WorkflowFilter::default()
-    };
-    not_supported(client.list_workflows(&debounced).await, "a debounce filter");
-    not_supported(client.list_queues().await, "list_queues");
-    not_supported(client.queue("q").await, "queue");
-    not_supported(
-        client
-            .register_queue("q", QueueOptions::default(), QueueConflict::AlwaysUpdate)
-            .await,
-        "register_queue",
-    );
-    not_supported(client.delete_queue("q").await, "delete_queue");
-    not_supported(client.get_schedule("s").await, "get_schedule");
-    not_supported(client.list_app_versions().await, "list_app_versions");
-    not_supported(
-        client.set_latest_app_version("v").await,
-        "set_latest_app_version",
-    );
-    not_supported(
-        client
-            .read_stream_value::<String>("wf", "key", 0, ReadStreamOptions::default())
-            .await,
-        "read_stream_value",
-    );
-    let forks = [Fork::new("wf", 1)];
-    not_supported(
-        client
-            .fork_all::<(), EngineOnly>(&forks, ForkOptions::default())
-            .await,
-        "fork_all",
-    );
-    not_supported(
-        client
-            .fork_with::<(), EngineOnly>(
-                Fork::new("wf", 1),
-                ForkOptions {
-                    timeout: Some(Duration::from_secs(1)),
-                    ..ForkOptions::default()
-                },
-            )
-            .await,
-        "a fork with a timeout",
-    );
-    not_supported(
-        DebouncerClient::new(&client, "w", "q")
-            .debounce::<_, (), EngineOnly>("key", Duration::from_secs(1), ())
-            .await,
-        "debounce",
-    );
-    assert_eq!(script.calls(), Vec::<Value>::new(), "something was sent");
+    bounded(async {
+        let (client, script) = connected().await;
+        let filtered = |filter: WorkflowFilter<'static>| {
+            let client = client.clone();
+            async move { refused_as(client.list_workflows(&filter).await) }
+        };
+        let spec = ScheduleSpec::for_workflow("s", "w", "0 0 1 1 *", &0u32).unwrap();
+        let schedules = ScheduleFilter::default();
+        let change = ScheduleChange::default();
+        let forks = [Fork::new("wf", 1)];
+        let mut stream = client.read_stream::<String>("wf", "key", ReadStreamOptions::default());
+        let mut stream_from =
+            client.read_stream_from::<String>("wf", "key", 1, ReadStreamOptions::default());
+        let refusals = [
+            (
+                "list_workflows (class_names)",
+                filtered(WorkflowFilter {
+                    class_names: vec!["C"],
+                    ..WorkflowFilter::default()
+                })
+                .await,
+            ),
+            (
+                "list_workflows (config_names)",
+                filtered(WorkflowFilter {
+                    config_names: vec!["c"],
+                    ..WorkflowFilter::default()
+                })
+                .await,
+            ),
+            (
+                "list_workflows (deduplication_ids)",
+                filtered(WorkflowFilter {
+                    deduplication_ids: vec!["d"],
+                    ..WorkflowFilter::default()
+                })
+                .await,
+            ),
+            (
+                "list_workflows (is_debounced)",
+                filtered(WorkflowFilter {
+                    is_debounced: Some(true),
+                    ..WorkflowFilter::default()
+                })
+                .await,
+            ),
+            ("queue", refused_as(client.queue("q").await)),
+            ("list_queues", refused_as(client.list_queues().await)),
+            (
+                "register_queue",
+                refused_as(
+                    client
+                        .register_queue("q", QueueOptions::default(), QueueConflict::AlwaysUpdate)
+                        .await,
+                ),
+            ),
+            (
+                "update_queue",
+                refused_as(client.update_queue("q", QueueChange::default()).await),
+            ),
+            ("delete_queue", refused_as(client.delete_queue("q").await)),
+            (
+                "create_schedule",
+                refused_as(client.create_schedule(&spec).await),
+            ),
+            (
+                "apply_schedules",
+                refused_as(client.apply_schedules(std::slice::from_ref(&spec)).await),
+            ),
+            (
+                "list_schedules",
+                refused_as(client.list_schedules(&schedules).await),
+            ),
+            ("get_schedule", refused_as(client.get_schedule("s").await)),
+            (
+                "update_schedule",
+                refused_as(client.update_schedule("s", &change).await),
+            ),
+            (
+                "pause_schedule",
+                refused_as(client.pause_schedule("s").await),
+            ),
+            (
+                "resume_schedule",
+                refused_as(client.resume_schedule("s").await),
+            ),
+            (
+                "delete_schedule",
+                refused_as(client.delete_schedule("s").await),
+            ),
+            (
+                "backfill_schedule",
+                refused_as(
+                    client
+                        .backfill_schedule::<(), EngineOnly>("s", UNIX_EPOCH, SystemTime::now())
+                        .await,
+                ),
+            ),
+            (
+                "trigger_schedule",
+                refused_as(client.trigger_schedule::<(), EngineOnly>("s").await),
+            ),
+            (
+                "list_app_versions",
+                refused_as(client.list_app_versions().await),
+            ),
+            (
+                "latest_app_version",
+                refused_as(client.latest_app_version().await),
+            ),
+            (
+                "set_latest_app_version",
+                refused_as(client.set_latest_app_version("v").await),
+            ),
+            (
+                "set_latest_app_version_for",
+                refused_as(client.set_latest_app_version_for("v", APP).await),
+            ),
+            ("read_stream", refused_as(stream.next().await)),
+            ("read_stream_from", refused_as(stream_from.next().await)),
+            (
+                "read_stream_value",
+                refused_as(
+                    client
+                        .read_stream_value::<String>("wf", "key", 0, ReadStreamOptions::default())
+                        .await,
+                ),
+            ),
+            (
+                "fork_all",
+                refused_as(
+                    client
+                        .fork_all::<(), EngineOnly>(&forks, ForkOptions::default())
+                        .await,
+                ),
+            ),
+            (
+                "fork_with (replacement_children)",
+                refused_as(
+                    client
+                        .fork_with::<(), EngineOnly>(
+                            Fork::new("wf", 1),
+                            ForkOptions {
+                                replacement_children: &[("child", "replacement")],
+                                ..ForkOptions::default()
+                            },
+                        )
+                        .await,
+                ),
+            ),
+            (
+                "fork_with (timeout)",
+                refused_as(
+                    client
+                        .fork_with::<(), EngineOnly>(
+                            Fork::new("wf", 1),
+                            ForkOptions {
+                                timeout: Some(Duration::from_secs(1)),
+                                ..ForkOptions::default()
+                            },
+                        )
+                        .await,
+                ),
+            ),
+            (
+                "debounce",
+                refused_as(
+                    DebouncerClient::new(&client, "w", "q")
+                        .debounce::<_, (), EngineOnly>("key", Duration::from_secs(1), ())
+                        .await,
+                ),
+            ),
+        ];
+        for (expected, refused) in &refusals {
+            assert_eq!(refused, expected);
+        }
+        // A refused read ends its reader.
+        assert_eq!(stream.next().await.unwrap(), None);
+        assert_eq!(script.calls(), Vec::<Value>::new(), "something was sent");
+    })
+    .await;
 }
 
 #[tokio::test]
@@ -558,6 +693,29 @@ async fn waits_poll_without_payloads_and_a_join_stops_asking_for_what_settled() 
             matches!(refused, Error::InvalidArgument { .. }),
             "{refused:?}"
         );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_workflow_listed_with_no_status_has_not_finished() {
+    bounded(async {
+        let (client, script) = connected().await;
+        let no_status = || row("a", WorkflowStatus::from(""));
+        script.listings.lock().unwrap().extend([
+            vec![no_status(), row("b", WorkflowStatus::Pending)],
+            vec![no_status(), row("b", WorkflowStatus::Success)],
+        ]);
+        assert_eq!(client.select_workflow(&["a", "b"]).await.unwrap(), "b");
+        assert_eq!(script.calls().len(), 2, "{:?}", script.calls());
+
+        *script.listings.lock().unwrap() = VecDeque::from([
+            vec![no_status()],
+            vec![no_status()],
+            vec![row("a", WorkflowStatus::Error)],
+        ]);
+        client.join_workflows(&["a"]).await.unwrap();
+        assert_eq!(script.calls().len(), 2 + 3, "{:?}", script.calls());
     })
     .await;
 }
@@ -695,6 +853,7 @@ async fn a_fork_sends_the_id_it_will_run_under() {
 async fn an_enqueue_sends_its_encoded_input_under_an_id_chosen_before_sending() {
     let (client, script) = connected().await;
     let enqueued: WorkflowHandle<String> = client.enqueue("w", "q", ("a", 1)).await.unwrap();
+    let attributes = serde_json::Map::from_iter([("team".to_owned(), json!("billing"))]);
     let portable: WorkflowHandle<String> = client
         .enqueue_portable(
             "w",
@@ -704,7 +863,17 @@ async fn an_enqueue_sends_its_encoded_input_under_an_id_chosen_before_sending() 
             },
             EnqueueOptions {
                 workflow_id: Some("chosen"),
-                ..EnqueueOptions::new("q")
+                deduplication_id: Some("dedup"),
+                duplication_policy: DuplicationPolicy::ReturnExisting,
+                priority: Some(3),
+                partition_key: Some("part"),
+                delay: Some(Duration::from_secs(2)),
+                workflow_id_reuse_policy: WorkflowIdReusePolicy::Reject,
+                app_name: Some("other-app"),
+                app_version: Some("v2"),
+                timeout: Timeout::Explicit(Duration::from_secs(5)),
+                attributes: Some(&attributes),
+                ..EnqueueOptions::new("q2")
             },
         )
         .await
@@ -729,6 +898,38 @@ async fn an_enqueue_sends_its_encoded_input_under_an_id_chosen_before_sending() 
     assert_ne!(calls[0]["creator_xid"], calls[1]["creator_xid"]);
     assert_eq!(calls[1]["serialization"], "portable_json");
     assert_eq!(calls[1]["workflow_id"], "chosen");
+    assert_eq!(calls[0]["queue"], "q");
+    assert_eq!(calls[1]["queue"], "q2");
+    assert_eq!(
+        calls[0]["options"],
+        json!({
+            "deduplication_id": null,
+            "duplication_policy": "Reject",
+            "priority": null,
+            "partition_key": null,
+            "delay_ms": null,
+            "reuse_policy": "ReturnExisting",
+            "app_name": null,
+            "app_version": null,
+            "timeout": "Inherit",
+            "attributes": null,
+        })
+    );
+    assert_eq!(
+        calls[1]["options"],
+        json!({
+            "deduplication_id": "dedup",
+            "duplication_policy": "ReturnExisting",
+            "priority": 3,
+            "partition_key": "part",
+            "delay_ms": 2000,
+            "reuse_policy": "Reject",
+            "app_name": "other-app",
+            "app_version": "v2",
+            "timeout": "Explicit(5s)",
+            "attributes": {"team": "billing"},
+        })
+    );
 }
 
 #[tokio::test]
@@ -798,6 +999,32 @@ async fn an_event_read_polls_until_it_is_set_or_the_timeout_passes() {
         assert_eq!(
             client
                 .get_event::<u32>("wf", "k", Duration::from_secs(5))
+                .await
+                .unwrap(),
+            Some(7)
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_event_read_with_a_timeout_too_large_to_add_waits_without_end() {
+    bounded(async {
+        let (client, script) = connected().await;
+        let waiting = tokio::time::timeout(
+            Duration::from_millis(1500),
+            client.get_event::<u32>("wf", "k", Duration::MAX),
+        )
+        .await;
+        assert!(waiting.is_err(), "the wait ended: {waiting:?}");
+        assert!(script.calls().len() >= 2, "{:?}", script.calls());
+        script.events.lock().unwrap().push_back(EncodedValue {
+            value: "7".to_owned(),
+            serialization: Some("portable_json".to_owned()),
+        });
+        assert_eq!(
+            client
+                .get_event::<u32>("wf", "k", Duration::MAX)
                 .await
                 .unwrap(),
             Some(7)
@@ -1068,6 +1295,117 @@ async fn a_result_awaited_in_a_workflow_body_is_its_step_and_a_replay_polls_noth
         let replayed: (String, bool) = replay(&dbos, parent, 2).await;
         assert_eq!(replayed, ("done".to_owned(), true));
         assert_eq!(script.calls().len(), polls, "a replay polled Conductor");
+        dbos.shutdown().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_stream_read_refused_in_a_workflow_body_is_its_step_s_error() {
+    bounded(async {
+        let db = test_database().await;
+        let (client, script) = connected().await;
+        let dbos = DBOS::new(config("conductor-streams", &db));
+        let reader = dbos
+            .register_workflow("cc-reader", {
+                let client = client.clone();
+                move |()| {
+                    let client = client.clone();
+                    async move {
+                        let options = ReadStreamOptions::default;
+                        let text = |result: dbos::Result<Option<String>>| match result {
+                            Err(error) => error.to_string(),
+                            Ok(value) => format!("read {value:?}"),
+                        };
+                        let value = client
+                            .read_stream_value::<String>("wf", "k", 0, options())
+                            .await
+                            .map(Some);
+                        let mut stream = client.read_stream::<String>("wf", "k", options());
+                        let first = stream.next().await;
+                        let after = stream.next().await?;
+                        let mut stream_from =
+                            client.read_stream_from::<String>("wf", "k", 1, options());
+                        let from = stream_from.next().await;
+                        Ok::<_, Error>((text(value), text(first), after, text(from)))
+                    }
+                }
+            })
+            .unwrap();
+        dbos.launch().await.expect("launch failed");
+
+        let parent = "cc-reader-1";
+        let refused = |operation: &str| {
+            format!("{operation} is not supported by a client connected through DBOS Conductor")
+        };
+        let expected = (
+            refused("read_stream_value"),
+            refused("read_stream"),
+            None,
+            refused("read_stream_from"),
+        );
+        assert_eq!(reader.run_with((), run(parent)).await.unwrap(), expected);
+        let steps = dbos.list_workflow_steps(parent).await.unwrap();
+        assert_eq!(
+            steps
+                .iter()
+                .map(|step| (step.step_name.as_str(), step.error.is_some()))
+                .collect::<Vec<_>>(),
+            [
+                ("DBOSClient.readStreamOffset", true),
+                ("DBOSClient.readStream", true),
+                ("DBOSClient.readStream", true),
+            ]
+        );
+        let replayed: (String, String, Option<String>, String) = replay(&dbos, parent, 3).await;
+        assert_eq!(replayed, expected);
+        assert_eq!(script.calls(), Vec::<Value>::new(), "something was sent");
+        dbos.shutdown().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn triggering_or_backfilling_a_schedule_in_a_workflow_body_is_refused_before_its_step() {
+    bounded(async {
+        let db = test_database().await;
+        let (client, script) = connected().await;
+        let dbos = DBOS::new(config("conductor-schedules", &db));
+        let in_body = dbos
+            .register_workflow("cc-in-body", {
+                let client = client.clone();
+                move |()| {
+                    let client = client.clone();
+                    async move {
+                        let in_body = |error: Error| matches!(error, Error::InWorkflowBody { .. });
+                        let triggered = client
+                            .trigger_schedule::<(), EngineOnly>("s")
+                            .await
+                            .map_err(in_body)
+                            .err();
+                        let backfilled = client
+                            .backfill_schedule::<(), EngineOnly>("s", UNIX_EPOCH, SystemTime::now())
+                            .await
+                            .map_err(in_body)
+                            .err();
+                        client.cancel("wf").await?;
+                        Ok::<_, Error>((triggered, backfilled))
+                    }
+                }
+            })
+            .unwrap();
+        dbos.launch().await.expect("launch failed");
+
+        let parent = "cc-in-body-1";
+        assert_eq!(
+            in_body.run_with((), run(parent)).await.unwrap(),
+            (Some(true), Some(true))
+        );
+        assert_eq!(
+            step_names(&dbos, parent).await,
+            [(0, "DBOSClient.cancelWorkflow".to_owned(), None)]
+        );
+        assert_eq!(script.calls().len(), 1, "{:?}", script.calls());
         dbos.shutdown().await;
     })
     .await;
