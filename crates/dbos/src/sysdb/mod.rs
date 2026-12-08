@@ -1884,6 +1884,29 @@ pub trait SystemDatabase: Send + Sync {
         last_fired_at: Timestamp,
     ) -> Result<(), Error>;
 
+    /// Tries to take the lock one of an application's processes holds to run `job_name`, and
+    /// holds it until the returned handle is released or dropped. `None` when another process
+    /// holds it.
+    ///
+    /// The lock is named for this handle's schema, its application name (or none) and `job_name`,
+    /// so every executor of one application contends for the same lock.
+    ///
+    /// **Held in an idle transaction.** If the holder freezes, the database ends its session after
+    /// `idle_timeout` and the lock is free again; a holder that is alive keeps it by calling
+    /// [`renew`](BackgroundJobLock::renew) more often than that. The transaction takes no
+    /// snapshot, so holding it delays neither vacuum nor a concurrent index build.
+    ///
+    /// Takes one connection from the pool for as long as the lock is held. Not retried: the
+    /// caller tries again on its next pass.
+    ///
+    /// **CockroachDB grants every advisory lock**, so there the lock is always taken and excludes
+    /// nothing.
+    async fn take_background_job_lock(
+        &self,
+        job_name: &str,
+        idle_timeout: Duration,
+    ) -> Result<Option<Box<dyn BackgroundJobLock>>, Error>;
+
     /// Removes a schedule from the registry.
     ///
     /// Silent if the name matches nothing. Workflows the schedule already fired are ordinary
@@ -2000,4 +2023,20 @@ pub trait SystemDatabase: Send + Sync {
         timing: Option<StepTiming>,
         owner_xid: &str,
     ) -> Result<(), Error>;
+}
+
+/// A held lock from [`take_background_job_lock`](SystemDatabase::take_background_job_lock).
+///
+/// Dropping it releases the lock too, once its connection goes back to the pool; release it
+/// explicitly to know it is done.
+#[async_trait]
+pub trait BackgroundJobLock: Send {
+    /// Keeps the lock for another idle timeout, in place, so it is never free between two holds.
+    ///
+    /// Fails when the database has already ended the session, and with it the lock.
+    async fn renew(&mut self) -> Result<(), Error>;
+
+    /// Gives the lock up. A failure means the session is already gone, and the lock with it, so it
+    /// is logged rather than returned.
+    async fn release(self: Box<Self>);
 }

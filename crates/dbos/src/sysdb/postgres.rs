@@ -73,7 +73,9 @@ use sqlx::{AssertSqlSafe, PgPool, Row};
 
 use self::listener::Listener;
 use self::notifier::Notifier;
-use super::lock_keys::{partition_claim_lock_id, partition_claim_queue_id, queue_claim_lock_key};
+use super::lock_keys::{
+    advisory_lock_key, partition_claim_lock_id, partition_claim_queue_id, queue_claim_lock_key,
+};
 use super::migrations::{self, quote_identifier};
 use super::notify::{
     EVENTS_CHANNEL, Registry, STREAMS_CHANNEL, event_key, message_key, stream_key,
@@ -902,6 +904,66 @@ pub(crate) async fn cached_dialect(
     })
     .await
     .copied()
+}
+
+/// A background-job lock held in its own `READ COMMITTED` transaction on one pooled connection.
+///
+/// Dropped unreleased, the transaction's rollback is sent when the connection goes back to the
+/// pool, which releases the lock.
+struct PostgresBackgroundJobLock {
+    tx: sqlx::Transaction<'static, sqlx::Postgres>,
+    job_name: String,
+    /// The idle timeout each renewal sets again, in milliseconds.
+    idle_ms: u128,
+}
+
+#[async_trait]
+impl super::BackgroundJobLock for PostgresBackgroundJobLock {
+    async fn renew(&mut self) -> Result<(), Error> {
+        // Unprepared and snapshot-free, like the statement that took the lock.
+        sqlx::raw_sql(AssertSqlSafe(format!(
+            "SET LOCAL idle_in_transaction_session_timeout = '{}'",
+            self.idle_ms
+        )))
+        .execute(&mut *self.tx)
+        .await?;
+        Ok(())
+    }
+
+    async fn release(self: Box<Self>) {
+        let Self { tx, job_name, .. } = *self;
+        if let Err(error) = tx.rollback().await {
+            // A session the idle timeout ended has released the lock already.
+            tracing::debug!(job_name, %error, "could not release a background job's lock");
+        }
+    }
+}
+
+/// The lock on CockroachDB, which grants every advisory lock: always held, so every process runs
+/// every job.
+struct GrantedBackgroundJobLock;
+
+#[async_trait]
+impl super::BackgroundJobLock for GrantedBackgroundJobLock {
+    async fn renew(&mut self) -> Result<(), Error> {
+        Ok(())
+    }
+
+    async fn release(self: Box<Self>) {}
+}
+
+/// The name of the lock an application's process holds to run `job_name`:
+/// `dbos.background_job.<schema>.<application name, or nothing>.<job name>`, a plain name rather
+/// than a JSON array like the claim locks'.
+pub(crate) fn background_job_lock_name(
+    schema: &str,
+    application_name: Option<&str>,
+    job_name: &str,
+) -> String {
+    format!(
+        "dbos.background_job.{schema}.{}.{job_name}",
+        application_name.unwrap_or_default()
+    )
 }
 
 impl Drop for PostgresSystemDatabase {
@@ -8727,6 +8789,48 @@ impl SystemDatabase for PostgresSystemDatabase {
         .await
     }
 
+    async fn take_background_job_lock(
+        &self,
+        job_name: &str,
+        idle_timeout: Duration,
+    ) -> Result<Option<Box<dyn super::BackgroundJobLock>>, Error> {
+        if self.dialect().await? == migrations::Dialect::Cockroach {
+            return Ok(Some(Box::new(GrantedBackgroundJobLock)));
+        }
+        let key = advisory_lock_key(&background_job_lock_name(
+            &self.schema,
+            self.application_name.as_deref(),
+            job_name,
+        ));
+        let idle_ms = idle_timeout.as_millis();
+        let mut tx = self
+            .pool
+            .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
+            .await?;
+        // In the simple query protocol, with only integers in the text: a bound or prepared
+        // statement leaves a portal, and its snapshot, behind it for as long as the transaction
+        // idles, which would hold back vacuum and every concurrent index build for the whole hold.
+        // The local idle timeout is what ends a frozen holder's session, and the lock with it.
+        let row = sqlx::raw_sql(AssertSqlSafe(format!(
+            "SELECT pg_try_advisory_xact_lock({key}) \
+             FROM set_config('idle_in_transaction_session_timeout', '{idle_ms}', true)"
+        )))
+        .fetch_one(&mut *tx)
+        .await?;
+        let acquired: bool = row.try_get(0)?;
+        if !acquired {
+            if let Err(error) = tx.rollback().await {
+                tracing::debug!(job_name, %error, "could not end a refused lock's transaction");
+            }
+            return Ok(None);
+        }
+        Ok(Some(Box::new(PostgresBackgroundJobLock {
+            tx,
+            job_name: job_name.to_owned(),
+            idle_ms,
+        })))
+    }
+
     async fn delete_schedule(
         &self,
         name: &str,
@@ -9926,10 +10030,12 @@ impl PostgresSystemDatabase {
 #[cfg(test)]
 mod tests {
     use super::{
-        AssertSqlSafe, NOW_MS_SQL, PgSeverity, PollingConcurrency, PostgresSystemDatabase,
-        RetryPolicy, Settings, classify_sqlstate, is_transport_failure, latest_version_sql,
-        split_database, status_list_sql, step_listing_query, timed_out_sweep_sql, with_retry,
+        AssertSqlSafe, NOW_MS_SQL, PgPool, PgSeverity, PollingConcurrency, PostgresSystemDatabase,
+        RetryPolicy, Settings, background_job_lock_name, classify_sqlstate, is_transport_failure,
+        latest_version_sql, split_database, status_list_sql, step_listing_query,
+        timed_out_sweep_sql, with_retry,
     };
+    use crate::sysdb::lock_keys::advisory_lock_key;
     use crate::sysdb::types::{
         ChildStartFailed, EncodedValue, ErrorRecord, NewWorkflow, Outcome, StepCaller, StepCodec,
         StepTiming, Timestamp, WorkflowIdReusePolicy, WorkflowStatus, decode_step_value,
@@ -12531,5 +12637,238 @@ mod tests {
         );
         let legacy = sys.get_workflow("legacy").await.unwrap().unwrap();
         assert_eq!(legacy.input.as_deref(), Some("recorded"));
+    }
+
+    /// **A background job's lock is a plain name and its key the name's leading eight bytes**, so
+    /// every executor of one application contends for the same lock. The keys are pinned against
+    /// values computed outside this crate.
+    #[test]
+    fn background_job_lock_keys_are_the_shared_names_hashed() {
+        for (schema, application, job, name, key) in [
+            (
+                "dbos",
+                Some("my-app"),
+                "background_jobs.1.0.0",
+                "dbos.background_job.dbos.my-app.background_jobs.1.0.0",
+                2199109408192301879,
+            ),
+            (
+                "dbos",
+                None,
+                "background_jobs.v1",
+                "dbos.background_job.dbos..background_jobs.v1",
+                2961230287420097178,
+            ),
+            (
+                "custom_schema",
+                Some("app-é"),
+                "test_jobs",
+                "dbos.background_job.custom_schema.app-é.test_jobs",
+                7400255221299851435,
+            ),
+        ] {
+            let built = background_job_lock_name(schema, application, job);
+            assert_eq!(built, name);
+            assert_eq!(advisory_lock_key(&built), key, "{name}");
+        }
+    }
+
+    /// Long enough that no test here loses its lock to it.
+    const LOCK_IDLE_TIMEOUT: Duration = Duration::from_secs(5);
+
+    /// Whether a test of the background-job lock cannot run, which it cannot on CockroachDB: there
+    /// the lock is always granted and holds no session.
+    fn skip_background_job_lock(db: &dbos_test_support::TestDatabase) -> bool {
+        let skipping = db.backend() == dbos_test_support::Backend::Cockroach;
+        if skipping {
+            eprintln!("skipped on CockroachDB: it grants every advisory lock");
+        }
+        skipping
+    }
+
+    /// The sessions holding the background-job lock `job_name` of `sys`, as `(backend_xmin,
+    /// state)`, the xmin read as text.
+    async fn background_job_lock_sessions(
+        sys: &PostgresSystemDatabase,
+        pool: &PgPool,
+        job_name: &str,
+    ) -> Vec<(Option<String>, Option<String>)> {
+        let key = advisory_lock_key(&background_job_lock_name(
+            &sys.schema,
+            sys.application_name.as_deref(),
+            job_name,
+        ));
+        sqlx::query_as(
+            "SELECT a.backend_xmin::text, a.state FROM pg_stat_activity a \
+             JOIN pg_locks l ON l.pid = a.pid WHERE l.locktype = 'advisory' \
+             AND l.granted AND l.classid::int8 = $1 AND l.objid::int8 = $2 AND l.objsubid = 1",
+        )
+        .bind((key >> 32) & 0xFFFF_FFFF)
+        .bind(key & 0xFFFF_FFFF)
+        .fetch_all(pool)
+        .await
+        .unwrap()
+    }
+
+    /// **One process holds a background job's lock at a time**: a second take is refused while it
+    /// is held, renewing keeps it, and once it is released, or its handle dropped, the next take
+    /// gets it.
+    #[tokio::test]
+    async fn a_background_job_lock_is_held_by_one_handle_at_a_time() {
+        let db = dbos_test_support::test_database().await;
+        let settings = Settings {
+            application_name: Some("lock-app"),
+            ..Settings::default()
+        };
+        let holder = PostgresSystemDatabase::from_pool(db.pool().await, &settings);
+        let peer = PostgresSystemDatabase::from_pool(db.pool().await, &settings);
+        let timeout = LOCK_IDLE_TIMEOUT;
+
+        let mut held = holder
+            .take_background_job_lock("lock_job", timeout)
+            .await
+            .unwrap()
+            .expect("a free lock is granted");
+        if skip_background_job_lock(&db) {
+            return;
+        }
+        assert!(
+            peer.take_background_job_lock("lock_job", timeout)
+                .await
+                .unwrap()
+                .is_none(),
+            "a held lock was granted twice"
+        );
+        // Another job's lock is its own.
+        let other = peer
+            .take_background_job_lock("other_job", timeout)
+            .await
+            .unwrap()
+            .expect("a different job's lock is free");
+        held.renew().await.expect("renewing a held lock failed");
+        assert!(
+            peer.take_background_job_lock("lock_job", timeout)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        held.release().await;
+        let retaken = peer
+            .take_background_job_lock("lock_job", timeout)
+            .await
+            .unwrap()
+            .expect("a released lock is free");
+        // Dropped unreleased, its rollback goes out as the connection returns to the pool.
+        drop(retaken);
+        let mut again = None;
+        for _ in 0..50 {
+            again = holder
+                .take_background_job_lock("lock_job", timeout)
+                .await
+                .unwrap();
+            if again.is_some() {
+                break;
+            }
+            crate::rt::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(again.is_some(), "a dropped lock was never freed");
+        other.release().await;
+    }
+
+    /// **A holder that stops renewing loses the lock** once its idle timeout ends the session,
+    /// and its next renewal fails, so a frozen process cannot keep it.
+    #[tokio::test]
+    async fn an_idle_background_job_lock_is_lost_to_its_timeout() {
+        let db = dbos_test_support::test_database().await;
+        if skip_background_job_lock(&db) {
+            return;
+        }
+        let holder = PostgresSystemDatabase::from_pool(db.pool().await, &Settings::default());
+        let peer = PostgresSystemDatabase::from_pool(db.pool().await, &Settings::default());
+        let mut held = holder
+            .take_background_job_lock("idle_job", Duration::from_millis(200))
+            .await
+            .unwrap()
+            .expect("a free lock is granted");
+        crate::rt::sleep(Duration::from_millis(700)).await;
+        assert!(
+            held.renew().await.is_err(),
+            "renewing a lock whose session ended succeeded"
+        );
+        held.release().await;
+        assert!(
+            peer.take_background_job_lock("idle_job", Duration::from_secs(5))
+                .await
+                .unwrap()
+                .is_some(),
+            "the lock of an ended session was still held"
+        );
+    }
+
+    /// **A held lock's idle session holds no snapshot**, even after many renewals, so it never
+    /// holds back vacuum.
+    #[tokio::test]
+    async fn a_background_job_lock_session_holds_no_snapshot() {
+        let db = dbos_test_support::test_database().await;
+        if skip_background_job_lock(&db) {
+            return;
+        }
+        let pool = db.pool().await;
+        let sys = PostgresSystemDatabase::from_pool(pool.clone(), &Settings::default());
+        let mut held = sys
+            .take_background_job_lock("xmin_job", LOCK_IDLE_TIMEOUT)
+            .await
+            .unwrap()
+            .expect("a free lock is granted");
+        for _ in 0..8 {
+            held.renew().await.unwrap();
+        }
+        let sessions = background_job_lock_sessions(&sys, &pool, "xmin_job").await;
+        assert_eq!(
+            sessions,
+            [(None, Some("idle in transaction".to_owned()))],
+            "the lock's session holds a snapshot"
+        );
+        held.release().await;
+    }
+
+    /// **A concurrent index build does not wait out a hold.** `CREATE INDEX CONCURRENTLY` waits
+    /// for every transaction holding an older snapshot to end; the lock's transaction holds none.
+    #[tokio::test]
+    async fn a_concurrent_index_build_does_not_wait_on_a_background_job_lock() {
+        let db = dbos_test_support::test_database().await;
+        if skip_background_job_lock(&db) {
+            return;
+        }
+        let pool = db.pool().await;
+        let sys = PostgresSystemDatabase::from_pool(pool.clone(), &Settings::default());
+        let mut conn = pool.acquire().await.unwrap();
+        sqlx::raw_sql("SET statement_timeout = '10s'; CREATE TABLE cic_probe (id int)")
+            .execute(&mut *conn)
+            .await
+            .unwrap();
+        let mut held = sys
+            .take_background_job_lock("cic_job", LOCK_IDLE_TIMEOUT)
+            .await
+            .unwrap()
+            .expect("a free lock is granted");
+        for _ in 0..8 {
+            held.renew().await.unwrap();
+        }
+        let started = std::time::Instant::now();
+        sqlx::raw_sql("CREATE INDEX CONCURRENTLY cic_probe_idx ON cic_probe (id)")
+            .execute(&mut *conn)
+            .await
+            .unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "the index build waited {:?} on the lock",
+            started.elapsed()
+        );
+        held.release().await;
+        sqlx::raw_sql("DROP TABLE cic_probe; RESET statement_timeout")
+            .execute(&mut *conn)
+            .await
+            .unwrap();
     }
 }
