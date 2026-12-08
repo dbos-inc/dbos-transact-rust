@@ -69,7 +69,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 
 use crate::DBOS;
-use crate::checkpoint::{Built, PendingStep, StepPlacement, StepPosition, StepWriter};
+use crate::checkpoint::{Built, PendingStep, StepPlacement, StepWriter};
 use crate::context::Ctx;
 use crate::db_connection::DbConnection;
 use crate::error::{DurableError, Error, Result};
@@ -92,7 +92,11 @@ use crate::sysdb::types::step_names;
 /// its receive — or is not running at all — is normal rather than an error. Sending to a workflow
 /// that *does not exist* is [`Error::SystemDatabase`] carrying the system database's
 /// non-existent-workflow error: the foreign key catches it, so a message is never left addressed to
-/// nothing.
+/// nothing. That refusal is recorded as the send's step, so a replay returns it again rather than
+/// sending to a destination that may exist by then. So is any other failure of the delivery itself
+/// that asking again would not change, such as a statement timeout. A transient failure, a signal
+/// about the sending workflow (its cancellation, or another execution owning it), and a failure
+/// to record the step are not recorded, and a replay sends again.
 ///
 /// The send is checkpointed under a step id, so a replay does not send twice — `sysdb` finds the
 /// recorded step and inserts nothing, in the same transaction that would have written. **That is a
@@ -297,7 +301,7 @@ where
                     owner_xid,
                 )
                 .await
-                .map_err(Error::from_execution)?;
+                .map_err(Error::from_sysdb)?;
             match found {
                 None => Ok(None),
                 Some(found) => decode_tagged(
@@ -521,7 +525,7 @@ fn pending_send<E: DurableError>(
                 .send_encoded(
                     &encoded.as_sysdb_message(),
                     &encoded.encoding,
-                    placement.step_position(),
+                    placement.step_writer(),
                     forks,
                     placement.owner(),
                 )
@@ -554,7 +558,7 @@ fn pending_send_bulk<E: DurableError>(
                 .send_all_encoded(
                     &messages,
                     &encoding,
-                    placement.step_position(),
+                    placement.step_writer(),
                     forks,
                     placement.owner(),
                 )
@@ -586,7 +590,7 @@ impl DbConnection {
         &self,
         message: &SysdbMessage<'_>,
         encoding: &PayloadEncoding,
-        caller: Option<StepPosition<'_>>,
+        caller: Option<StepWriter<'_>>,
         forks: Forks,
         owner: Option<crate::sysdb::types::WorkflowOwner<'_>>,
     ) -> Result<(), E>
@@ -597,12 +601,12 @@ impl DbConnection {
             .send_message(
                 message,
                 Some(encoding.name()),
-                caller.map(|at| (at.workflow_id, at.step_id)),
+                self.step_caller(caller),
                 forks == Forks::Include,
                 owner,
             )
             .await
-            .map_err(Error::from_execution)
+            .map_err(Error::from_sysdb)
     }
 
     /// The batch write, the plural of [`send_encoded`](Self::send_encoded) and encoded for the
@@ -615,7 +619,7 @@ impl DbConnection {
         &self,
         messages: &[SysdbMessage<'_>],
         encoding: &PayloadEncoding,
-        caller: Option<StepPosition<'_>>,
+        caller: Option<StepWriter<'_>>,
         forks: Forks,
         owner: Option<crate::sysdb::types::WorkflowOwner<'_>>,
     ) -> Result<(), E>
@@ -626,12 +630,12 @@ impl DbConnection {
             .send_messages(
                 messages,
                 Some(encoding.name()),
-                caller.map(|at| (at.workflow_id, at.step_id)),
+                self.step_caller(caller),
                 forks == Forks::Include,
                 owner,
             )
             .await
-            .map_err(Error::from_execution)
+            .map_err(Error::from_sysdb)
     }
 }
 

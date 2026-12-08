@@ -166,3 +166,79 @@ async fn a_sleep_that_cannot_be_recorded_is_refused_and_spends_no_step_id() {
 
     dbos.shutdown().await;
 }
+
+/// **A recorded sleep this build cannot read back is the sleep's answer.** The workflow ends
+/// `ERROR` with it, rather than staying `PENDING` for a recovery that would read the same row.
+#[dbos_test_support::test]
+async fn an_unreadable_recorded_sleep_ends_the_workflow() {
+    use std::sync::Arc;
+
+    use dbos::sysdb::types::{Outcome, WorkflowStatus};
+    use tokio::sync::Notify;
+
+    let db = test_database().await;
+    let dbos = DBOS::new(config("unreadable-sleep-app", &db));
+    let gate = Arc::new(Notify::new());
+    let workflow = dbos
+        .register_workflow("sleeper", {
+            let gate = Arc::clone(&gate);
+            move |()| {
+                let gate = Arc::clone(&gate);
+                async move {
+                    gate.notified().await;
+                    dbos::sleep::<dbos::EngineOnly>(Duration::from_millis(1)).await?;
+                    Ok::<u32, dbos::Error>(1)
+                }
+            }
+        })
+        .unwrap();
+    dbos.launch().await.expect("launch failed");
+
+    let id = format!("unreadable-sleep-{}", uuid::Uuid::new_v4());
+    let handle = workflow
+        .start_with(
+            (),
+            dbos::StartOptions {
+                workflow_id: Some(&id),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("start failed");
+    let reader = reader(&db).await;
+    reader
+        .record_step(
+            &id,
+            0,
+            dbos::sysdb::types::step_names::SLEEP,
+            Outcome::Output(Some("not epoch milliseconds")),
+            Some(dbos::sysdb::PORTABLE_JSON),
+            None,
+            &dbos_test_support::owner_token(&reader, &id).await,
+        )
+        .await
+        .expect("planting the sleep failed");
+    gate.notify_one();
+
+    let result = dbos::__rt::timeout(Duration::from_secs(30), handle.result())
+        .await
+        .expect("the workflow never finished");
+    assert!(
+        matches!(
+            result,
+            Err(dbos::Error::SystemDatabase(dbos::sysdb::Error::Malformed(
+                _
+            )))
+        ),
+        "{result:?}"
+    );
+    let status = reader
+        .get_workflow(&id)
+        .await
+        .expect("read failed")
+        .expect("the workflow exists")
+        .status;
+    assert_eq!(status, WorkflowStatus::Error);
+
+    dbos.shutdown().await;
+}

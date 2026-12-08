@@ -320,7 +320,7 @@ impl Executor {
     /// recovery. A non-zero one cancels the same way at its deadline, so a workflow that overruns
     /// it is recovered from its last checkpoint rather than marked. What keeps an interrupted
     /// workflow from being *recorded* as failed is not this ordering but `Error::control`, which
-    /// treats a database failure as a signal rather than an outcome.
+    /// treats an interruption or a transient database failure as a signal rather than an outcome.
     ///
     /// Takes `&self`, not `self`: a workflow still running holds another handle, and shutting down
     /// is precisely the moment when that is true.
@@ -831,11 +831,11 @@ async fn register_version(sysdb: &dyn SystemDatabase, version: &str) -> Result<(
     sysdb
         .create_application_version(version, None)
         .await
-        .map_err(Error::SystemDatabase)?;
+        .map_err(Error::from_sysdb)?;
     match sysdb
         .get_latest_application_version(None)
         .await
-        .map_err(Error::SystemDatabase)?
+        .map_err(Error::from_sysdb)?
     {
         Some(latest) if latest.version_name != version => {
             tracing::warn!(

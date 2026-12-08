@@ -19,7 +19,10 @@ use super::types::WorkflowStatus;
 /// costs a derive: the same rule that keeps a second backend possible is what makes it encodable.
 /// The `&'static str` discriminants are [`Cow`] for the same reason — a borrowed
 /// string has nothing to borrow from when it comes back out of a column.
+///
+/// Non-exhaustive, so that a new failure is not a breaking change for code matching on these.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[non_exhaustive]
 pub enum Error {
     /// The database rejected or could not serve the request.
     Backend(BackendError),
@@ -170,8 +173,9 @@ pub enum Error {
     /// A rewind found the workflow terminal, but its status changed before the rewind could
     /// re-enqueue it.
     ///
-    /// Something else — a resume, another rewind — moved the row while the rewind's transaction
-    /// was open, and the rewind rolled back. Rewinding again sees the new status.
+    /// A guard rather than a race a caller should expect: the rewind locks the row as it reads the
+    /// status, so a resume or another rewind waits for it rather than moving the row underneath.
+    /// The rewind rolls back, and rewinding again sees the new status.
     RewindInterrupted {
         /// The workflow being rewound.
         workflow_id: String,
@@ -215,6 +219,20 @@ pub enum Error {
         /// The application that tried to take it, if it had a name.
         claimant: Option<String>,
     },
+    /// A failure of a durable call's checkpoint, which nothing recorded: the read that asks
+    /// whether the call already ran, the check that this execution still owns its workflow, or
+    /// the write or commit of the call's answer.
+    ///
+    /// The failure it carries would otherwise read as an answer, but the call's answer is unknown:
+    /// a replay may find one recorded, or run the call and get another. So it is a signal, as a
+    /// connection loss is: a workflow that returns it is left for recovery rather than ended with
+    /// it, and a race never takes it as its winner. Only a failure that a step would otherwise
+    /// record is wrapped; any other is a signal already, and is left as it is.
+    ///
+    /// **Workflow code should propagate it with `?`, not catch it**: a workflow that catches it
+    /// and carries on may take a branch its replay will not. Test for it with
+    /// [`crate::Error::is_unrecorded`].
+    Unrecorded(Box<Error>),
 }
 
 impl std::fmt::Display for Error {
@@ -338,6 +356,8 @@ impl std::fmt::Display for Error {
                 }
                 Ok(())
             }
+            // The failure's own words: what went wrong is the same, only what it means differs.
+            Error::Unrecorded(error) => error.fmt(f),
         }
     }
 }
@@ -347,34 +367,50 @@ impl std::error::Error for Error {}
 impl Error {
     /// Whether a durable step records this failure as its outcome, so a replay gives it back.
     ///
-    /// Only the typed refusals are recorded — "already exists", "no such workflow", "nothing to
-    /// fork from" — where asking again in the same state gets the same reply. Recording them is
-    /// what keeps a replay on the branch the original run took.
+    /// Recorded: every failure that is the call's answer, so a replay takes the branch the original
+    /// run took rather than running the call again and perhaps taking another.
+    ///
+    /// - **The typed refusals** — "already exists", "no such workflow", "nothing to fork from" —
+    ///   where asking again in the same state gets the same reply.
+    /// - **A permanent [`Backend`](Error::Backend) failure**: a constraint the write breaks, a
+    ///   statement timeout, a missing grant, a schema behind the build. A lock wait cut short is a
+    ///   conflict, not one of these.
+    /// - **A value this build cannot read**, [`Malformed`](Error::Malformed) or
+    ///   [`UnknownSerialization`](Error::UnknownSerialization).
+    ///
+    /// Recorded even where a later fix could change the answer: the workflow has already acted on
+    /// it, and a replay that answered differently would take a branch the original run did not.
+    /// [`DBOS::fork`](crate::DBOS::fork) from an earlier step is how to run the call again.
     ///
     /// Never recorded:
     ///
-    /// - **Any [`Backend`](Error::Backend) failure.** Connection loss and conflicts are accidents
-    ///   of the moment: the work rolled back, and [`with_retry`](super::retry::with_retry) runs it
-    ///   again. A permanent one is the database or the build rather than an answer — a schema
-    ///   behind the build, a missing grant, a column the driver cannot decode — because every
-    ///   answer the schema can give is already mapped to a typed variant. Each can be fixed after
-    ///   the fact, and a recorded failure would outlive the fix.
-    /// - **A value this build cannot read.** That says something about the build rather than the
-    ///   data; a later build may read it, and a recorded failure would outlive the fix.
+    /// - **A connection loss or a conflict.** Accidents of the moment: the work rolled back, and
+    ///   [`with_retry`](super::retry::with_retry) runs it again. A caller that has turned those
+    ///   retries off gets the failure back, still unrecorded.
     /// - **Signals about the calling execution** — cancelled, no longer the workflow's owner, or
     ///   replaying code that has changed — which end the run rather than answer the call.
+    ///
+    /// - **A failure of the checkpoint itself** — checking for a record, checking ownership,
+    ///   writing or committing the record — whatever its kind. A failure this would otherwise
+    ///   accept reaches the caller as [`Unrecorded`](Error::Unrecorded), which says so.
+    ///
+    /// A workflow that returns a failure this accepts ends with it as its outcome. One that returns
+    /// a connection loss, a conflict, an unrecorded failure or a signal is left for recovery; one
+    /// that returns code that no longer matches its history ends `ERROR`. See
+    /// `crate::Error::control`.
     ///
     /// Exhaustive, so a new variant has to be placed on one side or the other.
     pub(crate) fn should_record(&self) -> bool {
         match self {
-            Error::Backend(_)
-            | Error::Malformed(_)
-            | Error::UnknownSerialization { .. }
-            | Error::WorkflowCancelled { .. }
+            Error::Backend(backend) => backend.kind == BackendErrorKind::Permanent,
+            Error::WorkflowCancelled { .. }
             | Error::StepNondeterminism { .. }
             | Error::WorkflowConflict { .. }
-            | Error::UnexpectedStep { .. } => false,
-            Error::ConflictingWorkflow { .. }
+            | Error::UnexpectedStep { .. }
+            | Error::Unrecorded(_) => false,
+            Error::Malformed(_)
+            | Error::UnknownSerialization { .. }
+            | Error::ConflictingWorkflow { .. }
             | Error::WorkflowIdInUse { .. }
             | Error::InvalidInput { .. }
             | Error::QueueDeduplicated { .. }
@@ -385,6 +421,17 @@ impl Error {
             | Error::AlreadyRegistered { .. }
             | Error::NotRegistered { .. }
             | Error::RegisteredByAnother { .. } => true,
+        }
+    }
+
+    /// This failure, met by a durable call's checkpoint rather than its work: wrapped as
+    /// [`Unrecorded`](Error::Unrecorded) when it would otherwise read as the call's answer, and
+    /// left as it is when it is a signal already.
+    pub(crate) fn unrecorded(self) -> Self {
+        if self.should_record() {
+            Error::Unrecorded(Box::new(self))
+        } else {
+            self
         }
     }
 }
@@ -420,8 +467,8 @@ pub enum BackendErrorKind {
     /// Retried by default. A caller that would rather see the failure than block can opt out
     /// with [`super::retry::RetryPolicy::retry_connection_errors`].
     Connection,
-    /// A transaction conflict the database has already rolled back: a serialization failure or a
-    /// deadlock.
+    /// A transaction conflict the database has already rolled back: a serialization failure, a
+    /// deadlock, or a lock another transaction held (`NOWAIT`, or a wait past `lock_timeout`).
     ///
     /// The database is working; it asked this transaction to step aside so another could commit.
     /// Replaying it is safe because nothing of it was kept. Replayed by default; a caller can opt
@@ -478,18 +525,23 @@ mod tests {
         );
     }
 
+    /// What escapes the retry is an answer asking again cannot change, so it is recorded too.
     #[test]
-    fn a_backend_failure_or_a_signal_should_not_be_recorded() {
-        assert!(!backend(BackendErrorKind::Permanent).should_record());
-        assert!(!backend(BackendErrorKind::Connection).should_record());
-        assert!(!backend(BackendErrorKind::Conflict).should_record());
-        assert!(!Error::Malformed("unreadable".to_owned()).should_record());
+    fn a_permanent_failure_or_an_unreadable_value_should_be_recorded() {
+        assert!(backend(BackendErrorKind::Permanent).should_record());
+        assert!(Error::Malformed("unreadable".to_owned()).should_record());
         assert!(
-            !Error::UnknownSerialization {
+            Error::UnknownSerialization {
                 name: "pickle".to_owned(),
             }
             .should_record()
         );
+    }
+
+    #[test]
+    fn a_transient_failure_or_a_signal_should_not_be_recorded() {
+        assert!(!backend(BackendErrorKind::Connection).should_record());
+        assert!(!backend(BackendErrorKind::Conflict).should_record());
         assert!(
             !Error::WorkflowCancelled {
                 workflow_id: "wf".to_owned(),
@@ -506,6 +558,15 @@ mod tests {
         assert!(
             !Error::WorkflowConflict {
                 workflow_id: "wf".to_owned(),
+            }
+            .should_record()
+        );
+        assert!(
+            !Error::UnexpectedStep {
+                workflow_id: "wf".to_owned(),
+                step_id: 0,
+                expected: "a".to_owned(),
+                recorded: "b".to_owned(),
             }
             .should_record()
         );

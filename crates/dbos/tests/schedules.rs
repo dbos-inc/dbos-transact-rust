@@ -1396,6 +1396,100 @@ async fn a_refused_create_replays_its_refusal_after_the_name_is_freed() {
     dbos.shutdown().await;
 }
 
+/// **A create refused because its queue is not registered replays as the same refusal once the
+/// queue is.**
+///
+/// The queues table can change between a run and its replay, unlike the registry, so the refusal
+/// is recorded as the step's answer rather than decided again.
+#[dbos_test_support::test]
+async fn a_create_refused_for_its_queue_replays_its_refusal_after_the_queue_is_registered() {
+    let db = test_database().await;
+    let dbos = DBOS::new(config("sched-queue-refused-app", &db));
+    let (target, _) = recorder(&dbos, "queue-refused-target");
+    let mut spec = ScheduleSpec::new(
+        "on-a-later-queue",
+        &target,
+        daily_far_from_now(),
+        &String::new(),
+    )
+    .unwrap();
+    spec.queue_name = Some("later-queue".to_owned());
+    let creator = dbos
+        .register_workflow("queue-refused-creator", {
+            let dbos = dbos.clone();
+            let spec = spec.clone();
+            move |()| {
+                let dbos = dbos.clone();
+                let spec = spec.clone();
+                async move {
+                    match dbos.create_schedule(&spec).await {
+                        Ok(()) => Ok::<_, Error>("created".to_owned()),
+                        Err(Error::SystemDatabase(dbos::sysdb::Error::NotRegistered {
+                            kind,
+                            ..
+                        })) if kind == "Queue" => Ok("no queue".to_owned()),
+                        Err(e) => Err(e),
+                    }
+                }
+            }
+        })
+        .unwrap();
+    dbos.launch().await.expect("launch failed");
+
+    let first = creator
+        .run_with(
+            (),
+            dbos::RunOptions {
+                workflow_id: Some("queue-refused-creator-run"),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("the first run failed");
+    assert_eq!(first, "no queue");
+
+    let steps = reader(&db)
+        .await
+        .list_workflow_steps("queue-refused-creator-run", true, None, None, None)
+        .await
+        .unwrap();
+    assert_eq!(steps.len(), 1, "{steps:?}");
+    assert_eq!(steps[0].step_name, "DBOS.createSchedule");
+    assert!(
+        steps[0].error.is_some() && steps[0].output.is_none(),
+        "the refusal is recorded as the step's error: {:?}",
+        steps[0]
+    );
+
+    // The queue is registered. A fork from the second step copies the create's checkpoint, so
+    // the create replays, and must give back its refusal rather than create the schedule.
+    dbos.register_queue(
+        "later-queue",
+        QueueOptions::default(),
+        QueueConflict::AlwaysUpdate,
+    )
+    .await
+    .unwrap();
+    let forked = dbos
+        .fork::<String, EngineOnly>("queue-refused-creator-run", 1)
+        .await
+        .expect("fork failed");
+    assert_eq!(
+        forked.result().await.expect("the replay failed"),
+        "no queue",
+        "the replay took a different branch from the run it replayed"
+    );
+    assert!(
+        dbos.get_schedule("on-a-later-queue")
+            .await
+            .unwrap()
+            .is_none(),
+        "the replay created the schedule"
+    );
+
+    dbos.shutdown().await;
+}
+
 /// **A workflow that returns a refused create with `?` fails with the refusal.**
 ///
 /// The refusal is the call's answer, recorded at its step, so no later recovery could do better:

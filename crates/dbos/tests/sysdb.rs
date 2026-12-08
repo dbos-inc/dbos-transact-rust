@@ -3,13 +3,13 @@
 use dbos::sysdb::postgres::{Config, PostgresSystemDatabase, Settings};
 use dbos::sysdb::retry::RetryPolicy;
 use dbos::sysdb::types::{
-    AppScope, AttributeUpdate, AwaitedOutcome, AwaitedStream, Change, Debounce, DebounceRequest,
-    DequeueStop, Dequeued, EncodedValue, Fork, ForkOptions, ForkPoint, GetEventCaller,
-    InitWorkflowCaller, Message, NewQueue, NewSchedule, NewWorkflow, OnExistingQueue, Outcome,
-    OutcomeWrite, PollingConcurrency, QualifiedWorkflowName, QueueRecord, QueueUpdate, RateLimit,
-    RenameBatching, RenameFrom, Rewind, RewindOptions, ScheduleFilter, ScheduleStatus,
-    ScheduleUpdate, StepTiming, Timestamp, WorkflowDelay, WorkflowFilter, WorkflowIdReusePolicy,
-    WorkflowRecord, WorkflowStatus, WrittenBy,
+    AppScope, AttributeUpdate, AwaitedOutcome, AwaitedStream, CHILD_START_FAILED, Change, Debounce,
+    DebounceRequest, DequeueStop, Dequeued, EncodedValue, Fork, ForkOptions, ForkPoint,
+    GetEventCaller, InitWorkflowCaller, Message, NewQueue, NewSchedule, NewWorkflow,
+    OnExistingQueue, Outcome, OutcomeWrite, PollingConcurrency, QualifiedWorkflowName, QueueRecord,
+    QueueUpdate, RateLimit, RenameBatching, RenameFrom, Rewind, RewindOptions, ScheduleFilter,
+    ScheduleStatus, ScheduleUpdate, StepCaller, StepCodec, StepTiming, Timestamp, WorkflowDelay,
+    WorkflowFilter, WorkflowIdReusePolicy, WorkflowRecord, WorkflowStatus, WrittenBy,
 };
 use dbos::sysdb::{
     BackendError, BackendErrorKind, DEFAULT_SCHEMA, Error, INTERNAL_QUEUE,
@@ -27,6 +27,18 @@ fn workflow(id: &str) -> NewWorkflow<'_> {
         executor_id: Some("local"),
         application_version: Some("v1"),
         ..NewWorkflow::new(id)
+    }
+}
+
+/// A send's caller at `step_id` of `workflow_id`. The send checks ownership against the `owner` it
+/// is given; only the record of a refusal presents this token, so the tests that need one build
+/// the caller themselves.
+fn sender(workflow_id: &str, step_id: i32) -> StepCaller<'_> {
+    StepCaller {
+        workflow_id,
+        step_id,
+        codec: &support::TestCodec,
+        owner_xid: "",
     }
 }
 
@@ -727,6 +739,8 @@ async fn every_settable_field_round_trips() {
                 step_name: "checkout",
                 started_at: Timestamp::now(),
                 owner_xid: &owner_token(&sys, "wf-parent").await,
+                codec: &support::TestCodec,
+                deduplication_joins: false,
             }),
             WorkflowIdReusePolicy::ReturnExisting,
         )
@@ -1513,6 +1527,8 @@ async fn seeded() -> (PostgresSystemDatabase, support::TestDatabase) {
                 step_name: wf.name.unwrap_or_default(),
                 started_at: Timestamp::now(),
                 owner_xid,
+                codec: &support::TestCodec,
+                deduplication_joins: false,
             });
         sys.init_workflow(wf, caller, WorkflowIdReusePolicy::ReturnExisting)
             .await
@@ -2169,6 +2185,8 @@ async fn cancelling_children_descends_the_whole_tree() {
                 step_name: "spawn",
                 started_at: Timestamp::now(),
                 owner_xid,
+                codec: &support::TestCodec,
+                deduplication_joins: false,
             });
         // The last generation is queued, to see the cascade leave it there. The others cannot
         // be: a generation's owner token is what the next one is seeded under.
@@ -2221,6 +2239,8 @@ async fn cancelling_children_descends_the_whole_tree() {
             step_name: "spawn",
             started_at: Timestamp::now(),
             owner_xid: &owner_token(&sys, "wf-root2").await,
+            codec: &support::TestCodec,
+            deduplication_joins: false,
         }),
         WorkflowIdReusePolicy::ReturnExisting,
     )
@@ -3000,6 +3020,136 @@ async fn a_step_recorded_under_another_name_is_rejected() {
     }
 }
 
+/// **The primitives that record no failure of their own return one from a workflow unrecorded**:
+/// a sleep, an event write or read, a receive and a workflow-level stream write or close, each
+/// failing permanently where its hook is. Outside a workflow a read's failure, and inside a step a
+/// stream write's, come back as they are, since nothing there is checkpointed by the call.
+#[tokio::test]
+async fn the_unrecording_primitives_return_their_failures_unrecorded() {
+    use dbos::__test_hooks::{fail_once, points};
+
+    let (sys, _db) = sysdb().await;
+    // Unique, because hooks are process-wide.
+    let wf = format!("wf-unrecording-{}", uuid::Uuid::new_v4());
+    sys.init_workflow(&workflow(&wf), None, WorkflowIdReusePolicy::ReturnExisting)
+        .await
+        .unwrap();
+    let owner = owner_token(&sys, &wf).await;
+    let timeout = || {
+        Error::Backend(BackendError {
+            message: "injected: canceling statement due to statement timeout".to_owned(),
+            sqlstate: Some("57014".to_owned()),
+            kind: BackendErrorKind::Permanent,
+        })
+    };
+    let unrecorded = |what: &str, error: Error| match error {
+        Error::Unrecorded(inner) if *inner == timeout() => {}
+        other => panic!("{what}: expected the timeout, unrecorded; got {other:?}"),
+    };
+    let short = std::time::Duration::from_millis(100);
+
+    let failing = fail_once(points::CHECKPOINT_SLEEP, &wf, timeout());
+    let slept = sys
+        .record_sleep(support::step_caller(&wf, 0, &owner), short)
+        .await
+        .unwrap_err();
+    assert_eq!(failing.fired(), 1);
+    drop(failing);
+    unrecorded("sleep", slept);
+
+    let failing = fail_once(points::SET_EVENT, &wf, timeout());
+    let set = sys
+        .set_event(&wf, 1, "key", "\"value\"", None, &owner)
+        .await
+        .unwrap_err();
+    assert_eq!(failing.fired(), 1);
+    drop(failing);
+    unrecorded("set_event", set);
+
+    let failing = fail_once(points::GET_EVENT_POLL, &wf, timeout());
+    let read = sys
+        .get_event(
+            &wf,
+            "absent",
+            short,
+            Some(GetEventCaller {
+                workflow_id: &wf,
+                step_id: 2,
+                timeout_step_id: 3,
+                owner_xid: &owner,
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(failing.fired(), 1);
+    drop(failing);
+    unrecorded("get_event", read);
+
+    let failing = fail_once(points::RECV_POLL, &wf, timeout());
+    let received = sys.recv(&wf, 4, 5, None, short, &owner).await.unwrap_err();
+    assert_eq!(failing.fired(), 1);
+    drop(failing);
+    unrecorded("recv", received);
+
+    let failing = fail_once(points::WRITE_STREAM, &wf, timeout());
+    let written = sys
+        .write_stream(
+            &wf,
+            6,
+            "stream",
+            "\"value\"",
+            None,
+            WrittenBy::Workflow,
+            &owner,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(failing.fired(), 1);
+    drop(failing);
+    unrecorded("write_stream", written);
+
+    let failing = fail_once(points::WRITE_STREAM, &wf, timeout());
+    let closed = sys
+        .close_stream(&wf, 7, "stream", WrittenBy::Workflow, &owner)
+        .await
+        .unwrap_err();
+    assert_eq!(failing.fired(), 1);
+    drop(failing);
+    unrecorded("close_stream", closed);
+
+    let failing = fail_once(points::GET_EVENT_POLL, &wf, timeout());
+    let outside = sys.get_event(&wf, "absent", short, None).await.unwrap_err();
+    assert_eq!(failing.fired(), 1);
+    drop(failing);
+    assert_eq!(
+        outside,
+        timeout(),
+        "outside a workflow nothing is checkpointed"
+    );
+
+    let failing = fail_once(points::WRITE_STREAM, &wf, timeout());
+    let inside_a_step = sys
+        .write_stream(&wf, 8, "stream", "\"value\"", None, WrittenBy::Step, &owner)
+        .await
+        .unwrap_err();
+    assert_eq!(failing.fired(), 1);
+    drop(failing);
+    assert_eq!(
+        inside_a_step,
+        timeout(),
+        "a write inside a step is that step's work"
+    );
+
+    assert!(
+        sys.list_workflow_steps(&wf, true, None, None, None)
+            .await
+            .unwrap()
+            .iter()
+            .all(|step| step.error.is_none()),
+        "no failure is recorded"
+    );
+}
+
 /// A cancelled workflow stops at its next step boundary rather than replaying.
 #[tokio::test]
 async fn a_cancelled_workflow_refuses_to_replay_steps() {
@@ -3020,10 +3170,14 @@ async fn a_cancelled_workflow_refuses_to_replay_steps() {
         other => panic!("expected a cancellation error, got {other:?}"),
     }
 
-    // A workflow that never existed is a different error, not the same one.
+    // A workflow that never existed is a different error, not the same one. The check is a
+    // checkpoint, so it comes back unrecorded: no step of a missing workflow can record it.
     match sys.check_step("wf-ghost", 0, "charge").await {
-        Err(Error::NonExistentWorkflow { workflow_ids }) => assert_eq!(workflow_ids, ["wf-ghost"]),
-        other => panic!("expected a non-existent-workflow error, got {other:?}"),
+        Err(Error::Unrecorded(inner)) => match *inner {
+            Error::NonExistentWorkflow { workflow_ids } => assert_eq!(workflow_ids, ["wf-ghost"]),
+            other => panic!("expected a non-existent-workflow error, got {other:?}"),
+        },
+        other => panic!("expected an unrecorded non-existent-workflow error, got {other:?}"),
     }
 }
 
@@ -3073,7 +3227,12 @@ async fn the_patch_read_finds_the_first_step_at_or_past_a_position() {
         other => panic!("expected a cancellation error, got {other:?}"),
     }
     match sys.check_step_at_or_after("wf-ghost", 0).await {
-        Err(Error::NonExistentWorkflow { workflow_ids }) => assert_eq!(workflow_ids, ["wf-ghost"]),
+        Err(Error::Unrecorded(inner)) if matches!(&*inner, Error::NonExistentWorkflow { .. }) => {
+            let Error::NonExistentWorkflow { workflow_ids } = *inner else {
+                unreachable!()
+            };
+            assert_eq!(workflow_ids, ["wf-ghost"]);
+        }
         other => panic!("expected a non-existent-workflow error, got {other:?}"),
     }
 }
@@ -3131,6 +3290,190 @@ async fn steps_are_listed_in_execution_order() {
     assert_eq!(page[0].step_id, 1);
 }
 
+/// A refused child start is recorded at the parent's step, so a replay returns the refusal rather
+/// than trying the start again; a deduplication refusal a joining caller answers is not.
+///
+/// The refused insert rolls back, so the record is a write of its own. Its error is encoded by the
+/// caller's codec and reads back as the refusal it was.
+#[tokio::test]
+async fn a_refused_child_start_is_recorded_unless_the_caller_joins() {
+    let (sys, _db) = sysdb().await;
+    for id in ["wf-parent", "wf-taken"] {
+        sys.init_workflow(&workflow(id), None, WorkflowIdReusePolicy::ReturnExisting)
+            .await
+            .unwrap();
+    }
+    let holder = NewWorkflow {
+        queue_name: Some("orders"),
+        deduplication_id: Some("cart-1"),
+        ..workflow("wf-holder")
+    };
+    sys.init_workflow(&holder, None, WorkflowIdReusePolicy::ReturnExisting)
+        .await
+        .unwrap();
+    let owner = owner_token(&sys, "wf-parent").await;
+    let at = |step_id, deduplication_joins| InitWorkflowCaller {
+        parent_workflow_id: "wf-parent",
+        step_id,
+        step_name: "checkout",
+        started_at: Timestamp::now(),
+        owner_xid: &owner,
+        codec: &support::TestCodec,
+        deduplication_joins,
+    };
+
+    // A taken id under `Reject`: refused, and the refusal is the step's recorded outcome.
+    let refused = sys
+        .init_workflow(
+            &workflow("wf-taken"),
+            Some(at(0, false)),
+            WorkflowIdReusePolicy::Reject,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&refused, Error::WorkflowIdInUse { workflow_id, .. } if workflow_id == "wf-taken"),
+        "{refused:?}"
+    );
+    let step = sys
+        .check_step("wf-parent", 0, "checkout")
+        .await
+        .unwrap()
+        .expect("the refusal is recorded at the parent's step");
+    assert_eq!(step.child_workflow_id, None);
+    let mut record = support::TestCodec
+        .decode(
+            step.error.as_deref().expect("an error is recorded"),
+            step.serialization.as_deref(),
+        )
+        .unwrap();
+    let record = record
+        .as_object_mut()
+        .filter(|record| record.len() == 1)
+        .and_then(|record| record.remove(CHILD_START_FAILED))
+        .unwrap_or_else(|| panic!("not recorded as a failed start"));
+    let recorded: Error = serde_json::from_value(record).unwrap();
+    assert_eq!(recorded, refused, "the record reads back as the refusal");
+
+    // A held key, for a caller that joins its holder: refused, and nothing recorded, since the
+    // caller records the holder it joins instead.
+    let kid = NewWorkflow {
+        queue_name: Some("orders"),
+        deduplication_id: Some("cart-1"),
+        ..workflow("wf-kid")
+    };
+    let deduplicated = sys
+        .init_workflow(&kid, Some(at(1, true)), WorkflowIdReusePolicy::Reject)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(deduplicated, Error::QueueDeduplicated { .. }),
+        "{deduplicated:?}"
+    );
+    assert_eq!(
+        sys.check_step("wf-parent", 1, "checkout").await.unwrap(),
+        None
+    );
+
+    // The same key for a caller that does not join: the refusal is its answer, and recorded.
+    sys.init_workflow(&kid, Some(at(2, false)), WorkflowIdReusePolicy::Reject)
+        .await
+        .unwrap_err();
+    assert!(
+        sys.check_step("wf-parent", 2, "checkout")
+            .await
+            .unwrap()
+            .is_some_and(|step| step.error.is_some()),
+        "the deduplication refusal is recorded"
+    );
+}
+
+/// **A child start that joins a key's holder records a failure to read who holds it** at the
+/// parent's step, as it records a failed insert: a replay returns the failure rather than reading
+/// again and perhaps joining. Without a caller the failure comes back, and nothing is recorded.
+///
+/// The failure is a statement timeout, SQLSTATE 57014, injected before the read.
+#[tokio::test]
+async fn a_failed_read_of_a_keys_holder_is_recorded_at_the_parents_step() {
+    let (sys, _db) = sysdb().await;
+    sys.init_workflow(
+        &workflow("wf-parent"),
+        None,
+        WorkflowIdReusePolicy::ReturnExisting,
+    )
+    .await
+    .unwrap();
+    let owner = owner_token(&sys, "wf-parent").await;
+    let caller = InitWorkflowCaller {
+        parent_workflow_id: "wf-parent",
+        step_id: 0,
+        step_name: "checkout",
+        started_at: Timestamp::now(),
+        owner_xid: &owner,
+        codec: &support::TestCodec,
+        deduplication_joins: true,
+    };
+    // Unique, because hooks are process-wide and other tests read keys' holders.
+    let key = format!("cart-{}", uuid::Uuid::new_v4());
+    let timeout = || {
+        Error::Backend(BackendError {
+            message: "injected: canceling statement due to statement timeout".to_owned(),
+            sqlstate: Some("57014".to_owned()),
+            kind: BackendErrorKind::Permanent,
+        })
+    };
+
+    let failing = dbos::__test_hooks::fail_once(
+        dbos::__test_hooks::points::DEDUPLICATION_KEY_HOLDER,
+        &key,
+        timeout(),
+    );
+    let outside = sys
+        .get_deduplication_key_holder("orders", &key, None)
+        .await
+        .unwrap_err();
+    assert_eq!(outside, timeout());
+    assert_eq!(failing.fired(), 1);
+    drop(failing);
+    assert_eq!(
+        sys.check_step("wf-parent", 0, "checkout").await.unwrap(),
+        None,
+        "nothing is recorded without a caller"
+    );
+
+    let failing = dbos::__test_hooks::fail_once(
+        dbos::__test_hooks::points::DEDUPLICATION_KEY_HOLDER,
+        &key,
+        timeout(),
+    );
+    let failed = sys
+        .get_deduplication_key_holder("orders", &key, Some(caller))
+        .await
+        .unwrap_err();
+    assert_eq!(failed, timeout());
+    assert_eq!(failing.fired(), 1);
+    drop(failing);
+    let step = sys
+        .check_step("wf-parent", 0, "checkout")
+        .await
+        .unwrap()
+        .expect("the failure is recorded at the parent's step");
+    assert_eq!(step.child_workflow_id, None);
+    let mut record = support::TestCodec
+        .decode(
+            step.error.as_deref().expect("an error is recorded"),
+            step.serialization.as_deref(),
+        )
+        .unwrap();
+    let record = record
+        .as_object_mut()
+        .filter(|record| record.len() == 1)
+        .and_then(|record| record.remove(CHILD_START_FAILED))
+        .unwrap_or_else(|| panic!("not recorded as a failed start"));
+    let recorded: Error = serde_json::from_value(record).unwrap();
+    assert_eq!(recorded, failed, "the record reads back as the failure");
+}
+
 /// A child's row and the parent's record of starting it are written together, or not at all.
 ///
 /// **The pair is one durable act.** Written as two statements there would be a window between
@@ -3155,6 +3498,8 @@ async fn a_child_and_its_start_record_are_one_write() {
         step_name: "checkout",
         started_at: Timestamp::now(),
         owner_xid: &owner_token(&sys, "wf-parent").await,
+        codec: &support::TestCodec,
+        deduplication_joins: false,
     };
     sys.init_workflow(
         &workflow("wf-kid"),
@@ -3192,6 +3537,8 @@ async fn a_child_and_its_start_record_are_one_write() {
         step_name: "checkout",
         started_at: Timestamp::now(),
         owner_xid: &owner_token(&sys, "wf-parent").await,
+        codec: &support::TestCodec,
+        deduplication_joins: false,
     };
     match sys
         .init_workflow(
@@ -3288,7 +3635,8 @@ async fn a_child_workflow_is_recorded_against_its_step() {
         other => panic!("expected a conflicting child to be rejected, got {other:?}"),
     }
 
-    // An empty child id would wedge the parent on replay, so it is refused.
+    // An empty child id would wedge the parent on replay, so it is refused, as a failure of the
+    // checkpoint rather than an answer.
     match sys
         .record_child_workflow(
             "wf-parent",
@@ -3300,7 +3648,10 @@ async fn a_child_workflow_is_recorded_against_its_step() {
         )
         .await
     {
-        Err(Error::InvalidInput { field, .. }) => assert_eq!(field, "child_workflow_id"),
+        Err(Error::Unrecorded(inner)) => match *inner {
+            Error::InvalidInput { field, .. } => assert_eq!(field, "child_workflow_id"),
+            other => panic!("expected an empty child id to be rejected, got {other:?}"),
+        },
         other => panic!("expected an empty child id to be rejected, got {other:?}"),
     }
 
@@ -3647,6 +3998,8 @@ async fn workflow_children_reach_the_whole_tree() {
                 step_name: "spawn",
                 started_at: Timestamp::now(),
                 owner_xid,
+                codec: &support::TestCodec,
+                deduplication_joins: false,
             });
         sys.init_workflow(
             &NewWorkflow::new(id),
@@ -3687,6 +4040,8 @@ async fn deleting_a_workflow_cascades_to_its_rows() {
                 step_name: "spawn",
                 started_at: Timestamp::now(),
                 owner_xid,
+                codec: &support::TestCodec,
+                deduplication_joins: false,
             });
         sys.init_workflow(
             &NewWorkflow::new(id),
@@ -3749,6 +4104,8 @@ async fn deleting_a_workflow_cascades_to_its_rows() {
                 step_name: "spawn",
                 started_at: Timestamp::now(),
                 owner_xid,
+                codec: &support::TestCodec,
+                deduplication_joins: false,
             });
         sys.init_workflow(
             &NewWorkflow::new(id),
@@ -7568,6 +7925,8 @@ async fn from_workflow_refuses_only_the_callers_own_line() {
                         step_name: "spawn",
                         started_at: Timestamp::now(),
                         owner_xid,
+                        codec: &support::TestCodec,
+                        deduplication_joins: false,
                     },
                 );
         sys.init_workflow(
@@ -8964,7 +9323,7 @@ async fn a_replayed_send_does_not_send_again() {
             .unwrap();
     }
 
-    let caller = ("wf-sender", 0);
+    let caller = sender("wf-sender", 0);
     let message = Message {
         destination_id: "wf-receiver",
         topic: None,
@@ -9040,6 +9399,232 @@ async fn sending_to_a_missing_workflow_is_refused() {
             .unwrap()
             .is_empty(),
         "the deliverable message must not have been delivered either"
+    );
+}
+
+/// **A send from a workflow to a missing workflow records the refusal at its step**, so a replay
+/// returns it rather than sending again, even once the destination exists.
+#[tokio::test]
+async fn a_refused_send_is_recorded_and_replayed() {
+    let (sys, _db) = sysdb().await;
+    sys.init_workflow(
+        &workflow("wf-sender"),
+        None,
+        WorkflowIdReusePolicy::ReturnExisting,
+    )
+    .await
+    .unwrap();
+    let owner = owner_token(&sys, "wf-sender").await;
+    let caller = StepCaller {
+        workflow_id: "wf-sender",
+        step_id: 0,
+        codec: &support::TestCodec,
+        owner_xid: &owner,
+    };
+    let message = Message {
+        destination_id: "wf-later",
+        topic: None,
+        message: "\"hello\"",
+        idempotency_key: None,
+    };
+
+    let refused = sys
+        .send_message(&message, None, Some(caller), false, None)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&refused, Error::NonExistentWorkflow { workflow_ids } if workflow_ids == &["wf-later"]),
+        "{refused:?}"
+    );
+    let step = sys
+        .check_step("wf-sender", 0, "DBOS.send")
+        .await
+        .unwrap()
+        .expect("the refusal is recorded at the sender's step");
+    let recorded: Error = serde_json::from_value(
+        support::TestCodec
+            .decode(
+                step.error.as_deref().expect("an error is recorded"),
+                step.serialization.as_deref(),
+            )
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(recorded, refused, "the record reads back as the refusal");
+
+    // The destination exists now, but the replay returns the recorded refusal and sends nothing.
+    sys.init_workflow(
+        &workflow("wf-later"),
+        None,
+        WorkflowIdReusePolicy::ReturnExisting,
+    )
+    .await
+    .unwrap();
+    let replayed = sys
+        .send_message(&message, None, Some(caller), false, None)
+        .await
+        .unwrap_err();
+    assert_eq!(replayed, refused);
+    assert!(
+        sys.get_all_notifications("wf-later")
+            .await
+            .unwrap()
+            .is_empty(),
+        "the replay sent nothing"
+    );
+}
+
+/// **A replayed send whose recorded failure this build cannot read answers with that failure**,
+/// as any step's unreadable record does, rather than as an unrecorded failure of its checkpoint:
+/// every replay reads the same row, so a workflow that returns it ends `ERROR` instead of waiting
+/// on a recovery that would fail the same way.
+#[tokio::test]
+async fn a_replayed_send_whose_record_cannot_be_read_answers_with_that() {
+    let (sys, _db) = sysdb().await;
+    sys.init_workflow(
+        &workflow("wf-unreadable-sender"),
+        None,
+        WorkflowIdReusePolicy::ReturnExisting,
+    )
+    .await
+    .unwrap();
+    let owner = owner_token(&sys, "wf-unreadable-sender").await;
+    let now = Timestamp::now();
+    sys.record_step(
+        "wf-unreadable-sender",
+        0,
+        "DBOS.send",
+        Outcome::Error("\"recorded elsewhere\""),
+        Some("no-such-format"),
+        Some(StepTiming {
+            started_at: now,
+            completed_at: now,
+        }),
+        &owner,
+    )
+    .await
+    .unwrap();
+    let caller = StepCaller {
+        workflow_id: "wf-unreadable-sender",
+        step_id: 0,
+        codec: &support::TestCodec,
+        owner_xid: &owner,
+    };
+    let message = Message {
+        destination_id: "wf-unreadable-sender",
+        topic: None,
+        message: "\"hello\"",
+        idempotency_key: None,
+    };
+
+    let replayed = sys
+        .send_message(&message, None, Some(caller), false, None)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&replayed, Error::UnknownSerialization { name } if name == "no-such-format"),
+        "{replayed:?}"
+    );
+    assert!(
+        sys.get_all_notifications("wf-unreadable-sender")
+            .await
+            .unwrap()
+            .is_empty(),
+        "the replay sent nothing"
+    );
+}
+
+/// **A send from a workflow whose own work fails permanently records the failure at its step**,
+/// not only a missing destination: a replay returns the same failure and sends nothing, though the
+/// database would take the message by then.
+///
+/// The failure is a statement timeout, SQLSTATE 57014, injected inside the send's transaction
+/// before the insert. A send from outside a workflow fails the same way and records nothing.
+#[tokio::test]
+async fn a_send_whose_work_fails_records_the_failure() {
+    let (sys, _db) = sysdb().await;
+    let sender_id = format!("wf-failed-sender-{}", uuid::Uuid::new_v4());
+    let destination_id = format!("wf-failed-destination-{}", uuid::Uuid::new_v4());
+    for id in [&sender_id, &destination_id] {
+        sys.init_workflow(&workflow(id), None, WorkflowIdReusePolicy::ReturnExisting)
+            .await
+            .unwrap();
+    }
+    let owner = owner_token(&sys, &sender_id).await;
+    let caller = StepCaller {
+        workflow_id: &sender_id,
+        step_id: 0,
+        codec: &support::TestCodec,
+        owner_xid: &owner,
+    };
+    let message = Message {
+        destination_id: &destination_id,
+        topic: None,
+        message: "\"hello\"",
+        idempotency_key: None,
+    };
+    let timeout = || {
+        Error::Backend(BackendError {
+            message: "injected: canceling statement due to statement timeout".to_owned(),
+            sqlstate: Some("57014".to_owned()),
+            kind: BackendErrorKind::Permanent,
+        })
+    };
+
+    // Outside a workflow there is no step to record at: the failure comes back, and nothing more.
+    let failing = dbos::__test_hooks::fail_once(
+        dbos::__test_hooks::points::SEND_MESSAGES,
+        &destination_id,
+        timeout(),
+    );
+    let outside = sys
+        .send_message(&message, None, None, false, None)
+        .await
+        .unwrap_err();
+    assert_eq!(outside, timeout());
+    assert_eq!(failing.fired(), 1);
+    drop(failing);
+
+    let failing = dbos::__test_hooks::fail_once(
+        dbos::__test_hooks::points::SEND_MESSAGES,
+        &destination_id,
+        timeout(),
+    );
+    let failed = sys
+        .send_messages(&[message], None, Some(caller), false, None)
+        .await
+        .unwrap_err();
+    assert_eq!(failed, timeout());
+    assert_eq!(failing.fired(), 1);
+    drop(failing);
+    let step = sys
+        .check_step(&sender_id, 0, "DBOS.sendBulk")
+        .await
+        .unwrap()
+        .expect("the failure is recorded at the sender's step");
+    let recorded: Error = serde_json::from_value(
+        support::TestCodec
+            .decode(
+                step.error.as_deref().expect("an error is recorded"),
+                step.serialization.as_deref(),
+            )
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(recorded, failed, "the record reads back as the failure");
+
+    // Nothing fails now, but the replay returns the recorded failure and sends nothing.
+    let replayed = sys
+        .send_messages(&[message], None, Some(caller), false, None)
+        .await
+        .unwrap_err();
+    assert_eq!(replayed, failed);
+    assert!(
+        sys.get_all_notifications(&destination_id)
+            .await
+            .unwrap()
+            .is_empty(),
+        "nothing was sent"
     );
 }
 
@@ -9156,7 +9741,7 @@ async fn sending_no_messages_still_records_the_step() {
     .await
     .unwrap();
 
-    sys.send_messages(&[], None, Some(("wf-empty", 0)), false, None)
+    sys.send_messages(&[], None, Some(sender("wf-empty", 0)), false, None)
         .await
         .unwrap();
 
@@ -9170,7 +9755,7 @@ async fn sending_no_messages_still_records_the_step() {
     assert_eq!(steps[0].step_name, "DBOS.sendBulk");
 
     // And it replays: a second call finds the step and does not record a second one.
-    sys.send_messages(&[], None, Some(("wf-empty", 0)), false, None)
+    sys.send_messages(&[], None, Some(sender("wf-empty", 0)), false, None)
         .await
         .unwrap();
     assert_eq!(
@@ -9213,17 +9798,23 @@ async fn the_recorded_step_name_follows_the_surface_not_the_size() {
         idempotency_key: None,
     };
 
-    sys.send_message(&to("wf-a"), None, Some(("wf-namer", 0)), false, None)
+    sys.send_message(&to("wf-a"), None, Some(sender("wf-namer", 0)), false, None)
         .await
         .unwrap();
     // One message, but reached through the batch API.
-    sys.send_messages(&[to("wf-b")], None, Some(("wf-namer", 1)), false, None)
-        .await
-        .unwrap();
+    sys.send_messages(
+        &[to("wf-b")],
+        None,
+        Some(sender("wf-namer", 1)),
+        false,
+        None,
+    )
+    .await
+    .unwrap();
     sys.send_messages(
         &[to("wf-a"), to("wf-b")],
         None,
-        Some(("wf-namer", 2)),
+        Some(sender("wf-namer", 2)),
         false,
         None,
     )
@@ -9309,16 +9900,22 @@ async fn a_replay_that_changed_its_send_surface_is_refused() {
     };
 
     // The original run sends one message, recording `DBOS.send`.
-    sys.send_message(&to("wf-x"), None, Some(("wf-varying", 0)), false, None)
-        .await
-        .unwrap();
+    sys.send_message(
+        &to("wf-x"),
+        None,
+        Some(sender("wf-varying", 0)),
+        false,
+        None,
+    )
+    .await
+    .unwrap();
 
     // The replay sends two, which would record `DBOS.sendBulk` at the same step id.
     let result = sys
         .send_messages(
             &[to("wf-x"), to("wf-y")],
             None,
-            Some(("wf-varying", 0)),
+            Some(sender("wf-varying", 0)),
             false,
             None,
         )
@@ -9977,6 +10574,79 @@ async fn a_rewind_refuses_an_empty_option() {
             .status,
         WorkflowStatus::Success
     );
+}
+
+/// **A rewind that waits on another's lock of the workflow reads the status it left.**
+///
+/// The rival stands in for a second rewind of the same workflow, part-way through its
+/// transaction: it holds the row, and commits the `ENQUEUED` a rewind leaves. A rewind that read
+/// the status without the lock would pass its check on the stale `SUCCESS`, and its guarded
+/// re-enqueue would then match nothing: `RewindInterrupted`. Locked, it waits, reads `ENQUEUED`,
+/// and is refused for it.
+#[tokio::test]
+async fn a_rewind_waits_for_a_concurrent_one_and_is_refused() {
+    let db = test_database().await;
+    if skip_without_lock_waits(&db) {
+        return;
+    }
+    let pool = db.pool().await;
+    let sys = std::sync::Arc::new(PostgresSystemDatabase::from_pool(
+        pool.clone(),
+        &Settings::default(),
+    ));
+    let id = "wf-rewound-twice";
+    finished_stream_writer(&sys, id, &[], false).await;
+
+    let mut rival = pool.begin().await.unwrap();
+    sqlx::query("SELECT status FROM dbos.workflow_status WHERE workflow_uuid = $1 FOR UPDATE")
+        .bind(id)
+        .execute(&mut *rival)
+        .await
+        .unwrap();
+
+    let rewinding = {
+        let sys = std::sync::Arc::clone(&sys);
+        tokio::spawn(async move {
+            sys.rewind_workflows(
+                &[Rewind {
+                    workflow_id: id,
+                    start_step: 0,
+                }],
+                &RewindOptions::default(),
+                None,
+            )
+            .await
+        })
+    };
+    let mut waiting = false;
+    for _ in 0..200 {
+        let waits: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_stat_activity \
+             WHERE datname = current_database() AND wait_event_type = 'Lock'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        if waits > 0 {
+            waiting = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(waiting, "the rewind never waited on the rival's lock");
+
+    sqlx::query("UPDATE dbos.workflow_status SET status = 'ENQUEUED' WHERE workflow_uuid = $1")
+        .bind(id)
+        .execute(&mut *rival)
+        .await
+        .unwrap();
+    rival.commit().await.unwrap();
+
+    let err = rewinding.await.unwrap().unwrap_err();
+    let Error::WorkflowNotRewindable { status, .. } = err else {
+        panic!("expected WorkflowNotRewindable, got {err:?}");
+    };
+    assert_eq!(status, "ENQUEUED");
 }
 
 /// A read waiting at a cap of one does not hold its permit across the calls around it.
@@ -13904,7 +14574,7 @@ async fn the_deduplication_key_holder_is_read_by_queue_and_key() {
         .unwrap();
 
     assert_eq!(
-        sys.get_deduplication_key_holder("orders", "cart-1")
+        sys.get_deduplication_key_holder("orders", "cart-1", None)
             .await
             .unwrap()
             .as_deref(),
@@ -13914,13 +14584,13 @@ async fn the_deduplication_key_holder_is_read_by_queue_and_key() {
     // The key is scoped to its queue, and an unheld key is `None` rather than an error — the
     // caller retries its insert instead of reporting a conflict it can no longer see.
     assert_eq!(
-        sys.get_deduplication_key_holder("shipping", "cart-1")
+        sys.get_deduplication_key_holder("shipping", "cart-1", None)
             .await
             .unwrap(),
         None
     );
     assert_eq!(
-        sys.get_deduplication_key_holder("orders", "cart-2")
+        sys.get_deduplication_key_holder("orders", "cart-2", None)
             .await
             .unwrap(),
         None
@@ -13975,7 +14645,7 @@ async fn finishing_releases_the_deduplication_key() {
     );
 
     assert_eq!(
-        sys.get_deduplication_key_holder("orders", "cart-1")
+        sys.get_deduplication_key_holder("orders", "cart-1", None)
             .await
             .unwrap(),
         None,
@@ -13994,7 +14664,7 @@ async fn finishing_releases_the_deduplication_key() {
         .await
         .unwrap();
     assert_eq!(
-        sys.get_deduplication_key_holder("orders", "cart-1")
+        sys.get_deduplication_key_holder("orders", "cart-1", None)
             .await
             .unwrap()
             .as_deref(),
@@ -16913,6 +17583,8 @@ async fn a_stale_execution_writes_nothing() {
                 step_name: "child",
                 started_at: Timestamp::now(),
                 owner_xid: stale,
+                codec: &support::TestCodec,
+                deduplication_joins: false,
             }),
             WorkflowIdReusePolicy::ReturnExisting,
         )
@@ -16933,7 +17605,7 @@ async fn a_stale_execution_writes_nothing() {
         sys.send_message(
             &message,
             Some(PORTABLE_JSON),
-            Some((id, 4)),
+            Some(sender(id, 4)),
             false,
             stale_owner
         )
@@ -17550,7 +18222,7 @@ async fn a_send_from_a_workflow_wakes_once() {
     .unwrap();
     suspend(&sys, &db, "wf-waiting", "approvals", LATER).await;
 
-    let caller = Some(("wf-sender", 1));
+    let caller = Some(sender("wf-sender", 1));
     sys.send_message(
         &approval("wf-waiting"),
         Some(PORTABLE_JSON),

@@ -871,7 +871,7 @@ impl StepPlacement {
             .sysdb()
             .check_step(workflow_id, step_id, step_name)
             .await
-            .map_err(Error::from_execution)
+            .map_err(Error::from_sysdb)
     }
 
     /// Records what this call answered, so [`check`](Self::check) finds it.
@@ -915,7 +915,62 @@ impl StepPlacement {
                 owner_xid,
             )
             .await
-            .map_err(Error::from_execution)
+            .map_err(Error::from_sysdb)
+    }
+
+    /// Records `error` as this call's answer, where the system database's own runner would have
+    /// recorded it: for a refusal decided above that layer, by a call whose replay the system
+    /// database answers.
+    ///
+    /// Encoded through the step codec, as the runner encodes the failures it records, so the
+    /// replay's step check decodes it back as the same [`sysdb::Error`](crate::sysdb::Error).
+    /// [`record`](Self::record) would encode it as this crate's [`Error`], which that check does
+    /// not read. A no-op where nothing is checkpointed, like `record`.
+    ///
+    /// Returns the error the call answers with: `error` itself, or, where the codec refuses it,
+    /// the stand-in recorded in its place, which is what a replay reads back. See
+    /// [`encode_step_error`](crate::sysdb::types::encode_step_error).
+    pub(crate) async fn record_error(
+        &self,
+        db_conn: &DbConnection,
+        step_name: &str,
+        error: crate::sysdb::Error,
+        started_at: Timestamp,
+    ) -> Result<crate::sysdb::Error, Error> {
+        let Some(StepWriter {
+            workflow_id,
+            step_id,
+            owner_xid,
+        }) = self.step_writer()
+        else {
+            return Ok(error);
+        };
+        let (recorded, stand_in) = crate::sysdb::types::encode_step_error(
+            workflow_id,
+            step_id,
+            step_name,
+            db_conn.serializer(),
+            &error,
+            crate::sysdb::types::ErrorRecord::Plain,
+        )
+        .map_err(Error::from_sysdb)?;
+        db_conn
+            .sysdb()
+            .record_step(
+                workflow_id,
+                step_id,
+                step_name,
+                Outcome::Error(&recorded.value),
+                recorded.serialization.as_deref(),
+                Some(StepTiming {
+                    started_at,
+                    completed_at: Timestamp::now(),
+                }),
+                owner_xid,
+            )
+            .await
+            .map_err(Error::from_sysdb)?;
+        Ok(stand_in.unwrap_or(error))
     }
 }
 

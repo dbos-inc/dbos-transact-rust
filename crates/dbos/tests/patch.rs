@@ -585,6 +585,20 @@ where
     let result = tokio::time::timeout(DEADLINE, handle.result())
         .await
         .expect("the workflow never finished");
+    // What the workflow returned is its recorded outcome, an unexpected step included: every
+    // recovery under the same code would meet the same history, so it ends `ERROR` rather than
+    // staying `PENDING`.
+    let status = reader
+        .get_workflow(id)
+        .await
+        .expect("reading the workflow failed")
+        .expect("the workflow exists")
+        .status;
+    let expected = match result {
+        Ok(_) => WorkflowStatus::Success,
+        Err(_) => WorkflowStatus::Error,
+    };
+    assert_eq!(status, expected, "{result:?}");
     dbos.shutdown().await;
     result
 }

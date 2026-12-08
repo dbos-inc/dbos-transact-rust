@@ -789,11 +789,21 @@ impl DbConnection {
                 .await?;
             return Err(refused);
         }
+        // **A failed poll is not recorded**, so where this call is recorded it comes back as
+        // [`Unrecorded`](crate::sysdb::Error::Unrecorded), a signal: a workflow that returns it is
+        // left for recovery rather than ended with a failure its replay may not meet.
+        let checkpointed = placement.step_writer().is_some();
         let winner = self
             .sysdb()
             .await_first_workflow_id(workflow_ids, self.outcome_poll_interval())
             .await
-            .map_err(Error::SystemDatabase)?;
+            .map_err(|error| {
+                Error::from_sysdb(if checkpointed {
+                    error.unrecorded()
+                } else {
+                    error
+                })
+            })?;
 
         let encoded = encode(
             &winner,
@@ -824,6 +834,6 @@ impl DbConnection {
         self.sysdb()
             .await_workflow_ids(workflow_ids, self.outcome_poll_interval())
             .await
-            .map_err(Error::SystemDatabase)
+            .map_err(Error::from_sysdb)
     }
 }

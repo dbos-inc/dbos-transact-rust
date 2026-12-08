@@ -98,10 +98,10 @@ pub struct StepOptions<E = EngineOnly> {
     /// **It is evaluated before the backoff sleep**, so declining an error costs no wait: waiting
     /// to find out whether to wait helps nobody.
     ///
-    /// **A control signal never reaches it.** Cancellation, shutdown and system-database failures
-    /// other than a typed refusal end the step before the policy is consulted, so a predicate
-    /// cannot elect to retry against a database that is down, and does not need an arm for a case
-    /// it will never see. Use
+    /// **A control signal never reaches it.** Cancellation, shutdown and a transient
+    /// system-database failure — a lost connection or a conflict — end the step before the policy
+    /// is consulted, so a predicate cannot elect to retry against a database
+    /// that is down, and does not need an arm for a case it will never see. Use
     /// [`should_retry`](Self::should_retry) rather than writing the `Arc` by hand.
     pub should_retry: Option<ShouldRetry<E>>,
 }
@@ -312,11 +312,15 @@ where
 /// sees one outcome, and the intermediate failures live only in logs and spans. That is why
 /// `operation_outputs` has no attempt column.
 ///
-/// **A control signal is never retried.** Cancellation, shutdown, and any system-database failure
-/// other than a typed refusal end the step immediately with nothing recorded, so the workflow
-/// stays `PENDING` and is recovered — a database blip is not evidence that the body is wrong, and
-/// retrying against a database that is down would burn the whole policy before the first useful
-/// attempt.
+/// **A control signal is never retried.** Cancellation, shutdown and a transient system-database
+/// failure — a lost connection or a conflict — end the step immediately with nothing recorded, so
+/// the workflow stays `PENDING` and is recovered — a database blip is not evidence that the body is wrong, and retrying against a database that is
+/// down would burn the whole policy before the first useful attempt. Any other system-database
+/// failure is the step's own error.
+///
+/// **A step whose record cannot be written fails with the record's failure.** When the result
+/// cannot be recorded after the body ran, the step returns what the system database said, and
+/// nothing is recorded at its position.
 ///
 /// The recorded `started_at` covers the **whole sequence**, from before the recorded-result check
 /// to after the final attempt, rather than the last attempt alone.
@@ -392,7 +396,7 @@ where
         .sysdb()
         .check_step(workflow_id, step_id, name)
         .await
-        .map_err(Error::from_execution)?;
+        .map_err(Error::from_sysdb)?;
     if let Some(recorded) = recorded {
         tracing::debug!(
             step_id,
@@ -535,9 +539,9 @@ where
                     error = %refused,
                     "the step's result could not be encoded; it is recorded as the step's error"
                 );
-                let (encoded, outcome) =
+                let (encoded, answer) =
                     encode_step_error(refused, &encoding, executor.serializer(), name);
-                (encoded, true, outcome)
+                (encoded, true, Err(answer))
             }
         },
         Err(error) => {
@@ -545,9 +549,9 @@ where
             // itself, precisely so that a cancelled workflow's step is not recorded as *failed* and
             // replayed as permanently so. What reaches this arm is the step's own outcome.
             debug_assert!(error.control().is_none());
-            let (encoded, outcome) =
+            let (encoded, answer) =
                 encode_step_error(error, &encoding, executor.serializer(), name);
-            (encoded, true, outcome)
+            (encoded, true, Err(answer))
         }
     };
 
@@ -567,7 +571,7 @@ where
             ctx.owner_xid(),
         )
         .await
-        .map_err(Error::from_execution)?;
+        .map_err(Error::from_sysdb)?;
     if failed {
         tracing::debug!(
             step_id,
@@ -593,18 +597,21 @@ where
 /// encoding refuses is recorded as [`EncodedError::refused`] records it, and the body is then handed
 /// what a replay will read back from that, not the error it could not record: a body that handles
 /// the error and carries on has to take the same branch on every execution.
-fn encode_step_error<T, E: DurableError>(
+///
+/// Also how a stream read records the failures that are its answer, a stream read being a step of
+/// its own whose replay revives what it recorded as a step's is revived.
+pub(crate) fn encode_step_error<E: DurableError>(
     error: Error<E>,
     encoding: &PayloadEncoding,
     configured: &Serializer,
     name: &str,
-) -> (String, Result<T, E>) {
+) -> (String, Error<E>) {
     match encode_error::<E, EngineOnly>(&error, encoding) {
-        Ok(encoded) => (encoded, Err(error)),
+        Ok(encoded) => (encoded, error),
         Err(refused) => {
             let recorded = EncodedError::refused(&error, refused, encoding.clone(), "step error");
             let replayed = revive(&recorded.encoded, Some(encoding.name()), configured, name);
-            (recorded.encoded, Err(replayed))
+            (recorded.encoded, replayed)
         }
     }
 }
@@ -973,7 +980,112 @@ mod tests {
         dbos.shutdown().await;
     }
 
-    /// A database failure is not the step's result either, so nothing is checkpointed.
+    /// **A step whose checkpoint cannot be written fails with the database's failure**, marked as
+    /// unrecorded. It is a signal, not an outcome: a replay reads the step's output, so a workflow
+    /// that returns it is left for recovery rather than ended with it.
+    ///
+    /// The failure is injected after the record's commit, as an ambiguous commit would arrive.
+    #[tokio::test]
+    async fn a_step_whose_record_fails_returns_the_failure() {
+        use crate::sysdb::{BackendError, BackendErrorKind};
+        use crate::test_hooks::{fail_once, points};
+
+        // Unique, because hooks are process-wide and tests run side by side.
+        let id = format!("wf-unrecorded-{}", uuid::Uuid::new_v4());
+        let (dbos, _db) = workflow(&id).await;
+        let failing = fail_once(
+            points::STEP_COMMIT,
+            &id,
+            crate::sysdb::Error::Backend(BackendError {
+                message: "injected: statement completion unknown".to_owned(),
+                sqlstate: Some("40003".to_owned()),
+                kind: BackendErrorKind::Permanent,
+            }),
+        );
+
+        let failed = Ctx::scope(ctx(&dbos, &id), async {
+            step("charge", || async { Ok::<u32, crate::Error>(7) }).await
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(failing.fired(), 1);
+        assert!(
+            matches!(
+                &failed,
+                Error::SystemDatabase(crate::sysdb::Error::Unrecorded(inner))
+                    if matches!(
+                        &**inner,
+                        crate::sysdb::Error::Backend(BackendError { sqlstate, .. })
+                            if sqlstate.as_deref() == Some("40003")
+                    )
+            ),
+            "{failed:?}"
+        );
+        assert!(
+            failed.control().is_some(),
+            "a failure of the record leaves the workflow that returns it for recovery"
+        );
+
+        dbos.shutdown().await;
+    }
+
+    /// **A step whose check fails runs nothing** and fails with the check's failure, marked as
+    /// unrecorded, as one whose record fails does.
+    #[tokio::test]
+    async fn a_step_whose_check_fails_runs_nothing_and_returns_the_failure() {
+        use crate::sysdb::{BackendError, BackendErrorKind};
+        use crate::test_hooks::{fail_once, points};
+
+        // Unique, because hooks are process-wide and tests run side by side.
+        let id = format!("wf-unchecked-{}", uuid::Uuid::new_v4());
+        let (dbos, _db) = workflow(&id).await;
+        let failing = fail_once(
+            points::STEP_CHECK,
+            &id,
+            crate::sysdb::Error::Backend(BackendError {
+                message: "injected: canceling statement due to statement timeout".to_owned(),
+                sqlstate: Some("57014".to_owned()),
+                kind: BackendErrorKind::Permanent,
+            }),
+        );
+        let ran = Arc::new(std::sync::atomic::AtomicU32::new(0));
+
+        let failed = Ctx::scope(ctx(&dbos, &id), {
+            let ran = Arc::clone(&ran);
+            async move {
+                step("charge", move || {
+                    let ran = Arc::clone(&ran);
+                    async move {
+                        ran.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        Ok::<u32, crate::Error>(7)
+                    }
+                })
+                .await
+            }
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(failing.fired(), 1);
+        assert!(
+            matches!(
+                &failed,
+                Error::SystemDatabase(crate::sysdb::Error::Unrecorded(inner))
+                    if matches!(
+                        &**inner,
+                        crate::sysdb::Error::Backend(BackendError { sqlstate, .. })
+                            if sqlstate.as_deref() == Some("57014")
+                    )
+            ),
+            "{failed:?}"
+        );
+        assert!(failed.control().is_some());
+        assert_eq!(ran.load(std::sync::atomic::Ordering::SeqCst), 0);
+        assert!(steps(&dbos, &id).await.is_empty());
+
+        dbos.shutdown().await;
+    }
+
+    /// A transient database failure is not the step's result either, so nothing is checkpointed.
     ///
     /// The step did not fail; the database did. Recording a failure here would replay as
     /// *permanently* failed, and the next attempt would never re-enter a body that never ran.
@@ -1002,7 +1114,7 @@ mod tests {
         let steps = steps(&dbos, "wf-blip").await;
         assert!(
             steps.is_empty(),
-            "a database failure must not be checkpointed as the step's outcome: {steps:?}"
+            "a transient database failure must not be recorded as the step's outcome: {steps:?}"
         );
 
         dbos.shutdown().await;
