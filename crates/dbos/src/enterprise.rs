@@ -468,13 +468,9 @@ impl std::fmt::Debug for EnterpriseEngine {
     }
 }
 
-/// The single-`bigint` advisory lock key for the lock named `name`: the first eight bytes of the
-/// SHA-256 of `name`'s UTF-8 bytes, read as a big-endian signed integer, for
-/// `pg_try_advisory_xact_lock(key)` and its kin.
-///
-/// **Part of the on-database protocol**: every process that names a lock the same way takes the
-/// same key, whatever its language, so they exclude each other. This crate's queue claims derive
-/// their keys the same way.
+/// The single-`bigint` advisory lock key for the lock named `name`, derived as this crate's queue
+/// claim keys are. The derivation, part of the on-database protocol, is stated on
+/// `crate::sysdb::postgres::advisory_lock_key`.
 pub fn advisory_lock_key(name: &str) -> i64 {
     crate::sysdb::postgres::advisory_lock_key(name)
 }
@@ -576,15 +572,20 @@ mod tests {
             db.pool().await,
             &crate::sysdb::postgres::Settings::default(),
         );
-        let access = PostgresAccess::of(&sysdb);
+        let expected = match db.backend() {
+            dbos_test_support::Backend::Postgres => Dialect::Postgres,
+            dbos_test_support::Backend::Cockroach => Dialect::Cockroach,
+        };
+        let mut access = PostgresAccess::of(&sysdb);
         sysdb.pool().close().await;
 
         assert!(access.dialect().await.is_err());
         assert_eq!(sysdb.dialect_cell().get(), None);
-        assert!(
-            access.dialect().await.is_err(),
-            "asked again, and failed again"
-        );
+
+        // The same handle on a working pool: only a fresh ask can answer now.
+        access.pool = db.pool().await;
+        assert_eq!(access.dialect().await, Ok(expected));
+        assert_eq!(sysdb.dialect_cell().get(), Some(&expected));
     }
 
     #[test]
