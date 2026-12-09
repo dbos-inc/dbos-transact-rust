@@ -4797,6 +4797,56 @@ impl PostgresSystemDatabase {
     }
 }
 
+/// Writes `update` to each workflow's attributes, in one statement. Ids no workflow has are
+/// [`Error::NonExistentWorkflow`], naming every one, once the others are already written: the
+/// caller rolls those back.
+async fn update_attributes_on(
+    conn: &mut sqlx::PgConnection,
+    workflow_table: &str,
+    workflow_ids: &[&str],
+    update: AttributeUpdate<'_>,
+) -> Result<(), Error> {
+    let (value, attributes, remove) = match update {
+        AttributeUpdate::Replace(attributes) => ("$2::jsonb", attributes, None),
+        // Read and written in the one statement, so a concurrent merge either lands first and
+        // is merged into, or waits on the row lock and merges into this one. Anything that is
+        // not an object counts as an empty one, so a merge always yields an object.
+        AttributeUpdate::Merge { set, remove } => (
+            "(CASE WHEN jsonb_typeof(attributes) = 'object' \
+                   THEN attributes ELSE '{}'::jsonb END || $2::jsonb) - $3::text[]",
+            Some(set),
+            Some(remove),
+        ),
+    };
+    let sql = format!(
+        "UPDATE {workflow_table} \
+         SET attributes = {value}, updated_at = {NOW_MS_SQL} \
+         WHERE workflow_uuid = ANY($1) \
+         RETURNING workflow_uuid"
+    );
+    let mut query = sqlx::query_scalar(AssertSqlSafe(sql))
+        .bind(workflow_ids)
+        .bind(attributes);
+    if let Some(remove) = remove {
+        query = query.bind(remove);
+    }
+    // Returned as matched, not as changed: a workflow whose attributes were absent, or already
+    // what is written, is returned too.
+    let updated: HashSet<String> = query.fetch_all(conn).await?.into_iter().collect();
+    let missing: Vec<String> = workflow_ids
+        .iter()
+        .filter(|&&id| !updated.contains(id))
+        .map(|&id| id.to_owned())
+        .collect();
+    if missing.is_empty() {
+        Ok(())
+    } else {
+        Err(Error::NonExistentWorkflow {
+            workflow_ids: missing,
+        })
+    }
+}
+
 #[async_trait]
 impl SystemDatabase for PostgresSystemDatabase {
     async fn init_workflow(
@@ -5468,52 +5518,58 @@ impl SystemDatabase for PostgresSystemDatabase {
 
     async fn update_workflow_attributes(
         &self,
-        workflow_id: &str,
+        workflow_ids: &[&str],
         update: AttributeUpdate<'_>,
         caller: Option<StepCaller<'_>>,
     ) -> Result<(), Error> {
         update.validate()?;
+        // Empty and uncheckpointed, so there is nothing to record and nothing to run: see
+        // `cancel_workflows` for why the caller decides this.
+        if workflow_ids.is_empty() && caller.is_none() {
+            return Ok(());
+        }
+        let mut seen = HashSet::new();
+        let workflow_ids: Vec<&str> = workflow_ids
+            .iter()
+            .copied()
+            .filter(|&id| seen.insert(id))
+            .collect();
+        let workflow_ids = workflow_ids.as_slice();
         let workflow_table = self.tables.workflow_status.as_str();
         let started_at = Timestamp::now();
-        let (set, attributes) = match update {
-            AttributeUpdate::Replace(attributes) => ("$2::jsonb", attributes),
-            // Read and written in the one statement, so a concurrent merge either lands first and
-            // is merged into, or waits on the row lock and merges into this one. Anything that is
-            // not an object counts as an empty one, so a merge always yields an object.
-            AttributeUpdate::Merge(attributes) => (
-                "CASE WHEN jsonb_typeof(attributes) = 'object' \
-                      THEN attributes ELSE '{}'::jsonb END || $2::jsonb",
-                Some(attributes),
-            ),
-        };
 
         with_retry(
             &self.retry,
             "update_workflow_attributes",
             move || async move {
-                self.run_single_statement_step(
+                // One workflow is one statement, which is all or nothing by itself.
+                if workflow_ids.len() == 1 {
+                    return self
+                        .run_single_statement_step(
+                            caller,
+                            step_names::UPDATE_WORKFLOW_ATTRIBUTES,
+                            started_at,
+                            |mut conn| async move {
+                                update_attributes_on(
+                                    &mut conn,
+                                    workflow_table,
+                                    workflow_ids,
+                                    update,
+                                )
+                                .await?;
+                                Ok((conn, ()))
+                            },
+                        )
+                        .await;
+                }
+                self.run_transactional_step(
                     caller,
                     step_names::UPDATE_WORKFLOW_ATTRIBUTES,
                     started_at,
-                    |mut conn| async move {
-                        let updated = sqlx::query(AssertSqlSafe(format!(
-                            "UPDATE {workflow_table} \
-                             SET attributes = {set}, updated_at = {NOW_MS_SQL} \
-                             WHERE workflow_uuid = $1"
-                        )))
-                        .bind(workflow_id)
-                        .bind(attributes)
-                        .execute(&mut *conn)
-                        .await?;
-                        // Counted as matched, not as changed: a workflow whose attributes were
-                        // absent, or already what is written, is one row. None means no workflow
-                        // has the id, which is refused rather than reported as done.
-                        if updated.rows_affected() == 0 {
-                            return Err(Error::NonExistentWorkflow {
-                                workflow_ids: vec![workflow_id.to_owned()],
-                            });
-                        }
-                        Ok((conn, ()))
+                    |mut tx| async move {
+                        // A missing workflow's refusal rolls back the update of the others.
+                        update_attributes_on(&mut tx, workflow_table, workflow_ids, update).await?;
+                        Ok((tx, ()))
                     },
                 )
                 .await

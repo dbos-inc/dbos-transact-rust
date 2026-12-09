@@ -2139,7 +2139,10 @@ impl crate::Client {
                         db_conn
                             .update_workflow_attributes(
                                 workflow_id,
-                                AttributeUpdate::Merge(&encoded),
+                                AttributeUpdate::Merge {
+                                    set: &encoded,
+                                    remove: &[],
+                                },
                                 None,
                             )
                             .await
@@ -2493,14 +2496,14 @@ impl DbConnection {
         caller: Option<StepWriter<'_>>,
     ) -> Result<()> {
         self.sysdb()
-            .update_workflow_attributes(workflow_id, update, self.step_caller(caller))
+            .update_workflow_attributes(&[workflow_id], update, self.step_caller(caller))
             .await
             .map_err(Error::from_sysdb)?;
         // "Asked to", because a replay reads back the recorded outcome and writes nothing. An id
         // with no row behind it was refused above.
         let verb = match update {
             AttributeUpdate::Replace(_) => "replace",
-            AttributeUpdate::Merge(_) => "merge into",
+            AttributeUpdate::Merge { .. } => "merge into",
         };
         tracing::info!(workflow_id, "asked to {verb} the workflow's attributes");
         Ok(())
@@ -2839,7 +2842,10 @@ fn pending_merge_workflow_attributes<'a, E: 'a>(
             db_conn
                 .update_workflow_attributes(
                     workflow_id,
-                    AttributeUpdate::Merge(&encoded),
+                    AttributeUpdate::Merge {
+                        set: &encoded,
+                        remove: &[],
+                    },
                     placement.step_writer(),
                 )
                 .await
