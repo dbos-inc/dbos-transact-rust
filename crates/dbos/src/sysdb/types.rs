@@ -2910,8 +2910,8 @@ impl ErrorRecord {
 ///
 /// **Nothing is recorded** when `codec` refuses the stand-in too, or refuses for a reason that is
 /// not an answer, such as a connection loss in a custom serializer: that refusal is returned
-/// instead, marked [`Error::Unrecorded`] where it is an answer, so the workflow is left for
-/// recovery rather than continuing with an answer its replay need not give.
+/// instead, marked [`Error::Unrecorded`] where it is an answer, so the workflow does not
+/// continue with an answer its replay need not give.
 pub(crate) fn encode_step_error(
     workflow_id: &str,
     step_id: i32,

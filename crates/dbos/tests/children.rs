@@ -3008,12 +3008,12 @@ async fn a_child_start_whose_work_fails_records_the_failure() {
     dbos.shutdown().await;
 }
 
-/// **A child start whose commit fails leaves the parent for recovery**: here a commit whose
-/// acknowledgement was lost. The commit is the parent's checkpoint, not the start's work, so the
-/// failure is not recorded at the parent's step, and it reaches the parent marked as unrecorded.
-/// A parent that returns it stays `PENDING`, for a recovery that finds the child it started.
+/// **A child start whose commit fails runs the parent again**: here a commit whose acknowledgement
+/// was lost. The commit is the parent's checkpoint, not the start's work, so the failure is not
+/// recorded at the parent's step. The parent's next run joins the child, which was left with
+/// nothing running it and so runs from a queue too.
 #[tokio::test]
-async fn a_child_start_whose_commit_fails_leaves_the_parent_for_recovery() {
+async fn a_child_start_whose_commit_fails_runs_the_parent_again() {
     use dbos::__test_hooks::{fail_once, points};
     use dbos::sysdb::{BackendError, BackendErrorKind};
 
@@ -3042,28 +3042,120 @@ async fn a_child_start_whose_commit_fails_leaves_the_parent_for_recovery() {
         }),
     );
 
-    let failed = parent
-        .run_with(
+    let answer = tokio::time::timeout(
+        Duration::from_secs(60),
+        parent.run_with(
             (),
             RunOptions {
                 workflow_id: Some(&id),
                 ..RunOptions::default()
             },
-        )
-        .await
-        .unwrap_err();
-    assert_eq!(failing.fired(), 1);
-    assert!(
-        matches!(
-            &failed,
-            Error::SystemDatabase(dbos::sysdb::Error::Unrecorded(inner))
-                if matches!(
-                    &**inner,
-                    dbos::sysdb::Error::Backend(BackendError { sqlstate, .. })
-                        if sqlstate.as_deref() == Some("40003")
-                )
         ),
-        "{failed:?}"
+    )
+    .await
+    .expect("the child never ran");
+    assert_eq!(answer.unwrap(), 2);
+    assert_eq!(failing.fired(), 1, "the parent's next run joins the child");
+
+    let reader = reader(&db).await;
+    for workflow in [&id, &child_id] {
+        let row = reader
+            .get_workflow(workflow)
+            .await
+            .expect("read failed")
+            .expect("the workflow exists");
+        assert_eq!(row.status, WorkflowStatus::Success, "{workflow}");
+        assert_eq!(row.recovery_attempts, 2, "{workflow}");
+    }
+
+    dbos.shutdown().await;
+}
+
+/// **A checkpoint's failure does not strand a child whose start is in flight.** The child's row
+/// lands, but the acknowledgement is lost, and before the start tries again another of the
+/// parent's calls fails in its checkpoint and stops the parent's body. The start still finishes,
+/// and runs the child, before the parent gives up the token it starts children by.
+#[tokio::test]
+async fn a_child_start_in_flight_when_the_parent_stops_still_runs_the_child() {
+    use dbos::__test_hooks::{on, points};
+    use dbos::sysdb::{BackendError, BackendErrorKind};
+    use std::sync::atomic::AtomicBool;
+
+    let db = test_database().await;
+    let dbos = DBOS::new(config("start-in-flight-app", &db));
+    let child = dbos
+        .register_workflow("child", |n: u32| async move { Ok::<u32, Error>(n + 1) })
+        .unwrap();
+    // Set once the child's row is in, when the parent's step may go on to fail.
+    let landed = Arc::new(AtomicBool::new(false));
+    let parent = {
+        let landed = Arc::clone(&landed);
+        dbos.register_workflow("parent", move |()| {
+            let (child, landed) = (child.clone(), Arc::clone(&landed));
+            async move {
+                let step = async {
+                    while !landed.load(Ordering::SeqCst) {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                    dbos::step("fails", || async { Ok::<_, Error>(()) }).await
+                };
+                let (started, stepped) = tokio::join!(child.start(1), step);
+                stepped?;
+                started?.result().await
+            }
+        })
+        .unwrap()
+    };
+    dbos.launch().await.expect("launch failed");
+
+    let id = format!("in-flight-parent-{}", uuid::Uuid::new_v4());
+    let child_id = format!("{id}-0");
+    let failure = |sqlstate: &str, kind| {
+        dbos::sysdb::Error::Backend(BackendError {
+            message: "injected".to_owned(),
+            sqlstate: Some(sqlstate.to_owned()),
+            kind,
+        })
+    };
+    let _lost = on(points::INIT_WORKFLOW_COMMIT, &child_id, {
+        let landed = Arc::clone(&landed);
+        move || {
+            let first = !landed.swap(true, Ordering::SeqCst);
+            async move {
+                if first {
+                    Err(failure("08006", BackendErrorKind::Connection))
+                } else {
+                    Ok(())
+                }
+            }
+        }
+    });
+    let failed = Arc::new(AtomicBool::new(false));
+    let _failing = on(points::STEP_CHECK, &id, {
+        let failed = Arc::clone(&failed);
+        move || {
+            let fails = landed.load(Ordering::SeqCst) && !failed.swap(true, Ordering::SeqCst);
+            async move {
+                if fails {
+                    Err(failure("57014", BackendErrorKind::Permanent))
+                } else {
+                    Ok(())
+                }
+            }
+        }
+    });
+
+    let options = RunOptions {
+        workflow_id: Some(&id),
+        ..RunOptions::default()
+    };
+    let answer = tokio::time::timeout(Duration::from_secs(60), parent.run_with((), options))
+        .await
+        .expect("the child never ran");
+    assert_eq!(answer.unwrap(), 2);
+    assert!(
+        failed.load(Ordering::SeqCst),
+        "the parent's step never failed"
     );
 
     let row = reader(&db)
@@ -3071,8 +3163,8 @@ async fn a_child_start_whose_commit_fails_leaves_the_parent_for_recovery() {
         .get_workflow(&id)
         .await
         .expect("read failed")
-        .expect("the parent exists");
-    assert_eq!(row.status, WorkflowStatus::Pending);
+        .expect("the workflow exists");
+    assert_eq!(row.recovery_attempts, 2, "the parent ran again");
 
     dbos.shutdown().await;
 }
@@ -3081,8 +3173,8 @@ async fn a_child_start_whose_commit_fails_leaves_the_parent_for_recovery() {
 /// The first attempt commits the child and the parent's record of it, and loses the
 /// acknowledgement; the retry then fails permanently in its own work. The parent's step already
 /// says the child started, so the failure is not recorded over it, nor reported as the parent's
-/// nondeterminism: it reaches the parent unrecorded, and the parent stays `PENDING` for a
-/// recovery that adopts the child.
+/// nondeterminism: it reaches the parent unrecorded, and the parent runs again and adopts the
+/// child.
 #[tokio::test]
 async fn a_retried_child_start_that_fails_after_its_commit_keeps_the_record() {
     use dbos::__test_hooks::{fail_once, on, points};
@@ -3132,38 +3224,23 @@ async fn a_retried_child_start_that_fails_after_its_commit_keeps_the_record() {
         }
     });
 
-    let failed = parent
-        .run_with(
+    let answer = tokio::time::timeout(
+        Duration::from_secs(60),
+        parent.run_with(
             (),
             RunOptions {
                 workflow_id: Some(&id),
                 ..RunOptions::default()
             },
-        )
-        .await
-        .unwrap_err();
+        ),
+    )
+    .await
+    .expect("the child never ran");
+    assert_eq!(answer.unwrap(), 2);
     assert_eq!(lost.fired(), 1);
     assert_eq!(failing.fired(), 2, "the start was retried once");
-    assert!(
-        matches!(
-            &failed,
-            Error::SystemDatabase(dbos::sysdb::Error::Unrecorded(inner))
-                if matches!(
-                    &**inner,
-                    dbos::sysdb::Error::Backend(BackendError { sqlstate, .. })
-                        if sqlstate.as_deref() == Some("57014")
-                )
-        ),
-        "{failed:?}"
-    );
 
     let reader = reader(&db).await;
-    let row = reader
-        .get_workflow(&id)
-        .await
-        .expect("read failed")
-        .expect("the parent exists");
-    assert_eq!(row.status, WorkflowStatus::Pending);
     let steps = reader
         .list_workflow_steps(&id, false, None, None, None)
         .await
@@ -3180,8 +3257,11 @@ async fn a_retried_child_start_that_fails_after_its_commit_keeps_the_record() {
         .collect();
     assert_eq!(
         recorded,
-        [(0, Some(child_id.as_str()), false)],
-        "the first attempt's record of the child stands"
+        [
+            (0, Some(child_id.as_str()), false),
+            (1, Some(child_id.as_str()), false)
+        ],
+        "the first attempt's record of the child stands, and the await follows it"
     );
 
     dbos.shutdown().await;
@@ -3268,12 +3348,11 @@ async fn an_await_whose_poll_fails_records_the_failure() {
     dbos.shutdown().await;
 }
 
-/// **A child that cannot record its outcome stays `PENDING`, and so does its parent.** The child's
-/// outcome write fails permanently and rolls back. The parent awaiting it in the same process gets
-/// the write's failure marked as unrecorded, records nothing at its await, and is left for a
-/// recovery that reads the child's outcome afresh.
+/// **A child that cannot record its outcome runs again, and its parent waits for it.** The child's
+/// outcome write fails permanently and rolls back. The parent awaiting it in the same process
+/// hears nothing of that, and gets the outcome the child's next run records.
 #[tokio::test]
-async fn a_child_that_cannot_record_its_outcome_leaves_its_parent_for_recovery() {
+async fn a_child_that_cannot_record_its_outcome_runs_again_while_its_parent_waits() {
     use dbos::__test_hooks::{fail_once, points};
     use dbos::sysdb::{BackendError, BackendErrorKind};
 
@@ -3302,50 +3381,35 @@ async fn a_child_that_cannot_record_its_outcome_leaves_its_parent_for_recovery()
         }),
     );
 
-    let failed = parent
-        .run_with(
+    let answer = tokio::time::timeout(
+        Duration::from_secs(60),
+        parent.run_with(
             (),
             RunOptions {
                 workflow_id: Some(&id),
                 ..RunOptions::default()
             },
-        )
-        .await
-        .unwrap_err();
-    assert_eq!(failing.fired(), 1);
-    assert!(
-        matches!(
-            &failed,
-            Error::SystemDatabase(dbos::sysdb::Error::Unrecorded(inner))
-                if matches!(
-                    &**inner,
-                    dbos::sysdb::Error::Backend(BackendError { sqlstate, .. })
-                        if sqlstate.as_deref() == Some("57014")
-                )
         ),
-        "{failed:?}"
+    )
+    .await
+    .expect("the child never ran again");
+    assert_eq!(answer.unwrap(), 2);
+    assert_eq!(
+        failing.fired(),
+        2,
+        "the child recorded its outcome on its second run"
     );
 
     let reader = reader(&db).await;
-    for (workflow, status) in [
-        (&id, WorkflowStatus::Pending),
-        (&child_id, WorkflowStatus::Pending),
-    ] {
+    for (workflow, attempts) in [(&id, 1), (&child_id, 2)] {
         let row = reader
             .get_workflow(workflow)
             .await
             .expect("read failed")
             .expect("the workflow exists");
-        assert_eq!(row.status, status, "{workflow}");
+        assert_eq!(row.status, WorkflowStatus::Success, "{workflow}");
+        assert_eq!(row.recovery_attempts, attempts, "{workflow}");
     }
-    let steps = reader
-        .list_workflow_steps(&id, true, None, None, None)
-        .await
-        .expect("read failed");
-    assert!(
-        steps.iter().all(|step| step.error.is_none()),
-        "nothing recorded the child's failed write at the await: {steps:?}"
-    );
 
     dbos.shutdown().await;
 }

@@ -7,12 +7,14 @@
 //! helper between them.
 
 use std::future::Future;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicI32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::task::Poll;
 
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
+use crate::error::{Error, Result};
 use crate::instance::Executor;
 use crate::serialization::PayloadEncoding;
 use crate::sysdb::types::Timestamp;
@@ -225,6 +227,8 @@ struct WorkflowState {
     /// hear so: the child would never exist, and nothing would record why. Waiting here is what
     /// makes a dropped start keep its promise to start the child.
     starts: Arc<Starts>,
+    /// The first checkpoint failure a durable call of this execution met. See [`Unrecorded`].
+    unrecorded: Arc<Unrecorded>,
 }
 
 impl WorkflowState {
@@ -240,6 +244,53 @@ impl WorkflowState {
         self.next_step_id
             .compare_exchange(step_id, step_id + 1, Ordering::Relaxed, Ordering::Relaxed)
             .is_ok()
+    }
+}
+
+/// The first failure of a durable call's checkpoint an execution met, if it has met one.
+///
+/// **It stops the workflow's body where it stands.** The call's answer is unknown, so code that
+/// saw the failure and carried on could take a branch its replay will not. The call never
+/// returns instead, and the execution drops the body, as it does at a deadline. See
+/// [`Ctx::scope_until_unrecorded`].
+#[derive(Debug, Default)]
+pub(crate) struct Unrecorded {
+    failure: OnceLock<crate::sysdb::Error>,
+    wake: Notify,
+}
+
+impl Unrecorded {
+    /// Polls a durable call, which stays pending for good once there has been a failure: its own,
+    /// or an earlier call's.
+    pub(crate) fn poll<T, E>(
+        &self,
+        call: impl FnOnce() -> Poll<Result<T, E>>,
+    ) -> Poll<Result<T, E>> {
+        // Before the poll as well, because a call that has failed must not be polled again.
+        if self.failure.get().is_some() {
+            return Poll::Pending;
+        }
+        let polled = call();
+        match &polled {
+            Poll::Ready(Err(Error::SystemDatabase(error @ crate::sysdb::Error::Unrecorded(_)))) => {
+                // A second failure changes nothing: the first already ended the execution.
+                let _ = self.failure.set(error.clone());
+                self.wake.notify_one();
+                Poll::Pending
+            }
+            _ => polled,
+        }
+    }
+
+    /// Waits for a failure, and returns it.
+    async fn wait_for_failure(&self) -> crate::sysdb::Error {
+        loop {
+            if let Some(error) = self.failure.get() {
+                return error.clone();
+            }
+            // Holds a wake-up sent before this is polled, and only one task ever waits.
+            self.wake.notified().await;
+        }
     }
 }
 
@@ -308,6 +359,7 @@ impl Ctx {
                 encoding,
                 next_step_id: AtomicI32::new(0),
                 starts: Arc::default(),
+                unrecorded: Arc::default(),
             }),
             step: None,
         }
@@ -395,6 +447,11 @@ impl Ctx {
         &self.workflow.starts
     }
 
+    /// What stops this execution when one of its checkpoints fails.
+    pub(crate) fn unrecorded(&self) -> &Unrecorded {
+        &self.workflow.unrecorded
+    }
+
     /// When this workflow must stop, if it has a deadline at all.
     pub(crate) fn deadline(&self) -> Option<Timestamp> {
         self.workflow.deadline
@@ -416,6 +473,27 @@ impl Ctx {
     /// discovered.
     pub(crate) async fn scope<F: Future>(ctx: Ctx, future: F) -> F::Output {
         CURRENT.scope(ctx, future).await
+    }
+
+    /// [`scope`](Self::scope), until one of `ctx`'s durable calls fails in its checkpoint: `future`
+    /// is then dropped, and the failure returned.
+    pub(crate) async fn scope_until_unrecorded<F: Future>(
+        ctx: Ctx,
+        future: F,
+    ) -> std::result::Result<F::Output, crate::sysdb::Error> {
+        let unrecorded = Arc::clone(&ctx.workflow.unrecorded);
+        // Biased so `future` is polled first, and a failure it meets is seen in the same poll. The
+        // check below is for a `future` that finishes in that poll all the same, as one that races
+        // the failed call against something else can.
+        let output = tokio::select! {
+            biased;
+            output = Self::scope(ctx, future) => output,
+            error = unrecorded.wait_for_failure() => return Err(error),
+        };
+        match unrecorded.failure.get() {
+            Some(error) => Err(error.clone()),
+            None => Ok(output),
+        }
     }
 
     /// The next step id in this workflow, zero-based and never reused.
@@ -702,6 +780,7 @@ mod tests {
             encoding: PayloadEncoding::Native,
             next_step_id: AtomicI32::new(0),
             starts: Arc::default(),
+            unrecorded: Arc::default(),
         }
     }
 

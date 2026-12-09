@@ -134,8 +134,12 @@ pub mod points {
 
     /// In `record_workflow_outcome`, **after** the outcome is written and **before** its
     /// transaction commits. Scope: the workflow id. Failing here rolls the outcome back, so the
-    /// workflow stays `PENDING`.
+    /// workflow stays `PENDING` until its execution sends it to run again.
     pub const WORKFLOW_OUTCOME: &str = "workflow_outcome";
+
+    /// In `reenqueue_for_rerun`, **before** the write. Scope: the workflow id. Failing here
+    /// leaves the workflow `PENDING` and its execution trying again.
+    pub const REENQUEUE_FOR_RERUN: &str = "reenqueue_for_rerun";
 
     /// In `check_step` and the step runners (`run_transactional_step`,
     /// `run_single_statement_step`), **after** the step check and **before** anything else runs.

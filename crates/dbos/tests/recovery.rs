@@ -10,15 +10,17 @@
 // `dbos::__rt`: a direct tokio call would panic there. `clippy.toml` lists what that rules out.
 #![deny(clippy::disallowed_methods, clippy::disallowed_types)]
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use dbos::__test_hooks::{fail_once, on, points};
 use dbos::sysdb::postgres::{PostgresSystemDatabase, Settings};
 use dbos::sysdb::types::{WorkflowRecord, WorkflowStatus};
-use dbos::sysdb::{INTERNAL_QUEUE, SystemDatabase};
+use dbos::sysdb::{BackendError, BackendErrorKind, INTERNAL_QUEUE, SystemDatabase};
 use dbos::{
-    Config, DBOS, EngineOnly, Error, QueueConflict, QueueOptions, QueueRequest, StartOptions,
+    Config, DBOS, EngineOnly, Error, QueueConflict, QueueOptions, QueueRequest, RunOptions,
+    StartOptions, WorkflowRef,
 };
 
 use dbos_test_support::{TestDatabase, raw_database, test_database};
@@ -1180,6 +1182,417 @@ async fn recover_workflows_fails_with_the_statements_error() {
     .expect("read failed");
     assert_eq!(status, "PENDING");
     assert_eq!(executor_id, "dead-executor");
+
+    dbos.shutdown().await;
+}
+
+/// A failure the database answers with `sqlstate`, which no retry of the statement clears.
+fn refusal(sqlstate: &str) -> dbos::sysdb::Error {
+    dbos::sysdb::Error::Backend(BackendError {
+        message: "injected".to_owned(),
+        sqlstate: Some(sqlstate.to_owned()),
+        kind: BackendErrorKind::Permanent,
+    })
+}
+
+/// A statement timeout, which running the workflow again may get past.
+fn statement_timeout() -> dbos::sysdb::Error {
+    refusal("57014")
+}
+
+/// An id no other test hooks: hooks are process-wide, and tests run side by side.
+fn unique(name: &str) -> String {
+    format!("{name}-{}", uuid::Uuid::new_v4())
+}
+
+/// Runs `workflow` under `id` and waits for its answer.
+async fn run_as(workflow: &WorkflowRef<(), u32>, id: &str) -> dbos::Result<u32> {
+    let options = RunOptions {
+        workflow_id: Some(id),
+        ..RunOptions::default()
+    };
+    dbos::__rt::timeout(DEADLINE, workflow.run_with((), options))
+        .await
+        .unwrap_or_else(|_| panic!("{id} never finished"))
+}
+
+/// A race between two steps, the first of which wins.
+async fn race() -> dbos::Result<()> {
+    dbos::select_step! {
+        won = dbos::step("winner", || async { Ok::<_, Error>(()) }) => won?,
+        lost = dbos::step("loser", || async {
+            std::future::pending::<()>().await;
+            Ok::<_, Error>(())
+        }) => lost?,
+    }
+}
+
+/// **A checkpoint's failure stops the body at the call that met it**, whatever kind of call that
+/// is and whatever the body would make of the failure, and the caller gets the next run's answer.
+#[dbos_test_support::test]
+async fn a_checkpoint_failure_stops_the_body_where_it_stands() {
+    let db = test_database().await;
+    let dbos = DBOS::new(config("stopped-body-app", &db));
+    let runs = Arc::new(AtomicU32::new(0));
+    // The bodies that went on from a failure.
+    let survivors = Arc::new(Mutex::new(Vec::<String>::new()));
+
+    let stopped = {
+        let (runs, survivors) = (Arc::clone(&runs), Arc::clone(&survivors));
+        dbos.register_workflow("stopped", move |kind: String| {
+            let (runs, survivors) = (Arc::clone(&runs), Arc::clone(&survivors));
+            async move {
+                runs.fetch_add(1, Ordering::SeqCst);
+                let call = async || -> dbos::Result<()> {
+                    match kind.as_str() {
+                        "race" | "race record" => race().await,
+                        "patch" => dbos::patch("call").await.map(|_| ()),
+                        "event" => dbos::set_event("call", &1).await,
+                        _ => dbos::step("call", || async { Ok(()) }).await,
+                    }
+                };
+                match kind.as_str() {
+                    // Never yields if a failed call answers at once.
+                    "loop" => while call().await.is_err() {},
+                    "panic" => call().await.unwrap(),
+                    _ => {
+                        if let Err(error) = call().await {
+                            survivors.lock().unwrap().push(format!("{kind}: {error}"));
+                        }
+                    }
+                }
+                Ok::<_, Error>(())
+            }
+        })
+        .unwrap()
+    };
+
+    // A body that also waits on something else, which ends only on its second run.
+    let waits = Arc::new(AtomicU32::new(0));
+    let waiting = {
+        let waits = Arc::clone(&waits);
+        dbos.register_workflow("waiting", move |()| {
+            let first = waits.fetch_add(1, Ordering::SeqCst) == 0;
+            async move {
+                let wait = async {
+                    if first {
+                        std::future::pending::<()>().await;
+                    }
+                };
+                let (called, ()) =
+                    tokio::join!(dbos::step("call", || async { Ok::<_, Error>(7) }), wait);
+                called
+            }
+        })
+        .unwrap()
+    };
+    dbos.launch().await.expect("launch failed");
+
+    let kinds = [
+        ("step", points::STEP_CHECK),
+        ("race", points::STEP_CHECK),
+        ("race record", points::STEP_COMMIT),
+        ("patch", points::STEP_COMMIT),
+        ("event", points::PRIMITIVE_RECORD),
+        ("loop", points::STEP_CHECK),
+        ("panic", points::STEP_CHECK),
+    ];
+    let mut started = Vec::new();
+    for (kind, point) in kinds {
+        let id = unique(kind);
+        // The winning branch's own record comes before the race's.
+        let fails_at = if kind == "race record" { 1 } else { 0 };
+        let fired = Arc::new(AtomicU32::new(0));
+        let failing = on(point, &id, move || {
+            let fails = fired.fetch_add(1, Ordering::SeqCst) == fails_at;
+            async move {
+                if fails {
+                    Err(statement_timeout())
+                } else {
+                    Ok(())
+                }
+            }
+        });
+        let handle = stopped
+            .start_with(
+                kind.to_owned(),
+                StartOptions {
+                    workflow_id: Some(&id),
+                    ..StartOptions::default()
+                },
+            )
+            .await
+            .expect("start failed");
+        started.push((kind, id, failing, handle));
+    }
+    let waiting_id = unique("waiting");
+    let failing_wait = fail_once(points::STEP_CHECK, &waiting_id, statement_timeout());
+    assert_eq!(run_as(&waiting, &waiting_id).await.unwrap(), 7);
+    assert!(failing_wait.fired() >= 1);
+    assert_eq!(waits.load(Ordering::SeqCst), 2);
+
+    let reader = reader(&db).await;
+    for (kind, id, failing, handle) in started {
+        dbos::__rt::timeout(DEADLINE, handle.result())
+            .await
+            .unwrap_or_else(|_| panic!("{kind} never finished"))
+            .unwrap_or_else(|error| panic!("{kind} failed: {error}"));
+        assert!(failing.fired() >= 1, "{kind}");
+        let row = reader
+            .get_workflow(&id)
+            .await
+            .expect("read failed")
+            .expect("the workflow exists");
+        assert_eq!(row.status, WorkflowStatus::Success, "{kind}");
+        assert_eq!(row.recovery_attempts, 2, "{kind}");
+    }
+    assert_eq!(runs.load(Ordering::SeqCst), 14, "two runs of each");
+    let survivors = std::mem::take(&mut *survivors.lock().unwrap());
+    assert!(survivors.is_empty(), "{survivors:?}");
+
+    dbos.shutdown().await;
+}
+
+/// **A workflow's deadline holds while it waits to run again**: it is cancelled, and whoever
+/// awaits it is told so.
+#[dbos_test_support::test]
+async fn a_workflow_waiting_to_run_again_still_times_out() {
+    let db = test_database().await;
+    let dbos = DBOS::new(config("timed-out-rerun-app", &db));
+    let workflow = one_step(&dbos, "one-step");
+    dbos.launch().await.expect("launch failed");
+
+    let id = unique("timed-out-rerun");
+    let _failing = fail_once(points::STEP_CHECK, &id, statement_timeout());
+    let handle = workflow
+        .start_with(
+            (),
+            StartOptions {
+                workflow_id: Some(&id),
+                timeout: dbos::Timeout::Explicit(Duration::from_secs(2)),
+                ..StartOptions::default()
+            },
+        )
+        .await
+        .expect("start failed");
+    // Held back past the deadline, so that nothing but the wait can time out.
+    let reader = reader(&db).await;
+    await_status(&reader, &id, WorkflowStatus::Delayed).await;
+    sqlx::query(
+        r#"UPDATE "dbos"."workflow_status" SET delay_until_epoch_ms = 9000000000000
+           WHERE workflow_uuid = $1 AND status = 'DELAYED'"#,
+    )
+    .bind(&id)
+    .execute(&db.pool().await)
+    .await
+    .expect("update failed");
+    let failed = dbos::__rt::timeout(DEADLINE, handle.result())
+        .await
+        .expect("the workflow never finished")
+        .unwrap_err();
+    assert!(
+        matches!(failed, Error::WorkflowCancelled { .. }),
+        "{failed:?}"
+    );
+    await_status(&reader, &id, WorkflowStatus::Cancelled).await;
+
+    dbos.shutdown().await;
+}
+
+/// Registers `name`: a workflow of one step, which answers with how often that step's body ran.
+fn one_step(dbos: &DBOS, name: &str) -> WorkflowRef<(), u32> {
+    let bodies = Arc::new(AtomicU32::new(0));
+    dbos.register_workflow(name, move |()| {
+        let bodies = Arc::clone(&bodies);
+        async move {
+            dbos::step("only", || {
+                let bodies = Arc::clone(&bodies);
+                async move { Ok::<_, Error>(bodies.fetch_add(1, Ordering::SeqCst) + 1) }
+            })
+            .await
+        }
+    })
+    .unwrap()
+}
+
+/// **A run that cannot give its workflow up tries until it can.** The database refuses the
+/// checkpoint and then the return to the queue, as a read-only one after a failover does.
+#[dbos_test_support::test]
+async fn a_rerun_the_database_refuses_is_tried_again() {
+    let db = test_database().await;
+    let dbos = DBOS::new(config("refused-rerun-app", &db));
+    let workflow = one_step(&dbos, "one-step");
+    dbos.launch().await.expect("launch failed");
+
+    let id = unique("refused-rerun");
+    let _failing = fail_once(points::STEP_CHECK, &id, refusal("25006"));
+    let refused = fail_once(points::REENQUEUE_FOR_RERUN, &id, refusal("25006"));
+
+    assert_eq!(run_as(&workflow, &id).await.unwrap(), 1);
+    assert_eq!(refused.fired(), 2, "refused once, then taken");
+
+    dbos.shutdown().await;
+}
+
+/// **A failure that every run would meet is not run again**: the database refuses the value being
+/// stored. The caller gets the failure, the step's body runs once, and the row stays `PENDING`
+/// and owned, for a recovery.
+#[dbos_test_support::test]
+async fn a_checkpoint_refused_for_its_value_is_not_run_again() {
+    let db = test_database().await;
+    let dbos = DBOS::new(config("refused-value-app", &db));
+    let workflow = one_step(&dbos, "one-step");
+    dbos.launch().await.expect("launch failed");
+
+    let reader = reader(&db).await;
+    for sqlstate in ["22021", "54000"] {
+        let id = unique("refused-value");
+        let _failing = fail_once(points::STEP_COMMIT, &id, refusal(sqlstate));
+        let untried = on(points::REENQUEUE_FOR_RERUN, &id, || async { Ok(()) });
+
+        let failed = run_as(&workflow, &id).await.unwrap_err();
+        assert!(failed.is_unrecorded(), "{sqlstate}: {failed}");
+        assert_eq!(untried.fired(), 0, "{sqlstate}");
+        let row = reader
+            .get_workflow(&id)
+            .await
+            .expect("read failed")
+            .expect("the workflow exists");
+        assert_eq!(row.status, WorkflowStatus::Pending, "{sqlstate}");
+        assert!(row.owner_xid.is_some(), "{sqlstate}");
+    }
+
+    dbos.shutdown().await;
+}
+
+/// **A workflow whose checkpoint never succeeds is parked in the end**, and whoever awaits it is
+/// told so. Its count is put at the limit rather than run up to it.
+#[dbos_test_support::test]
+async fn a_workflow_that_can_never_record_is_parked() {
+    let db = test_database().await;
+    let dbos = DBOS::new(config("never-records-app", &db));
+    let workflow = one_step(&dbos, "one-step");
+    dbos.launch().await.expect("launch failed");
+
+    let id = unique("never-records");
+    let _failing = on(points::STEP_CHECK, &id, || async {
+        Err(statement_timeout())
+    });
+    // At the limit, and due at once: the backoff for such a count is a minute.
+    let pool = db.pool().await;
+    let handle = workflow
+        .start_with(
+            (),
+            StartOptions {
+                workflow_id: Some(&id),
+                ..StartOptions::default()
+            },
+        )
+        .await
+        .expect("start failed");
+    let running = dbos::__rt::spawn(async move {
+        dbos::__rt::timeout(DEADLINE, handle.result())
+            .await
+            .expect("the workflow never finished")
+    });
+    let reader = reader(&db).await;
+    let mut parked = await_status(&reader, &id, WorkflowStatus::Delayed).await;
+    while !running.is_finished() {
+        sqlx::query(
+            r#"UPDATE "dbos"."workflow_status"
+               SET recovery_attempts = 101, delay_until_epoch_ms = 0
+               WHERE workflow_uuid = $1 AND status = 'DELAYED'"#,
+        )
+        .bind(&id)
+        .execute(&pool)
+        .await
+        .expect("update failed");
+        dbos::__rt::sleep(Duration::from_millis(100)).await;
+        parked = reader
+            .get_workflow(&id)
+            .await
+            .expect("read failed")
+            .expect("the workflow exists");
+    }
+    assert_eq!(parked.status, WorkflowStatus::MaxRecoveryAttemptsExceeded);
+    let failed = running.await.expect("the caller panicked").unwrap_err();
+    assert!(
+        matches!(failed, Error::MaxRecoveryAttemptsExceeded { .. }),
+        "{failed}"
+    );
+
+    dbos.shutdown().await;
+}
+
+/// **A queued workflow runs again from its own queue, and holds none of its concurrency while it
+/// waits to**: the other workflow on a queue of one runs meanwhile.
+#[dbos_test_support::test]
+async fn a_rerun_waits_on_its_own_queue_without_holding_its_slot() {
+    let db = test_database().await;
+    let dbos = DBOS::new(config("queued-rerun-app", &db));
+    let workflow = one_step(&dbos, "one-step");
+    dbos.launch().await.expect("launch failed");
+    dbos.register_queue(
+        "one-at-a-time",
+        QueueOptions {
+            concurrency: Some(1),
+            worker_concurrency: Some(1),
+            ..QueueOptions::default()
+        },
+        QueueConflict::AlwaysUpdate,
+    )
+    .await
+    .expect("registration failed");
+
+    let (id, other) = (unique("queued-rerun"), unique("other"));
+    let _failing = fail_once(points::STEP_CHECK, &id, statement_timeout());
+    let mut handles = Vec::new();
+    for id in [&id, &other] {
+        let handle = workflow
+            .start_with(
+                (),
+                StartOptions {
+                    workflow_id: Some(id),
+                    queue: Some(QueueRequest::new("one-at-a-time")),
+                    ..StartOptions::default()
+                },
+            )
+            .await
+            .expect("enqueue failed");
+        handles.push(handle);
+    }
+
+    let reader = reader(&db).await;
+    let waiting = await_status(&reader, &id, WorkflowStatus::Delayed).await;
+    assert_eq!(waiting.queue_name.as_deref(), Some("one-at-a-time"));
+    assert_eq!(waiting.owner_xid, None);
+    assert_eq!(waiting.started_at, None);
+    // Held back, so only a queue slot the waiting one gave up lets the other run.
+    let pool = db.pool().await;
+    sqlx::query(
+        r#"UPDATE "dbos"."workflow_status" SET delay_until_epoch_ms = 9000000000000
+           WHERE workflow_uuid = $1 AND status = 'DELAYED'"#,
+    )
+    .bind(&id)
+    .execute(&pool)
+    .await
+    .expect("update failed");
+    await_status(&reader, &other, WorkflowStatus::Success).await;
+    let waiting = await_status(&reader, &id, WorkflowStatus::Delayed).await;
+    assert_eq!(waiting.recovery_attempts, 1, "only its first run");
+
+    sqlx::query(
+        r#"UPDATE "dbos"."workflow_status" SET delay_until_epoch_ms = 0
+           WHERE workflow_uuid = $1"#,
+    )
+    .bind(&id)
+    .execute(&pool)
+    .await
+    .expect("update failed");
+    let finished = await_status(&reader, &id, WorkflowStatus::Success).await;
+    assert_eq!(finished.queue_name.as_deref(), Some("one-at-a-time"));
+    assert_eq!(finished.recovery_attempts, 2);
+    drop(handles);
 
     dbos.shutdown().await;
 }

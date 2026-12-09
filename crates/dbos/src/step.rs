@@ -887,13 +887,13 @@ mod tests {
         dbos.shutdown().await;
     }
 
-    /// **A step whose checkpoint cannot be written fails with the database's failure**, marked as
-    /// unrecorded. It is a signal, not an outcome: a replay reads the step's output, so a workflow
-    /// that returns it is left for recovery rather than ended with it.
+    /// **A step whose checkpoint cannot be written stops the workflow's body**, with the database's
+    /// failure marked as unrecorded. A replay reads the step's output, so code that saw the failure
+    /// could take a branch the replay will not.
     ///
     /// The failure is injected after the record's commit, as an ambiguous commit would arrive.
     #[tokio::test]
-    async fn a_step_whose_record_fails_returns_the_failure() {
+    async fn a_step_whose_record_fails_stops_the_body() {
         use crate::sysdb::{BackendError, BackendErrorKind};
         use crate::test_hooks::{fail_once, points};
 
@@ -910,7 +910,7 @@ mod tests {
             }),
         );
 
-        let failed = Ctx::scope(ctx(&dbos, &id), async {
+        let failed = Ctx::scope_until_unrecorded(ctx(&dbos, &id), async {
             step("charge", || async { Ok::<u32, crate::Error>(7) }).await
         })
         .await
@@ -919,7 +919,7 @@ mod tests {
         assert!(
             matches!(
                 &failed,
-                Error::SystemDatabase(crate::sysdb::Error::Unrecorded(inner))
+                crate::sysdb::Error::Unrecorded(inner)
                     if matches!(
                         &**inner,
                         crate::sysdb::Error::Backend(BackendError { sqlstate, .. })
@@ -928,18 +928,14 @@ mod tests {
             ),
             "{failed:?}"
         );
-        assert!(
-            failed.control().is_some(),
-            "a failure of the record leaves the workflow that returns it for recovery"
-        );
 
         dbos.shutdown().await;
     }
 
-    /// **A step whose check fails runs nothing** and fails with the check's failure, marked as
-    /// unrecorded, as one whose record fails does.
+    /// **A step whose check fails runs nothing** and stops the body with the check's failure, as one
+    /// whose record fails does.
     #[tokio::test]
-    async fn a_step_whose_check_fails_runs_nothing_and_returns_the_failure() {
+    async fn a_step_whose_check_fails_runs_nothing_and_stops_the_body() {
         use crate::sysdb::{BackendError, BackendErrorKind};
         use crate::test_hooks::{fail_once, points};
 
@@ -957,7 +953,7 @@ mod tests {
         );
         let ran = Arc::new(std::sync::atomic::AtomicU32::new(0));
 
-        let failed = Ctx::scope(ctx(&dbos, &id), {
+        let failed = Ctx::scope_until_unrecorded(ctx(&dbos, &id), {
             let ran = Arc::clone(&ran);
             async move {
                 step("charge", move || {
@@ -976,7 +972,7 @@ mod tests {
         assert!(
             matches!(
                 &failed,
-                Error::SystemDatabase(crate::sysdb::Error::Unrecorded(inner))
+                crate::sysdb::Error::Unrecorded(inner)
                     if matches!(
                         &**inner,
                         crate::sysdb::Error::Backend(BackendError { sqlstate, .. })
@@ -985,7 +981,6 @@ mod tests {
             ),
             "{failed:?}"
         );
-        assert!(failed.control().is_some());
         assert_eq!(ran.load(std::sync::atomic::Ordering::SeqCst), 0);
         assert!(steps(&dbos, &id).await.is_empty());
 

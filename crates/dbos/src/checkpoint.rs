@@ -488,7 +488,11 @@ impl<T, E> Future for PendingStep<'_, T, E> {
         {
             return Poll::Ready(Err(refused));
         }
-        this.running.as_mut().poll(cx)
+        let running = &mut this.running;
+        match this.placement.as_ref().and_then(StepPlacement::ctx) {
+            Some(ctx) => ctx.unrecorded().poll(|| running.as_mut().poll(cx)),
+            None => running.as_mut().poll(cx),
+        }
     }
 }
 
@@ -921,6 +925,14 @@ impl StepPlacement {
         match self {
             Self::Recorded { ctx, .. } | Self::InsideStep { ctx } => Some(ctx.executor()),
             Self::Outside => None,
+        }
+    }
+
+    /// The context of the workflow this call is a step of, or `None` where it records nothing.
+    pub(crate) fn ctx(&self) -> Option<&Ctx> {
+        match self {
+            Self::Recorded { ctx, .. } => Some(ctx),
+            Self::Outside | Self::InsideStep { .. } => None,
         }
     }
 

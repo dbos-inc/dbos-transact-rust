@@ -827,10 +827,10 @@ impl<E> Error<E> {
     /// Whether this is a failure of a durable call's checkpoint, which nothing recorded:
     /// [`sysdb::Error::Unrecorded`](crate::sysdb::Error::Unrecorded).
     ///
-    /// **Propagate it with `?` rather than handling it.** It is not the call's answer, which is
-    /// unknown: a replay may find one recorded, or run the call and get another. A workflow that
-    /// returns it is left for recovery, which replays it from what was recorded; one that catches
-    /// it and carries on may take a branch its replay will not.
+    /// **Only code awaiting a workflow sees one**, and only where running the workflow again would
+    /// meet the same failure: the workflow has not ended, and its row stays `PENDING`. Workflow
+    /// code never does, since the failure stops the workflow's body where it stands, normally to
+    /// run again from what it recorded.
     pub fn is_unrecorded(&self) -> bool {
         matches!(
             self,
@@ -1179,8 +1179,8 @@ mod tests {
 
     /// What a step records is the call's answer, so a workflow returning it has failed with it,
     /// as it has with code that no longer matches its history; a transient failure, a failure of
-    /// a checkpoint that nothing recorded, or a signal about the execution leaves the workflow for
-    /// recovery.
+    /// a checkpoint that nothing recorded, or a signal about the execution leaves the workflow
+    /// with no outcome.
     #[test]
     fn a_recorded_failure_is_an_outcome_and_an_unrecorded_one_a_signal() {
         let permanent = || {

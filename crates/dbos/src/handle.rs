@@ -328,8 +328,9 @@ where
         // start, such as on an input tag this build cannot read. That answer is the task's, not
         // the await's, and nothing records it. So the await reads the child's row itself, as a
         // replay does, and what that read finds is the await's answer, recorded below. A signal
-        // is left as it is: an interrupted task, or an outcome write that failed, leaves the
-        // parent for recovery. The row was created by this process, so a missing one was deleted.
+        // is left as it is: an interrupted task, or an outcome write that failed, says nothing of
+        // what the child's outcome will be. The row was created by this process, so a missing one
+        // was deleted.
         if !polled
             && matches!(&outcome, Err(Failure::Control(failure)) if failure.control().is_none())
             && let Transport::Database(db_conn) = &self.transport

@@ -1573,10 +1573,10 @@ impl PostgresSystemDatabase {
     /// - **Recorded** — the failure itself is returned, and a replay raises it again. One the
     ///   codec refuses is recorded as a stand-in, which is returned in its place: see
     ///   [`encode_step_error`]. If the codec refuses the stand-in too, nothing is recorded, and the
-    ///   refusal reaches the workflow as [`Error::Unrecorded`].
+    ///   refusal comes back as [`Error::Unrecorded`].
     /// - **The record fails** — that failure is returned instead, and the step stays unrecorded.
     ///   A connection loss or a conflict has `with_retry` run the step again from the check;
-    ///   anything else reaches the workflow as [`Error::Unrecorded`].
+    ///   anything else comes back as [`Error::Unrecorded`].
     /// - **The step is recorded already** — [`Error::StepNondeterminism`], exactly as when a
     ///   success finds it so.
     ///
@@ -5621,6 +5621,39 @@ impl SystemDatabase for PostgresSystemDatabase {
             .fetch_all(pool)
             .await?;
             Ok(moved)
+        })
+        .await
+    }
+
+    async fn reenqueue_for_rerun(
+        &self,
+        workflow_id: &str,
+        owner_xid: &str,
+        rerun_queue: &str,
+    ) -> Result<bool, Error> {
+        let workflow_table = &self.tables.workflow_status;
+        let (workflow_table, pool) = (workflow_table.as_str(), &self.pool);
+        with_retry(&self.retry, "reenqueue_for_rerun", move || async move {
+            test_hook!(crate::test_hooks::points::REENQUEUE_FOR_RERUN, workflow_id)?;
+            // The exponent is capped before the shift, which a large count would overflow.
+            let moved = sqlx::query(AssertSqlSafe(format!(
+                "UPDATE {workflow_table} \
+                 SET status = 'DELAYED', \
+                     delay_until_epoch_ms = {NOW_MS_SQL} + LEAST(60000, \
+                         1000 * (1::bigint << LEAST(COALESCE(recovery_attempts, 0), 6)::int)), \
+                     started_at_epoch_ms = NULL, \
+                     owner_xid = NULL, \
+                     updated_at = {NOW_MS_SQL}, \
+                     queue_name = COALESCE(NULLIF(queue_name, ''), $3) \
+                 WHERE workflow_uuid = $1 AND status = 'PENDING' AND owner_xid = $2"
+            )))
+            .bind(workflow_id)
+            .bind(owner_xid)
+            .bind(rerun_queue)
+            .execute(pool)
+            .await?
+            .rows_affected();
+            Ok(moved > 0)
         })
         .await
     }

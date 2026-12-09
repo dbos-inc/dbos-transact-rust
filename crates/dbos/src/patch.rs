@@ -218,7 +218,11 @@ impl<E> Future for Patching<E> {
                 }));
             }
         }
-        this.running.as_mut().poll(cx)
+        let running = &mut this.running;
+        match &this.built {
+            Some(built) => built.unrecorded().poll(|| running.as_mut().poll(cx)),
+            None => running.as_mut().poll(cx),
+        }
     }
 }
 

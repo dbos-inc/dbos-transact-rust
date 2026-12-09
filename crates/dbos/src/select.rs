@@ -235,10 +235,11 @@ pub async fn check_select<E: DurableError>(branches: &Branches<E>) -> Result<Rac
     let started_at = Timestamp::now();
 
     if let Some(executor) = placement.executor()
-        && let Some(recorded) = placement
-            .check(executor.db_connection(), step_names::SELECT_STEP)
-            .await
-            .map_err(Error::lift)?
+        && let Some(recorded) = checkpoint(
+            &placement,
+            placement.check(executor.db_connection(), step_names::SELECT_STEP),
+        )
+        .await?
     {
         let winner: usize = decode_tagged(
             recorded.output.as_deref(),
@@ -306,23 +307,39 @@ pub async fn record_select<E: DurableError>(recording: Recording, winner: usize)
         &executor.serializer().encoding(),
         "the branch that won a select",
     )?;
-    placement
-        .record(
+    checkpoint(
+        &placement,
+        placement.record(
             executor.db_connection(),
             step_names::SELECT_STEP,
             Outcome::Output(Some(&encoded)),
             started_at,
-        )
-        .await
-        .map_err(Error::lift)
+        ),
+    )
+    .await
+}
+
+/// Awaits a read or write of the race's own checkpoint, whose failure stops the workflow's body.
+async fn checkpoint<T, E>(
+    placement: &StepPlacement,
+    call: impl Future<Output = crate::Result<T>>,
+) -> Result<T, E> {
+    let mut call = std::pin::pin!(call);
+    let answer = match placement.ctx() {
+        Some(ctx) => {
+            std::future::poll_fn(|cx| ctx.unrecorded().poll(|| call.as_mut().poll(cx))).await
+        }
+        None => call.await,
+    };
+    answer.map_err(Error::lift)
 }
 
 /// Takes a control signal, or code that no longer matches the history, out of the winning
 /// branch's slot, if that is what it holds.
 ///
 /// **A control signal is not the race's decision.** A step that ends in a cancellation, an
-/// interruption, a transient database failure or a failure of its own checkpoint records nothing
-/// — [`step`](crate::step()) hands it back with the row untouched, so the workflow stays pending
+/// interruption or a transient database failure records nothing —
+/// [`step`](crate::step()) hands it back with the row untouched, so the workflow stays pending
 /// and is recovered — and the race it won has to do the same. Recording that branch as the
 /// winner would pin every recovery to a branch that never ran its body and never race the others
 /// again; and a control signal tends to arrive *fast*, one failed round trip ahead of any branch
@@ -939,10 +956,8 @@ mod tests {
     }
 
     /// **A branch whose checkpoint fails is not the race's decision.** The quick branch's record
-    /// lands, but its acknowledgement is lost to a permanent failure, so the step hands back a
-    /// failure that nothing recorded while a replay would read the step's output. The race records
-    /// no winner and runs no arm: the failure leaves it as a control signal, for recovery to run
-    /// the race again.
+    /// lands, but its acknowledgement is lost to a permanent failure, so nothing here knows what a
+    /// replay would read. It stops the body: the race records no winner and runs no arm.
     #[tokio::test]
     async fn a_branch_whose_checkpoint_fails_records_no_winner() {
         use crate::sysdb::{BackendError, BackendErrorKind};
@@ -961,7 +976,7 @@ mod tests {
         );
         let arm_ran = Arc::new(AtomicU32::new(0));
 
-        let answer: crate::Result<u32> = Ctx::scope(ctx(&dbos, &id), {
+        let stopped = Ctx::scope_until_unrecorded(ctx(&dbos, &id), {
             let arm_ran = Arc::clone(&arm_ran);
             async move {
                 crate::select_step! {
@@ -979,22 +994,17 @@ mod tests {
         .await;
 
         assert_eq!(failing.fired(), 1);
-        let failed = answer.unwrap_err();
         assert!(
             matches!(
-                &failed,
-                Error::SystemDatabase(crate::sysdb::Error::Unrecorded(inner))
+                &stopped,
+                Err(crate::sysdb::Error::Unrecorded(inner))
                     if matches!(
                         &**inner,
                         crate::sysdb::Error::Backend(BackendError { sqlstate, .. })
                             if sqlstate.as_deref() == Some("57014")
                     )
             ),
-            "{failed:?}"
-        );
-        assert!(
-            failed.control().is_some(),
-            "an unrecorded failure is a signal"
+            "{stopped:?}"
         );
         assert_eq!(arm_ran.load(Ordering::SeqCst), 0, "no arm ran");
         assert_eq!(

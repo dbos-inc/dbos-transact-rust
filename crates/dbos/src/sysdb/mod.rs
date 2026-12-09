@@ -500,6 +500,23 @@ pub trait SystemDatabase: Send + Sync {
         recovery_queue: &str,
     ) -> Result<Vec<String>, Error>;
 
+    /// Returns a workflow whose execution could not record a step or an outcome to a queue, to run
+    /// again after a backoff, and reports whether it moved.
+    ///
+    /// Only a row still `PENDING` and owned by `owner_xid`, the execution giving it up, moves: one
+    /// that has been cancelled, resumed or recovered since is another's to run. It moves to
+    /// `DELAYED` on its own queue, or on `rerun_queue` if it has none.
+    ///
+    /// The backoff is one second, doubled for each recovery attempt, up to a minute. A first run
+    /// counts as an attempt, so it is two seconds after that one. The dequeue counts each run
+    /// after it, so a workflow that can never record is parked in the end.
+    async fn reenqueue_for_rerun(
+        &self,
+        workflow_id: &str,
+        owner_xid: &str,
+        rerun_queue: &str,
+    ) -> Result<bool, Error>;
+
     /// Parks workflows that have been dispatched too often, as `MAX_RECOVERY_ATTEMPTS_EXCEEDED`,
     /// returning the ids that moved.
     ///

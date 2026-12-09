@@ -739,8 +739,10 @@ impl DBOS {
     /// can still call into it.
     ///
     /// A workflow that waits on a child it *enqueued* waits out the timeout: the child is not
-    /// dequeued here once shutdown has begun. So does a workflow that calls this itself, since it
-    /// is one of the workflows being waited for; it is then cancelled and stays `PENDING`.
+    /// dequeued here once shutdown has begun. So does one waiting to run again after a checkpoint
+    /// failed ([`sysdb::Error::Unrecorded`](crate::sysdb::Error::Unrecorded)). So does a workflow
+    /// that calls this itself, since it is one of the workflows being waited for; it is then
+    /// cancelled and stays `PENDING`.
     ///
     /// **Idempotent**: shutting down an instance that is not launched does nothing, and a second
     /// call made while the first is waiting returns once the first has finished.

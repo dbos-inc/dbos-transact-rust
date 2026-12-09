@@ -225,13 +225,20 @@ pub enum Error {
     ///
     /// The failure it carries would otherwise read as an answer, but the call's answer is unknown:
     /// a replay may find one recorded, or run the call and get another. So it is a signal, as a
-    /// connection loss is: a workflow that returns it is left for recovery rather than ended with
-    /// it, and a race never takes it as its winner. Only a failure that a step would otherwise
-    /// record is wrapped; any other is a signal already, and is left as it is.
+    /// connection loss is, and a race never takes it as its winner. Only a failure that a step
+    /// would otherwise record is wrapped; any other is a signal already, and is left as it is.
     ///
-    /// **Workflow code should propagate it with `?`, not catch it**: a workflow that catches it
-    /// and carries on may take a branch its replay will not. Test for it with
-    /// [`crate::Error::is_unrecorded`].
+    /// **It ends the execution that meets it, and the workflow's code never sees it**: code that
+    /// carried on from it could take a branch its replay will not. The call does not return, and
+    /// the workflow's body is dropped where it stands, as it is at a deadline. That cuts off any
+    /// other step it has in flight, which may repeat its side effects. The workflow goes
+    /// back to its queue as `DELAYED` and runs again from what it recorded, after a backoff
+    /// that doubles with its recovery attempts from two seconds to a minute, and whoever awaits it
+    /// gets what that run records. If the database refused the value being stored, every run would
+    /// meet the same failure, so the workflow stays `PENDING` for a recovery instead, and whoever
+    /// awaits it in the same process gets this error.
+    ///
+    /// Test for it with [`crate::Error::is_unrecorded`].
     Unrecorded(Box<Error>),
 }
 
@@ -394,10 +401,11 @@ impl Error {
     ///   writing or committing the record — whatever its kind. A failure this would otherwise
     ///   accept reaches the caller as [`Unrecorded`](Error::Unrecorded), which says so.
     ///
-    /// A workflow that returns a failure this accepts ends with it as its outcome. One that returns
-    /// a connection loss, a conflict, an unrecorded failure or a signal is left for recovery; one
-    /// that returns code that no longer matches its history ends `ERROR`. See
-    /// `crate::Error::control`.
+    /// A workflow that returns a failure this accepts ends with it as its outcome. One that meets an
+    /// unrecorded failure is stopped there, and runs again where
+    /// [`rerun_may_clear`](Error::rerun_may_clear). One that returns a connection loss, a conflict
+    /// or a signal is left for recovery; one that returns code that no longer matches its history
+    /// ends `ERROR`. See `crate::Error::control`.
     ///
     /// Exhaustive, so a new variant has to be placed on one side or the other.
     pub(crate) fn should_record(&self) -> bool {
@@ -421,6 +429,27 @@ impl Error {
             | Error::AlreadyRegistered { .. }
             | Error::NotRegistered { .. }
             | Error::RegisteredByAnother { .. } => true,
+        }
+    }
+
+    /// Whether running the workflow again may get past this failure of a checkpoint.
+    ///
+    /// A failure the database reported may: a statement timeout or a failover ends. Not one of
+    /// the value being stored, though (SQLSTATE class 22, such as a NUL in a step's name, or
+    /// class 54, past one of the database's limits): every run stores the same value, and runs the
+    /// step's body again only to be refused again. Nor one this layer found, such as a value its
+    /// codec cannot read.
+    #[cfg(any(feature = "engine", test))]
+    pub(crate) fn rerun_may_clear(&self) -> bool {
+        let Error::Unrecorded(error) = self else {
+            return false;
+        };
+        match &**error {
+            Error::Backend(backend) => !backend
+                .sqlstate
+                .as_deref()
+                .is_some_and(|code| code.starts_with("22") || code.starts_with("54")),
+            _ => false,
         }
     }
 
@@ -490,6 +519,29 @@ mod tests {
             sqlstate: None,
             kind,
         })
+    }
+
+    #[test]
+    fn a_rerun_may_clear_only_an_unrecorded_database_failure() {
+        let failure = |sqlstate: Option<&str>| {
+            Error::Backend(BackendError {
+                message: "boom".to_owned(),
+                sqlstate: sqlstate.map(str::to_owned),
+                kind: BackendErrorKind::Permanent,
+            })
+        };
+        let unrecorded = |error| Error::Unrecorded(Box::new(error));
+        for clears in [Some("57014"), Some("25006"), Some("42501"), None] {
+            assert!(unrecorded(failure(clears)).rerun_may_clear(), "{clears:?}");
+        }
+        for recurs in ["22021", "54000"] {
+            assert!(
+                !unrecorded(failure(Some(recurs))).rerun_may_clear(),
+                "{recurs}"
+            );
+        }
+        assert!(!failure(Some("57014")).rerun_may_clear(), "it was recorded");
+        assert!(!unrecorded(Error::Malformed("boom".to_owned())).rerun_may_clear());
     }
 
     #[test]

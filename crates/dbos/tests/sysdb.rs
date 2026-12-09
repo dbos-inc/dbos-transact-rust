@@ -524,6 +524,67 @@ async fn repeated_recoveries_through_the_queue_park_the_workflow() {
     assert_eq!(read.recovery_attempts, LIMIT + 2);
 }
 
+/// **Only the execution that owns a running workflow can send it back to run again**, after a
+/// backoff that doubles with its recovery attempts, from a second up to a minute.
+#[tokio::test]
+async fn a_rerun_moves_only_its_own_running_workflow_and_backs_off() {
+    let (sys, db) = sysdb().await;
+    let pool = db.pool().await;
+    for (id, attempts, seconds) in [
+        ("wf-first", 0, 1),
+        ("wf-third", 2, 4),
+        ("wf-sixth", 5, 32),
+        ("wf-seventh", 6, 60),
+        ("wf-last", 100, 60),
+    ] {
+        sys.init_workflow(&workflow(id), None, WorkflowIdReusePolicy::ReturnExisting)
+            .await
+            .unwrap();
+        sqlx::query(
+            r#"UPDATE "dbos"."workflow_status" SET recovery_attempts = $2
+               WHERE workflow_uuid = $1"#,
+        )
+        .bind(id)
+        .bind(i64::from(attempts))
+        .execute(&pool)
+        .await
+        .unwrap();
+        let owner = owner_token(&sys, id).await;
+
+        assert!(
+            !sys.reenqueue_for_rerun(id, "another", INTERNAL_QUEUE)
+                .await
+                .unwrap(),
+            "another execution's workflow moved"
+        );
+        assert!(
+            sys.reenqueue_for_rerun(id, &owner, INTERNAL_QUEUE)
+                .await
+                .unwrap()
+        );
+        let row = sys.get_workflow(id).await.unwrap().unwrap();
+        assert_eq!(row.status, WorkflowStatus::Delayed);
+        assert_eq!(row.queue_name.as_deref(), Some(INTERNAL_QUEUE));
+        assert_eq!(row.owner_xid, None);
+        let backoff: i64 = sqlx::query_scalar(
+            r#"SELECT delay_until_epoch_ms - updated_at FROM "dbos"."workflow_status"
+               WHERE workflow_uuid = $1"#,
+        )
+        .bind(id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert_eq!(backoff, seconds * 1000, "{id}");
+
+        assert!(
+            !sys.reenqueue_for_rerun(id, &owner, INTERNAL_QUEUE)
+                .await
+                .unwrap(),
+            "a workflow that is not running moved"
+        );
+    }
+}
+
 /// **A start runs a workflow only if it created the row**, by this call or by an earlier attempt
 /// of it. Any other start joins, whatever has become of the row: one whose owner a cancel or a
 /// timeout cleared is still not a new caller's to run again.

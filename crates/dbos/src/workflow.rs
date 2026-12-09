@@ -1534,10 +1534,14 @@ pub(crate) async fn create<R, E>(
     let for_another_app = app_name
         .as_deref()
         .is_some_and(|name| name != executor.app_name());
+    // Chosen here rather than by the insert, so a start whose commit was lost can still name the
+    // row it may have made.
+    let creator_xid = uuid::Uuid::new_v4().to_string();
     let new = NewWorkflow {
         name: Some(key.name()),
         class_name: key.class_name(),
         config_name: key.config_name(),
+        creator_xid: Some(&creator_xid),
         input: input.as_deref(),
         serialization: Some(encoding.name()),
         executor_id: Some(executor.executor_id()),
@@ -1595,7 +1599,18 @@ pub(crate) async fn create<R, E>(
         Ok(Submitted::Created(initialized)) => initialized,
         // Returned as it is. A refusal of the start is already recorded at the parent's step, so a
         // replay gets it too.
-        Err(error) => return Err(error),
+        Err(error) => {
+            // **The child may exist all the same**, if it was the acknowledgement of its commit
+            // that failed. The parent runs again and joins it, so it goes to a queue to be run:
+            // this start has not spawned it, and no other would. A no-op if there is no such row.
+            if let Error::SystemDatabase(unrecorded) = &error
+                && unrecorded.rerun_may_clear()
+                && enqueue.is_none()
+            {
+                send_to_queue(executor, &workflow_id, &creator_xid).await;
+            }
+            return Err(error);
+        }
         // **The start records the workflow that was joined**, not the id this call derived,
         // so a replay of this position resolves to the same workflow instead of trying to
         // start a child that was never created.
@@ -2067,8 +2082,9 @@ impl Parent<'_> {
 ///
 /// `slot` is carried, never read: a dequeued workflow holds its place in its queue's local running
 /// tally for as long as this task lives, so the release happens on a return, a panic, or shutdown
-/// aborting it, without anything having to watch for the end. The one earlier release is an
-/// execution another one has overtaken, which [`adopt_superseded`] gives up before it waits. Every
+/// aborting it, without anything having to watch for the end. An execution left waiting on the
+/// workflow's row gives it up earlier: one another execution has overtaken ([`adopt_superseded`]),
+/// one past its deadline ([`time_out`]), or one whose workflow will run again ([`rerun`]). Every
 /// other submitter passes `None`.
 ///
 /// `owner_xid` is the token the execution owns the workflow by: the creator token of a direct
@@ -2166,10 +2182,7 @@ impl Deadline {
 /// makes it survive a crash: a workflow recovered with two minutes left waits two minutes, not the
 /// whole timeout again. A deadline already in the past yields a zero wait, which is the correct
 /// reading of a workflow recovered after its expiry.
-async fn run_until_deadline<F>(expires: Option<Instant>, body: F) -> Ended
-where
-    F: Future<Output = std::result::Result<EncodedOutput, Failure>>,
-{
+async fn run_until_deadline<F: Future>(expires: Option<Instant>, body: F) -> Ended<F::Output> {
     let Some(expires) = expires else {
         return Ended::Body(body.await);
     };
@@ -2184,9 +2197,9 @@ where
 }
 
 /// How an execution ended, and so whether its caller has anything left to record.
-enum Ended {
-    /// The body ran to a conclusion. That conclusion is this execution's outcome and is written.
-    Body(std::result::Result<EncodedOutput, Failure>),
+enum Ended<T> {
+    /// The body ended before the deadline, with this.
+    Body(T),
     /// The local timer fired and the body was dropped. What is left is to record the timeout.
     DeadlinePassed,
 }
@@ -2263,9 +2276,10 @@ async fn execute(
     // Kept for the outcome write, which only lands while this execution still owns the workflow.
     let owner_xid = ctx.owner_xid().to_owned();
     let starts = ctx.starts().clone();
+    let body_starts = Arc::clone(&starts);
     let outcome = match run_until_deadline(
         expires,
-        Ctx::scope(ctx, async move {
+        Ctx::scope_until_unrecorded(ctx, async move {
             let outcome = async {
                 let encoded = workflow(input, encoding.clone()).await?;
                 Ok(EncodedOutput { encoded, encoding })
@@ -2277,13 +2291,20 @@ async fn execute(
             // the body began. Inside the deadline, so a start that stalls past it cannot hold the
             // workflow open: the run times out as any other would, and a start refused after
             // that is refused for a cancelled parent.
-            starts.drained().await;
+            body_starts.drained().await;
             outcome
         }),
     )
     .await
     {
-        Ended::Body(outcome) => outcome,
+        Ended::Body(Ok(outcome)) => outcome,
+        // After every start the body began, since the rerun gives up the owner token they write
+        // under. One refused for that, having already made its child, would leave the child with
+        // nothing to run it and the next run waiting on it.
+        Ended::Body(Err(error)) => {
+            starts.drained().await;
+            return rerun(executor, workflow_id, &owner_xid, error, slot).await;
+        }
         Ended::DeadlinePassed => return time_out(executor, workflow_id, &owner_xid, slot).await,
     };
 
@@ -2341,17 +2362,20 @@ async fn execute(
                 .record_workflow_outcome(workflow_id, Outcome::Error(&recorded.encoded), &owner_xid)
                 .await
         }
-    }
-    .map_err(|error| {
-        tracing::warn!(
-            error = %error,
-            "could not record the workflow's outcome: the row stays PENDING"
-        );
-        // Not this workflow's outcome, since none was written. A parent awaiting it in the same
-        // process gets the failure too, unrecorded at its await and marked as such, so the parent
-        // is left for recovery as this workflow is, and its replay reads the outcome afresh.
-        Failure::Control(Error::from_sysdb(error))
-    })?;
+    };
+    let write = match write {
+        Ok(write) => write,
+        Err(error @ crate::sysdb::Error::Unrecorded(_)) => {
+            return rerun(executor, workflow_id, &owner_xid, error, slot).await;
+        }
+        Err(error) => {
+            tracing::warn!(
+                error = %error,
+                "could not record the workflow's outcome: the row stays PENDING"
+            );
+            return Err(Failure::Control(Error::from_sysdb(error)));
+        }
+    };
 
     match write {
         OutcomeWrite::Recorded => {
@@ -2371,6 +2395,66 @@ async fn execute(
             );
             adopt_superseded(executor, workflow_id, slot).await
         }
+    }
+}
+
+/// How long an execution waits before it tries again to give its workflow up to be run again.
+const RERUN_INITIAL_BACKOFF: Duration = Duration::from_secs(1);
+/// Ceiling that wait doubles up to.
+const RERUN_MAX_BACKOFF: Duration = Duration::from_secs(60);
+
+/// Sends a workflow back to its queue to run again, after a checkpoint of this execution failed
+/// with `error`, and returns the outcome the next run records.
+///
+/// Through the queue rather than in place, because the dequeue is what counts a run and parks a
+/// workflow that has had too many.
+///
+/// A failure that running again cannot clear is returned as it is, and the row stays `PENDING`.
+/// A parent awaiting the workflow in this process gets it too, and ends the same way.
+///
+/// The queue slot goes first, as in [`adopt_superseded`]: the body is done.
+async fn rerun(
+    executor: &Executor,
+    workflow_id: &str,
+    owner_xid: &str,
+    error: crate::sysdb::Error,
+    slot: Option<crate::dequeue::Slot>,
+) -> std::result::Result<EncodedOutput, Failure> {
+    if !error.rerun_may_clear() {
+        tracing::warn!(
+            %error,
+            "a checkpoint failed in a way that running the workflow again cannot clear: the row \
+             stays PENDING"
+        );
+        return Err(Failure::Control(Error::SystemDatabase(error)));
+    }
+    tracing::warn!(%error, "a checkpoint failed; the workflow will run again from its queue");
+    drop(slot);
+
+    send_to_queue(executor, workflow_id, owner_xid).await;
+    executor.db_connection().adopt(workflow_id, true).await
+}
+
+/// Sends the `PENDING` workflow held by `owner_xid` to its queue, to be run again after a backoff.
+/// Does nothing if `owner_xid` no longer holds it.
+///
+/// **Tries until the database takes it**, since what refused a checkpoint, such as a read-only
+/// database after a failover, can refuse this too, and nothing else would run the workflow before
+/// this process restarts. Shutdown aborts the wait, and leaves the row `PENDING`.
+async fn send_to_queue(executor: &Executor, workflow_id: &str, owner_xid: &str) {
+    let mut backoff = RERUN_INITIAL_BACKOFF;
+    while let Err(error) = executor
+        .sysdb()
+        .reenqueue_for_rerun(workflow_id, owner_xid, crate::sysdb::INTERNAL_QUEUE)
+        .await
+    {
+        tracing::warn!(
+            %error,
+            retry_in_secs = backoff.as_secs_f64(),
+            "could not send the workflow back to its queue; trying again"
+        );
+        crate::rt::sleep(backoff).await;
+        backoff = (backoff * 2).min(RERUN_MAX_BACKOFF);
     }
 }
 
