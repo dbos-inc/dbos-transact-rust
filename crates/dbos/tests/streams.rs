@@ -694,13 +694,15 @@ async fn a_workflows_timed_out_read_replays_as_a_timeout() {
     // The value a live read would now find at once.
     reader
         .write_stream(
-            "wf-silent",
-            99,
+            dbos_test_support::step_caller(
+                "wf-silent",
+                99,
+                &owner_token(&reader, "wf-silent").await,
+            ),
             "out",
             "\"late\"",
             Some("rust_serde"),
             WrittenBy::Step,
-            &owner_token(&reader, "wf-silent").await,
         )
         .await
         .expect("write failed");

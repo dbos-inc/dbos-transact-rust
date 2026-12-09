@@ -82,22 +82,30 @@ pub mod points {
     /// In `set_event`, inside the write's transaction, after the owner check and the replay check
     /// and **before** the write. Scope: the publishing workflow's id.
     ///
-    /// `set_event` records no failure of its own, so a failure here that is not transient comes
-    /// back unrecorded.
+    /// Failing here fails the write's own work, so a failure that is neither transient nor a
+    /// signal is recorded at the write's step and comes back as it is.
     pub const SET_EVENT: &str = "set_event";
 
     /// In `recv`, at each look for a waiting message, **before** the read. Scope: the receiving
     /// workflow's id.
     ///
-    /// `recv` records no failure of its own, so a failure here that is not transient comes back
-    /// unrecorded.
+    /// Failing here fails the receive's own work, so a failure that is neither transient nor a
+    /// signal is recorded at the receive's step and comes back as it is.
     pub const RECV_POLL: &str = "recv_poll";
+
+    /// In `recv`, inside the take's transaction, **after** the message is marked consumed and
+    /// before the step is recorded. Scope: the receiving workflow's id.
+    ///
+    /// Failing here fails the receive's own work and rolls the consume back, so a failure that is
+    /// neither transient nor a signal is recorded at the receive's step and comes back as it is.
+    pub const RECV_TAKE: &str = "recv_take";
 
     /// In `get_event`, at each look for the event, **before** the read. Scope: the id of the
     /// workflow whose event is read.
     ///
-    /// `get_event` records no failure of its own, so from a workflow a failure here that is not
-    /// transient comes back unrecorded; outside one it comes back as it is.
+    /// Failing here fails the read's own work, so from a workflow a failure that is neither
+    /// transient nor a signal is recorded at the read's step and comes back as it is; outside one
+    /// nothing is recorded, and it comes back as it is too.
     pub const GET_EVENT_POLL: &str = "get_event_poll";
 
     /// In `enqueue_workflows`, inside the batch's transaction, **after** it has inserted its rows
@@ -116,6 +124,13 @@ pub mod points {
     /// Failing here loses the acknowledgement of a recorded step: the retry records the same step
     /// again and must find it identical rather than call it nondeterminism.
     pub const STEP_COMMIT: &str = "step_commit";
+
+    /// In `set_event`, the receive's take, `get_event`'s record and a workflow-level
+    /// `write_stream` or `close_stream`, **after** the primitive's work and **before** its step
+    /// record and commit. Scope: the calling workflow's id. Failing here stands in for the
+    /// checkpoint around the work failing: the transaction rolls back and the failure comes back
+    /// as `Error::Unrecorded` rather than being recorded as the primitive's answer.
+    pub const PRIMITIVE_RECORD: &str = "primitive_record";
 
     /// In `record_workflow_outcome`, **after** the outcome is written and **before** its
     /// transaction commits. Scope: the workflow id. Failing here rolls the outcome back, so the
@@ -137,8 +152,10 @@ pub mod points {
     /// id awaited. Failing here stands in for the poll failing.
     pub const AWAIT_FIRST_WORKFLOW: &str = "await_first_workflow";
 
-    /// In `write_stream`, inside its transaction, **after** the owner check and **before** the
-    /// write. Scope: the writing workflow's id. Failing here rolls the write back.
+    /// In `write_stream`, inside its transaction, **after** the owner check and the replay check
+    /// and **before** the write. Scope: the writing workflow's id. Failing here rolls the write
+    /// back; from the workflow body, a failure that is neither transient nor a signal is recorded
+    /// at the write's step.
     pub const WRITE_STREAM: &str = "write_stream";
 
     /// In `await_workflow_result`, **before** each poll of the awaited workflow's row. Scope: the

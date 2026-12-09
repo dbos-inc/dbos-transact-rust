@@ -3398,6 +3398,22 @@ fn qualified_step_columns(alias: &str) -> String {
         .join(", ")
 }
 
+/// A blocking read's replay of its own step: the failure it recorded, or else what it found, under
+/// the format it was found in.
+fn replayed_read(
+    step: StepRecord,
+    caller: StepCaller<'_>,
+    step_name: &str,
+) -> Result<Option<EncodedValue>, Error> {
+    match PostgresSystemDatabase::replayed_error(&step, caller, step_name) {
+        Some(recorded) => Err(recorded),
+        None => Ok(step.output.map(|value| EncodedValue {
+            value,
+            serialization: step.serialization,
+        })),
+    }
+}
+
 fn step_from_row(row: &sqlx::postgres::PgRow, workflow_id: &str) -> Result<StepRecord, Error> {
     Ok(StepRecord {
         workflow_id: workflow_id.to_owned(),
@@ -3919,6 +3935,68 @@ impl PostgresSystemDatabase {
         )
         .await?;
         Ok(stand_in)
+    }
+
+    /// What a recorded call returns for `failed`, the failure that ended its last attempt: the
+    /// tail a durable primitive's failure goes through.
+    ///
+    /// - **A failure of the call's own work is its answer**, recorded at `caller`'s step so a
+    ///   replay returns it too, when [`should_record`](Error::should_record) accepts it. The
+    ///   transaction that met it rolled back, so the record goes in on its own, and the error
+    ///   comes back, or the stand-in recorded in its place. A failure to record it comes back
+    ///   instead, as [`Error::Unrecorded`].
+    /// - **A failure of the checkpoint around the work** — the owner check, the replay check, the
+    ///   step record, the commit — has nothing recorded for it, and comes back as
+    ///   [`Error::Unrecorded`] when it would otherwise read as the answer.
+    /// - **A transient failure or a signal** comes back as it is, either way.
+    ///
+    /// `in_work` says which side of that line the failure fell on: the call sets it while its work
+    /// runs, and clears it before and after. `started_at` is when the call began.
+    async fn answer_failure(
+        &self,
+        caller: StepCaller<'_>,
+        step_name: &str,
+        failed: Error,
+        in_work: bool,
+        started_at: Timestamp,
+    ) -> Error {
+        if !in_work {
+            return failed.unrecorded();
+        }
+        if !failed.should_record() {
+            return failed;
+        }
+        // Read once, outside the retry inside the record, so a retried write carries the same
+        // completion time and is recognised as this call's own.
+        let timing = StepTiming {
+            started_at,
+            completed_at: Timestamp::now(),
+        };
+        match self
+            .record_step_error(caller, step_name, &failed, ErrorRecord::Plain, timing)
+            .await
+        {
+            Ok(stand_in) => {
+                tracing::debug!(
+                    workflow_id = caller.workflow_id,
+                    step_id = caller.step_id,
+                    step_name,
+                    error = %failed,
+                    "the call failed; the replay returns the same error"
+                );
+                stand_in.unwrap_or(failed)
+            }
+            Err(record_error) => record_error.unrecorded(),
+        }
+    }
+
+    /// The error a replay of `caller`'s step returns, if the step recorded one: the error, or the
+    /// failure to read it, which every replay meets the same way and so is the answer too.
+    fn replayed_error(step: &StepRecord, caller: StepCaller<'_>, step_name: &str) -> Option<Error> {
+        step.error.as_deref().map(|recorded| {
+            decode_step_value::<Error>(step, recorded, caller, step_name, "an error")
+                .unwrap_or_else(|unreadable| unreadable)
+        })
     }
 
     /// Whether the row `init_workflow` met is a child `caller`'s parent started at a step it no
@@ -6077,95 +6155,89 @@ impl SystemDatabase for PostgresSystemDatabase {
 
     async fn recv(
         &self,
-        workflow_id: &str,
-        step_id: i32,
+        caller: StepCaller<'_>,
         timeout_step_id: i32,
         topic: Option<&str>,
         timeout: Duration,
-        owner_xid: &str,
     ) -> Result<Option<EncodedValue>, Error> {
-        // **Nothing records a failure of this call**, of its work or of its checkpoint, so every
-        // failure that would otherwise read as its answer comes back as [`Error::Unrecorded`], a
-        // signal: a select must not take it as a branch's answer, nor a workflow end with it, when
-        // a replay runs the call again.
-        //
-        // **Except a recorded deadline this build cannot read**, which is the call's answer as any
-        // step's unreadable record is, so a workflow that returns it ends `ERROR`. The deadline's
-        // own checkpoint failures come back from it marked already, so any other failure it
-        // returns is that answer, and the body flags it where the deadline is read.
-        let deadline_answered = AtomicBool::new(false);
-        self.recv_unmarked(
-            workflow_id,
-            step_id,
-            timeout_step_id,
-            topic,
-            timeout,
-            owner_xid,
-            &deadline_answered,
-        )
-        .await
-        .map_err(|error| {
-            if deadline_answered.load(Ordering::Relaxed) {
-                error
-            } else {
-                error.unrecorded()
-            }
-        })
+        // When the receive began, for the record of a failure; a step it records itself is
+        // stamped on the database's clock, as the body describes.
+        let started_at = Timestamp::now();
+        let in_work = AtomicBool::new(false);
+        match self
+            .recv_attempts(caller, timeout_step_id, topic, timeout, &in_work)
+            .await
+        {
+            Ok(answer) => answer,
+            Err(failed) => Err(self
+                .answer_failure(
+                    caller,
+                    step_names::RECV,
+                    failed,
+                    in_work.load(Ordering::Relaxed),
+                    started_at,
+                )
+                .await),
+        }
     }
 
     async fn write_stream(
         &self,
-        workflow_id: &str,
-        step_id: i32,
+        caller: StepCaller<'_>,
         key: &str,
         value: &str,
         serialization: Option<&str>,
         written_by: WrittenBy,
-        owner_xid: &str,
     ) -> Result<(), Error> {
-        // **Nothing records a failure of a workflow-level write**, of its work or of its
-        // checkpoint, so every failure that would otherwise read as its answer comes back as
-        // [`Error::Unrecorded`], a signal: a select must not take it as a branch's answer, nor a
-        // workflow end with it, when a replay writes again. A write inside a step is that step's
-        // work, and its failure is the step's to record.
-        let checkpointed = written_by == WrittenBy::Workflow;
-        self.write_stream_unmarked(
-            workflow_id,
-            step_id,
-            key,
-            value,
-            serialization,
-            written_by,
-            owner_xid,
-        )
-        .await
-        .map_err(|error| {
-            if checkpointed {
-                error.unrecorded()
-            } else {
-                error
-            }
-        })
+        // Derived, not passed: a close is recorded as a close whichever entry point reached it.
+        // The label is part of the match, so a user value that encodes to the same text is not.
+        let step_name = if is_stream_closed(value, serialization) {
+            step_names::CLOSE_STREAM
+        } else {
+            step_names::WRITE_STREAM
+        };
+        // Fixed before the retry, as every step token is.
+        let timing = StepTiming {
+            started_at: Timestamp::now(),
+            completed_at: Timestamp::now(),
+        };
+        let in_work = AtomicBool::new(false);
+        match self
+            .write_stream_attempts(
+                caller,
+                step_name,
+                key,
+                value,
+                serialization,
+                written_by,
+                timing,
+                &in_work,
+            )
+            .await
+        {
+            Ok(answer) => answer,
+            // A write inside a step is that step's work, and its failure is the step's to record.
+            Err(failed) if written_by == WrittenBy::Step => Err(failed),
+            Err(failed) => Err(self
+                .answer_failure(
+                    caller,
+                    step_name,
+                    failed,
+                    in_work.load(Ordering::Relaxed),
+                    timing.started_at,
+                )
+                .await),
+        }
     }
 
     async fn close_stream(
         &self,
-        workflow_id: &str,
-        step_id: i32,
+        caller: StepCaller<'_>,
         key: &str,
         written_by: WrittenBy,
-        owner_xid: &str,
     ) -> Result<(), Error> {
-        self.write_stream(
-            workflow_id,
-            step_id,
-            key,
-            STREAM_CLOSED,
-            Some(PORTABLE_JSON),
-            written_by,
-            owner_xid,
-        )
-        .await
+        self.write_stream(caller, key, STREAM_CLOSED, Some(PORTABLE_JSON), written_by)
+            .await
     }
 
     #[cfg(test)]
@@ -6410,20 +6482,33 @@ impl SystemDatabase for PostgresSystemDatabase {
 
     async fn set_event(
         &self,
-        workflow_id: &str,
-        step_id: i32,
+        caller: StepCaller<'_>,
         key: &str,
         value: &str,
         serialization: Option<&str>,
-        owner_xid: &str,
     ) -> Result<(), Error> {
-        // **Nothing records a failure of this call**, of its work or of its checkpoint, so every
-        // failure that would otherwise read as its answer comes back as [`Error::Unrecorded`], a
-        // signal: a select must not take it as a branch's answer, nor a workflow end with it, when
-        // a replay runs the call again.
-        self.set_event_unmarked(workflow_id, step_id, key, value, serialization, owner_xid)
+        // Fixed before the retry, like every other step token: a second attempt is recording the
+        // same step, and a fresh clock reading would look like a step recorded twice.
+        let timing = StepTiming {
+            started_at: Timestamp::now(),
+            completed_at: Timestamp::now(),
+        };
+        let in_work = AtomicBool::new(false);
+        match self
+            .set_event_attempts(caller, key, value, serialization, timing, &in_work)
             .await
-            .map_err(Error::unrecorded)
+        {
+            Ok(answer) => answer,
+            Err(failed) => Err(self
+                .answer_failure(
+                    caller,
+                    step_names::SET_EVENT,
+                    failed,
+                    in_work.load(Ordering::Relaxed),
+                    timing.started_at,
+                )
+                .await),
+        }
     }
 
     async fn get_event(
@@ -6433,27 +6518,30 @@ impl SystemDatabase for PostgresSystemDatabase {
         timeout: Duration,
         caller: Option<GetEventCaller<'_>>,
     ) -> Result<Option<EncodedValue>, Error> {
-        // **Nothing records a failure of this call**, of its work or of its checkpoint, so from a
-        // workflow every failure that would otherwise read as its answer comes back as
-        // [`Error::Unrecorded`], a signal: a select must not take it as a branch's answer, nor a
-        // workflow end with it, when a replay runs the call again. Outside one nothing is
-        // checkpointed, and a failure is the caller's answer as it is.
-        //
-        // **Except a recorded deadline this build cannot read**, which is the call's answer as any
-        // step's unreadable record is, so a workflow that returns it ends `ERROR`. The deadline's
-        // own checkpoint failures come back from it marked already, so any other failure it
-        // returns is that answer, and the body flags it where the deadline is read.
-        let checkpointed = caller.is_some();
-        let deadline_answered = AtomicBool::new(false);
-        self.get_event_unmarked(workflow_id, key, timeout, caller, &deadline_answered)
+        // When the read began, for the record of a failure; a step it records itself is stamped
+        // on the database's clock, as the body describes.
+        let started_at = Timestamp::now();
+        let in_work = AtomicBool::new(false);
+        match self
+            .get_event_attempts(workflow_id, key, timeout, caller, &in_work)
             .await
-            .map_err(|error| {
-                if checkpointed && !deadline_answered.load(Ordering::Relaxed) {
-                    error.unrecorded()
-                } else {
-                    error
-                }
-            })
+        {
+            Ok(answer) => answer,
+            Err(failed) => match caller {
+                Some(caller) => Err(self
+                    .answer_failure(
+                        caller.step_caller(),
+                        step_names::GET_EVENT,
+                        failed,
+                        in_work.load(Ordering::Relaxed),
+                        started_at,
+                    )
+                    .await),
+                // Outside a workflow nothing is checkpointed, and a failure is the caller's
+                // answer as it is.
+                None => Err(failed),
+            },
+        }
     }
 
     async fn get_all_notifications(
@@ -8894,48 +8982,48 @@ impl SystemDatabase for PostgresSystemDatabase {
 }
 
 impl PostgresSystemDatabase {
-    /// [`set_event`](SystemDatabase::set_event), before its failures are marked: see there.
-    async fn set_event_unmarked(
+    /// [`set_event`](SystemDatabase::set_event)'s attempts: `Ok` is the call's answer, the write's
+    /// or a replay's, and `Err` the failure that ended the last attempt, with `in_work` saying
+    /// whether it fell in the write's own work.
+    async fn set_event_attempts(
         &self,
-        workflow_id: &str,
-        step_id: i32,
+        caller: StepCaller<'_>,
         key: &str,
         value: &str,
         serialization: Option<&str>,
-        owner_xid: &str,
-    ) -> Result<(), Error> {
+        timing: StepTiming,
+        in_work: &AtomicBool,
+    ) -> Result<Result<(), Error>, Error> {
+        let StepCaller {
+            workflow_id,
+            step_id,
+            ..
+        } = caller;
         let events = &self.tables.workflow_events;
         let history = &self.tables.workflow_events_history;
         let (events, history, pool) = (events.as_str(), history.as_str(), &self.pool);
-        // Fixed before the retry, like every other step token: a second attempt is recording the
-        // same step, and a fresh clock reading would look like a step recorded twice.
-        let timing = StepTiming {
-            started_at: Timestamp::now(),
-            completed_at: Timestamp::now(),
-        };
 
         with_retry(&self.retry, "set_event", move || async move {
+            in_work.store(false, Ordering::Relaxed);
             let mut tx = pool.begin().await?;
-            self.check_owner_on(
-                &mut tx,
-                WorkflowOwner {
-                    workflow_id,
-                    owner_xid,
-                },
-            )
-            .await?;
+            self.check_owner_on(&mut tx, caller.owner()).await?;
 
-            // A replay that already published this key must not publish it again — and must not
-            // be told it failed either.
-            if self
+            // A replay that already published this key must not publish it again. A recorded
+            // failure is returned again; anything else recorded is the write having happened.
+            if let Some(step) = self
                 .check_step_on(&mut tx, workflow_id, step_id, step_names::SET_EVENT)
                 .await?
-                .is_some()
             {
                 tracing::debug!(workflow_id, step_id, key, "replaying set_event");
-                return Ok(());
+                return Ok(
+                    match Self::replayed_error(&step, caller, step_names::SET_EVENT) {
+                        Some(recorded) => Err(recorded),
+                        None => Ok(()),
+                    },
+                );
             }
             tracing::debug!(workflow_id, step_id, key, "running set_event");
+            in_work.store(true, Ordering::Relaxed);
             test_hook!(crate::test_hooks::points::SET_EVENT, workflow_id)?;
 
             // The current value, which is what a reader sees.
@@ -8967,6 +9055,8 @@ impl PostgresSystemDatabase {
             .execute(&mut *tx)
             .await?;
 
+            in_work.store(false, Ordering::Relaxed);
+            test_hook!(crate::test_hooks::points::PRIMITIVE_RECORD, workflow_id)?;
             self.record_step_on(
                 &mut tx,
                 workflow_id,
@@ -8983,23 +9073,29 @@ impl PostgresSystemDatabase {
             // Committed, so a reader woken by this finds the row. No trigger does this (migration
             // 44 removes it), so the writer must — and after the commit, not inside it.
             self.notifier.signal(EVENTS_CHANNEL, workflow_id, key);
-            Ok(())
+            Ok(Ok(()))
         })
         .await
     }
 
-    /// [`recv`](SystemDatabase::recv), before its failures are marked: see there.
-    #[allow(clippy::too_many_arguments)]
-    async fn recv_unmarked(
+    /// [`recv`](SystemDatabase::recv)'s attempts: `Ok` is the call's answer — a message, the
+    /// absence of one, a replay's, or a recorded deadline this build cannot read — and `Err` the
+    /// failure that ended the last attempt, with `in_work` saying whether it fell in the receive's
+    /// own work.
+    async fn recv_attempts(
         &self,
-        workflow_id: &str,
-        step_id: i32,
+        caller: StepCaller<'_>,
         timeout_step_id: i32,
         topic: Option<&str>,
         timeout: Duration,
-        owner_xid: &str,
-        deadline_answered: &AtomicBool,
-    ) -> Result<Option<EncodedValue>, Error> {
+        in_work: &AtomicBool,
+    ) -> Result<Result<Option<EncodedValue>, Error>, Error> {
+        let StepCaller {
+            workflow_id,
+            step_id,
+            owner_xid,
+            ..
+        } = caller;
         let notifications_table = self.tables.notifications.as_str();
         let (pool, polling) = (&self.pool, &self.polling);
         // What `send_messages` stored. The default topic is a sentinel rather than SQL `NULL`,
@@ -9053,7 +9149,7 @@ impl PostgresSystemDatabase {
 
         // A replay returns the message the first run took and does not take another. Including the
         // `None` a timeout produced — taking a message on replay would deliver, to one workflow,
-        // two messages it only ever recorded one of.
+        // two messages it only ever recorded one of — and a failure it recorded.
         if let Some(step) = self
             .check_step(workflow_id, step_id, step_names::RECV)
             .await?
@@ -9064,10 +9160,7 @@ impl PostgresSystemDatabase {
                 topic = stored_topic,
                 "replaying recv"
             );
-            return Ok(step.output.map(|value| EncodedValue {
-                value,
-                serialization: step.serialization,
-            }));
+            return Ok(replayed_read(step, caller, step_names::RECV));
         }
 
         // Before the first look: registering after looking would miss a message that landed in
@@ -9086,8 +9179,8 @@ impl PostgresSystemDatabase {
         let deadline = if timeout.is_zero() {
             None
         } else {
-            Some(
-                self.checkpoint_sleep(
+            match self
+                .checkpoint_sleep(
                     workflow_id,
                     timeout_step_id,
                     timeout,
@@ -9095,10 +9188,14 @@ impl PostgresSystemDatabase {
                     owner_xid,
                 )
                 .await
-                .inspect_err(|error| {
-                    deadline_answered.store(error.should_record(), Ordering::Relaxed);
-                })?,
-            )
+            {
+                Ok(deadline) => Some(deadline),
+                // The deadline's own checkpoint failures come back from it marked already, so any
+                // other failure is a recorded deadline this build cannot read: the receive's
+                // answer, as any step's unreadable record is.
+                Err(unreadable) if unreadable.should_record() => return Ok(Err(unreadable)),
+                Err(failed) => return Err(failed),
+            }
         };
         // On the monotonic clock from here on: the deadline is an instant on the database's clock,
         // and this host's wall clock need not agree with it. With no deadline, the time is already
@@ -9112,7 +9209,7 @@ impl PostgresSystemDatabase {
         enum Take {
             /// The step's answer, recorded: the message this take consumed, what was already
             /// recorded at this step when the take began, or `None` once the deadline has passed.
-            Answered(Option<EncodedValue>),
+            Answered(Result<Option<EncodedValue>, Error>),
             /// Nothing to consume and time still left. Nothing was recorded, so the wait goes on.
             Missed,
         }
@@ -9130,6 +9227,8 @@ impl PostgresSystemDatabase {
         // records nothing and the loop goes on, still subscribed; an empty result is recorded only
         // by a take at or past the deadline.
         loop {
+            // The look is the receive's own work, and so is the take's consume below.
+            in_work.store(true, Ordering::Relaxed);
             let has_message = with_retry(&self.retry, "recv", move || async move {
                 // Inside the retried region and dropped before the wait, so neither a backoff nor a
                 // parked receiver holds a permit. See the `polling` field.
@@ -9146,6 +9245,7 @@ impl PostgresSystemDatabase {
                     .is_some())
             })
             .await?;
+            in_work.store(false, Ordering::Relaxed);
 
             // Past the deadline and exactly on it are the same answer — no time left — and
             // `saturating_duration_since` reports both as zero. Leaving the zero case to the wait
@@ -9173,18 +9273,11 @@ impl PostgresSystemDatabase {
                 // policy replays as a conflict, so it comes back round and sees the winner's
                 // commit as a PostgreSQL loser would.
                 let take = with_retry(&self.retry, "recv", move || async move {
+                    in_work.store(false, Ordering::Relaxed);
                     let mut tx = pool.begin().await?;
                     // First, so a refusal rolls the consume back with it: the message stays for the
                     // workflow's new owner.
-                    let clock = self
-                        .check_owner_on(
-                            &mut tx,
-                            WorkflowOwner {
-                                workflow_id,
-                                owner_xid,
-                            },
-                        )
-                        .await?;
+                    let clock = self.check_owner_on(&mut tx, caller.owner()).await?;
                     // On the deadline's reading where there is one, and otherwise on this check's,
                     // so a zero timeout's step is stamped on the database's clock too. Read per
                     // attempt: the step check below shares this transaction, so an attempt that
@@ -9207,12 +9300,14 @@ impl PostgresSystemDatabase {
                     {
                         tx.commit().await?;
                         tracing::debug!(workflow_id, step_id = step_id, "replaying recv");
-                        return Ok(Take::Answered(step.output.map(|value| EncodedValue {
-                            value,
-                            serialization: step.serialization,
-                        })));
+                        return Ok(Take::Answered(replayed_read(
+                            step,
+                            caller,
+                            step_names::RECV,
+                        )));
                     }
 
+                    in_work.store(true, Ordering::Relaxed);
                     let row = sqlx::query(AssertSqlSafe(consume.clone()))
                         .bind(workflow_id)
                         .bind(stored_topic)
@@ -9226,6 +9321,9 @@ impl PostgresSystemDatabase {
                         }),
                         None => None,
                     };
+                    test_hook!(crate::test_hooks::points::RECV_TAKE, workflow_id)?;
+                    in_work.store(false, Ordering::Relaxed);
+                    test_hook!(crate::test_hooks::points::PRIMITIVE_RECORD, workflow_id)?;
 
                     // Nothing to consume: the message the probe saw went to a take that ran
                     // first. Before the deadline that is no answer, so nothing is recorded and the
@@ -9276,7 +9374,7 @@ impl PostgresSystemDatabase {
                         received = message.is_some(),
                         "recv finished"
                     );
-                    Ok(Take::Answered(message))
+                    Ok(Take::Answered(Ok(message)))
                 })
                 .await?;
                 if let Take::Answered(answer) = take {
@@ -9297,15 +9395,18 @@ impl PostgresSystemDatabase {
         }
     }
 
-    /// [`get_event`](SystemDatabase::get_event), before its failures are marked: see there.
-    async fn get_event_unmarked(
+    /// [`get_event`](SystemDatabase::get_event)'s attempts: `Ok` is the call's answer — a value,
+    /// the absence of one, a replay's, or a recorded deadline this build cannot read — and `Err`
+    /// the failure that ended the last attempt, with `in_work` saying whether it fell in the read's
+    /// own work.
+    async fn get_event_attempts(
         &self,
         workflow_id: &str,
         key: &str,
         timeout: Duration,
         caller: Option<GetEventCaller<'_>>,
-        deadline_answered: &AtomicBool,
-    ) -> Result<Option<EncodedValue>, Error> {
+        in_work: &AtomicBool,
+    ) -> Result<Result<Option<EncodedValue>, Error>, Error> {
         let events_table = self.tables.workflow_events.as_str();
         let (pool, polling) = (&self.pool, &self.polling);
         // One statement, and the pass that finds a row is the one that answers the call. A miss
@@ -9318,7 +9419,8 @@ impl PostgresSystemDatabase {
 
         // A replay returns what the first run saw and does not wait again. Including the `None` a
         // timeout produced: that is a result, and re-running the wait would let a value that
-        // arrived late change a decision the workflow has already taken.
+        // arrived late change a decision the workflow has already taken. So is a failure it
+        // recorded.
         if let Some(caller) = caller
             && let Some(step) = self
                 .check_step(caller.workflow_id, caller.step_id, step_names::GET_EVENT)
@@ -9330,10 +9432,11 @@ impl PostgresSystemDatabase {
                 key,
                 "replaying get_event"
             );
-            return Ok(step.output.map(|value| EncodedValue {
-                value,
-                serialization: step.serialization,
-            }));
+            return Ok(replayed_read(
+                step,
+                caller.step_caller(),
+                step_names::GET_EVENT,
+            ));
         }
 
         // **Before the first look, never after.** A caller that looked first and registered second
@@ -9354,7 +9457,7 @@ impl PostgresSystemDatabase {
         // an earlier run recorded there is never read.
         let (until, clock) = match caller {
             Some(caller) if !timeout.is_zero() => {
-                let deadline = self
+                let deadline = match self
                     .checkpoint_sleep(
                         caller.workflow_id,
                         caller.timeout_step_id,
@@ -9363,9 +9466,14 @@ impl PostgresSystemDatabase {
                         caller.owner_xid,
                     )
                     .await
-                    .inspect_err(|error| {
-                        deadline_answered.store(error.should_record(), Ordering::Relaxed);
-                    })?;
+                {
+                    Ok(deadline) => deadline,
+                    // The deadline's own checkpoint failures come back from it marked already, so
+                    // any other failure is a recorded deadline this build cannot read: the read's
+                    // answer, as any step's unreadable record is.
+                    Err(unreadable) if unreadable.should_record() => return Ok(Err(unreadable)),
+                    Err(failed) => return Err(failed),
+                };
                 (Some(deadline.arrives()), Some(deadline.clock))
             }
             // Outside a workflow nothing is recorded, so the timeout is this process's alone. One
@@ -9381,6 +9489,8 @@ impl PostgresSystemDatabase {
         // Look, wait a bounded interval, look again. **This loop is what delivers** — a wakeup only
         // ever shortens the interval, so the wait is correct with nothing pushing at all, which is
         // every SDK's CockroachDB configuration and this crate's CI.
+        // The looks are the read's own work.
+        in_work.store(true, Ordering::Relaxed);
         let found = loop {
             let row = with_retry(&self.retry, "get_event", move || async move {
                 // Inside the retried region, so a look that is backing off is not holding a permit
@@ -9427,6 +9537,7 @@ impl PostgresSystemDatabase {
             )
             .await;
         };
+        in_work.store(false, Ordering::Relaxed);
         // Nothing below waits, and the registration is only worth its map entry while something
         // does.
         drop(subscription);
@@ -9441,7 +9552,7 @@ impl PostgresSystemDatabase {
                 found = found.is_some(),
                 "get_event finished"
             );
-            return Ok(found);
+            return Ok(Ok(found));
         };
 
         let found = found.as_ref();
@@ -9485,10 +9596,11 @@ impl PostgresSystemDatabase {
                     key,
                     "replaying get_event"
                 );
-                return Ok(step.output.map(|value| EncodedValue {
-                    value,
-                    serialization: step.serialization,
-                }));
+                return Ok(replayed_read(
+                    step,
+                    caller.step_caller(),
+                    step_names::GET_EVENT,
+                ));
             }
 
             // The event's own encoded value under the event's own format, not a wrapper around the
@@ -9496,6 +9608,10 @@ impl PostgresSystemDatabase {
             // reads the row, this crate included; other SDKs on the same database record the
             // step in this shape too. A timeout records a NULL output, the shared spelling of
             // "there was nothing".
+            test_hook!(
+                crate::test_hooks::points::PRIMITIVE_RECORD,
+                caller.workflow_id
+            )?;
             self.record_step_on(
                 &mut tx,
                 caller.workflow_id,
@@ -9515,36 +9631,31 @@ impl PostgresSystemDatabase {
                 found = found.is_some(),
                 "get_event finished"
             );
-            Ok(found.cloned())
+            Ok(Ok(found.cloned()))
         })
         .await
     }
 
-    /// [`write_stream`](SystemDatabase::write_stream), before its failures are marked: see there.
+    /// [`write_stream`](SystemDatabase::write_stream)'s attempts: `Ok` is the call's answer, the
+    /// write's or a replay's, and `Err` the failure that ended the last attempt, with `in_work`
+    /// saying whether it fell in the write's own work.
     #[allow(clippy::too_many_arguments)]
-    async fn write_stream_unmarked(
+    async fn write_stream_attempts(
         &self,
-        workflow_id: &str,
-        step_id: i32,
+        caller: StepCaller<'_>,
+        step_name: &'static str,
         key: &str,
         value: &str,
         serialization: Option<&str>,
         written_by: WrittenBy,
-        owner_xid: &str,
-    ) -> Result<(), Error> {
-        // Derived, not passed: a close is recorded as a close whichever entry point reached it.
-        // The label is part of the match, so a user value that encodes to the same text is not.
-        let step_name = if is_stream_closed(value, serialization) {
-            step_names::CLOSE_STREAM
-        } else {
-            step_names::WRITE_STREAM
-        };
-        // Fixed before the retry, as every step token is.
-        let timing = StepTiming {
-            started_at: Timestamp::now(),
-            completed_at: Timestamp::now(),
-        };
-
+        timing: StepTiming,
+        in_work: &AtomicBool,
+    ) -> Result<Result<(), Error>, Error> {
+        let StepCaller {
+            workflow_id,
+            step_id,
+            ..
+        } = caller;
         let streams_table = self.tables.streams.as_str();
         let pool = &self.pool;
 
@@ -9561,31 +9672,30 @@ impl PostgresSystemDatabase {
 
         with_retry(&self.retry, "write_stream", move || async move {
             for attempt in 0..STREAM_OFFSET_ATTEMPTS {
+                in_work.store(false, Ordering::Relaxed);
                 let mut tx = pool.begin().await?;
                 // A write made inside a step is checked as one made by the workflow is: either
                 // way the execution writing it must still own the workflow.
-                self.check_owner_on(
-                    &mut tx,
-                    WorkflowOwner {
-                        workflow_id,
-                        owner_xid,
-                    },
-                )
-                .await?;
-                test_hook!(crate::test_hooks::points::WRITE_STREAM, workflow_id)?;
+                self.check_owner_on(&mut tx, caller.owner()).await?;
 
                 // A replay must not append a second entry. Only a workflow-level write records a
-                // step to find: one made inside a step is replayed by its step being replayed.
+                // step to find: one made inside a step is replayed by its step being replayed. A
+                // recorded failure is returned again; anything else recorded is the write having
+                // happened.
                 if written_by == WrittenBy::Workflow
-                    && self
+                    && let Some(step) = self
                         .check_step_on(&mut tx, workflow_id, step_id, step_name)
                         .await?
-                        .is_some()
                 {
                     tracing::debug!(workflow_id, step_id, key, "replaying stream write");
-                    return Ok(());
+                    return Ok(match Self::replayed_error(&step, caller, step_name) {
+                        Some(recorded) => Err(recorded),
+                        None => Ok(()),
+                    });
                 }
 
+                in_work.store(true, Ordering::Relaxed);
+                test_hook!(crate::test_hooks::points::WRITE_STREAM, workflow_id)?;
                 match sqlx::query(AssertSqlSafe(insert.clone()))
                     .bind(workflow_id)
                     .bind(step_id)
@@ -9614,6 +9724,8 @@ impl PostgresSystemDatabase {
                     Err(e) => return Err(e.into()),
                 }
 
+                in_work.store(false, Ordering::Relaxed);
+                test_hook!(crate::test_hooks::points::PRIMITIVE_RECORD, workflow_id)?;
                 if written_by == WrittenBy::Workflow {
                     self.record_step_on(
                         &mut tx,
@@ -9634,7 +9746,7 @@ impl PostgresSystemDatabase {
                 // this (migration 43 removes it), so the writer must. The replay above returns
                 // before here on purpose: it wrote nothing, so there is nothing new to look at.
                 self.notifier.signal(STREAMS_CHANNEL, workflow_id, key);
-                return Ok(());
+                return Ok(Ok(()));
             }
 
             Err(Error::Backend(BackendError {
@@ -9756,11 +9868,8 @@ impl PostgresSystemDatabase {
                 // way, so a workflow that returns it ends `ERROR`, as with any step's unreadable
                 // record. Out here it would meet the tail below as a failure outside the send's
                 // work, and be returned as unrecorded.
-                return Ok(match step.error.as_deref() {
-                    Some(recorded) => Err(decode_step_value::<Error>(
-                        &step, recorded, caller, step_name, "an error",
-                    )
-                    .unwrap_or_else(|unreadable| unreadable)),
+                return Ok(match Self::replayed_error(&step, caller, step_name) {
+                    Some(recorded) => Err(recorded),
                     None => Ok(()),
                 });
             }
@@ -9891,35 +10000,19 @@ impl PostgresSystemDatabase {
 
         // **A failure of the send's own work is the send's answer**, recorded at the caller's step
         // so a replay gets it too: a destination that does not exist, or any other failure that is
-        // neither transient nor a signal. The transaction that met it rolled back, so the record
-        // goes in on its own.
+        // neither transient nor a signal.
         let Some(caller) = caller else {
             return Err(failed);
         };
-        // A failure of the caller's checkpoint around the send, which nothing recorded.
-        if !in_work.load(Ordering::Relaxed) {
-            return Err(failed.unrecorded());
-        }
-        if !failed.should_record() {
-            return Err(failed);
-        }
-        // Read once, outside the retry inside the record, so a retried write carries the same
-        // completion time and is recognised as this call's own.
-        let timing = StepTiming {
-            started_at: timing.started_at,
-            completed_at: Timestamp::now(),
-        };
-        let stand_in = self
-            .record_step_error(caller, step_name, &failed, ErrorRecord::Plain, timing)
-            .await
-            .map_err(Error::unrecorded)?;
-        tracing::debug!(
-            workflow_id = caller.workflow_id,
-            step_id = caller.step_id,
-            error = %failed,
-            "the send failed; the replay returns the same error"
-        );
-        Err(stand_in.unwrap_or(failed))
+        Err(self
+            .answer_failure(
+                caller,
+                step_name,
+                failed,
+                in_work.load(Ordering::Relaxed),
+                timing.started_at,
+            )
+            .await)
     }
 }
 
@@ -11018,6 +11111,7 @@ mod tests {
                     workflow_id: "wf-caller",
                     step_id: 1,
                     timeout_step_id: 0,
+                    codec: &UnitCodec,
                     owner_xid: crate::context::TEST_OWNER,
                 }),
             )
@@ -11027,12 +11121,13 @@ mod tests {
 
         let received = sys
             .recv(
-                "wf-caller",
-                2,
+                StepCaller {
+                    step_id: 2,
+                    ..unit_caller().unwrap()
+                },
                 0,
                 None,
                 std::time::Duration::from_secs(1),
-                crate::context::TEST_OWNER,
             )
             .await
             .unwrap_err();

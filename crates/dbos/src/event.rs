@@ -34,7 +34,7 @@ use crate::db_connection::DbConnection;
 use crate::error::{DurableError, Error, Result};
 use crate::serialization::SerializationFormat;
 use crate::serialization::{PayloadEncoding, decode_tagged, encode};
-use crate::sysdb::types::{GetEventCaller, step_names};
+use crate::sysdb::types::{GetEventCaller, StepCaller, step_names};
 
 /// Publishes a key/value on the current workflow, for anyone to read.
 ///
@@ -103,12 +103,15 @@ where
             executor
                 .sysdb()
                 .set_event(
-                    workflow_id,
-                    step_id,
+                    StepCaller {
+                        workflow_id,
+                        step_id,
+                        codec: executor.serializer(),
+                        owner_xid,
+                    },
                     key,
                     &encoded,
                     Some(encoding.name()),
-                    owner_xid,
                 )
                 .await
                 .map_err(Error::from_sysdb)?;
@@ -325,6 +328,7 @@ where
                         workflow_id: caller.workflow_id,
                         step_id: caller.step_id,
                         timeout_step_id,
+                        codec: executor.serializer(),
                         owner_xid: caller.owner_xid,
                     });
             executor

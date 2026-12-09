@@ -120,11 +120,12 @@ use types::{
 /// forks, rewinds, schedule changes, a debounce — take a [`StepCaller`], whose
 /// [`StepCodec`](types::StepCodec) encodes that result, so this layer chooses no encoding even for
 /// its own values; the rest take `caller: Option<(&str, i32)>`.
-/// [`get_event`](SystemDatabase::get_event)
-/// takes a [`GetEventCaller`] instead — the same thing plus the step its deadline is recorded
-/// under — because there the caller is optional and a wrapped `Option` is what reads. It is named
-/// for its one method rather than for blocking in general: `recv` blocks too and takes plain
-/// parameters, because its caller is required and its two step ids are not optional together.
+/// The durable primitives that record their failures take one too: an event write, a receive and
+/// a stream write. [`get_event`](SystemDatabase::get_event) takes a [`GetEventCaller`] instead —
+/// the same thing plus the step its deadline is recorded under — because there the caller is
+/// optional and a wrapped `Option` is what reads. It is named for its one method rather than for
+/// blocking in general: `recv` blocks too, and takes a [`StepCaller`] and its deadline's step
+/// beside it, because its caller is required.
 #[async_trait]
 pub trait SystemDatabase: Send + Sync {
     /// Records a workflow, or finds the row already under that id.
@@ -909,21 +910,17 @@ pub trait SystemDatabase: Send + Sync {
     /// message is delivered exactly once, marked `consumed` rather than deleted so that what a
     /// workflow was sent stays visible to export and audit.
     ///
-    /// **The caller is not optional, unlike [`get_event`](Self::get_event)'s** — which is why the
-    /// three parts are plain parameters here and a [`GetEventCaller`] there. A receive requires a
-    /// workflow, and the workflow receiving *is* the workflow calling, so `workflow_id` is the
-    /// destination and the step owner at once. A client outside a workflow has
+    /// **The caller is not optional, unlike [`get_event`](Self::get_event)'s.** A receive requires
+    /// a workflow, and the workflow receiving *is* the workflow calling, so `caller.workflow_id` is
+    /// the destination and the step owner at once. A client outside a workflow has
     /// [`get_all_notifications`](Self::get_all_notifications) to read with and no way to consume,
     /// which is the right shape: consuming without a step to record it against would lose the
     /// message on any retry.
     ///
-    /// The struct is what makes `get_event`'s *optional* caller readable; with nothing optional to
-    /// wrap it would buy only naming.
-    ///
-    /// `step_id` records the receive, so a replay returns the message rather than taking another.
-    /// `timeout_step_id` records the deadline, so a recovery resumes it rather than restarting the
-    /// timeout. A zero timeout records none, since it waits for nothing: it looks once, and writes
-    /// nothing at `timeout_step_id`.
+    /// `caller.step_id` records the receive, so a replay returns the message rather than taking
+    /// another. `timeout_step_id` records the deadline, so a recovery resumes it rather than
+    /// restarting the timeout. A zero timeout records none, since it waits for nothing: it looks
+    /// once, and writes nothing at `timeout_step_id`.
     ///
     /// `topic` of `None` is the default topic, stored as the same sentinel
     /// [`send_messages`](Self::send_messages) writes — a real string rather than SQL `NULL`,
@@ -942,14 +939,21 @@ pub trait SystemDatabase: Send + Sync {
     /// [`get_event`](Self::get_event)'s; what differs is that the message is consumed and recorded
     /// in one transaction, since a message taken but not recorded would be lost outright rather
     /// than merely re-read.
+    ///
+    /// **A failure of the receive's own work is its answer**: looking for a message and taking
+    /// it. It is recorded at `caller.step_id`, in `caller.codec`, in a write of its own after the
+    /// failed transaction rolls back, so a replay returns it rather than receiving again. A
+    /// failure to record it comes back instead. A failure of the checkpoint around the work — the
+    /// deadline, the owner and replay checks, the step record and the commit — comes back as
+    /// [`Error::Unrecorded`] when it would otherwise read as the answer, and a transient failure
+    /// comes back as it is. A recorded deadline this build cannot read is the receive's answer
+    /// too, as any step's unreadable record is.
     async fn recv(
         &self,
-        workflow_id: &str,
-        step_id: i32,
+        caller: StepCaller<'_>,
         timeout_step_id: i32,
         topic: Option<&str>,
         timeout: Duration,
-        owner_xid: &str,
     ) -> Result<Option<EncodedValue>, Error>;
 
     /// Appends a value to a workflow's stream.
@@ -964,22 +968,29 @@ pub trait SystemDatabase: Send + Sync {
     /// makes it rarer. Reading the offset in a separate round trip first would hold the window
     /// open for longer.
     ///
-    /// `written_by` decides whether the write is itself a durable step; see [`WrittenBy`].
+    /// `written_by` decides whether the write is itself a durable step; see [`WrittenBy`]. Either
+    /// way `caller.step_id` is the entry's step: the write's own, or the step it is made inside.
+    ///
+    /// **A failure of a workflow-level write's own work is its answer**: the insert. (A workflow
+    /// that does not exist never gets that far: the owner check before the insert refuses it.) It
+    /// is recorded at `caller.step_id`, in `caller.codec`, in a write of its own after the failed
+    /// transaction rolls back, so a replay returns it rather than writing again. A failure to
+    /// record it comes back instead. A failure of the checkpoint around the work — the owner and
+    /// replay checks, the step record and the commit — comes back as [`Error::Unrecorded`] when it
+    /// would otherwise read as the answer, and a transient failure comes back as it is. A write
+    /// inside a step records nothing: its failure is the step's work, and comes back as it is.
     ///
     /// **Writing to a closed stream is allowed here.** Refusing it would cost a query per write. A
     /// reader stops at the sentinel, so an entry appended after it is invisible rather than
     /// corrupting — and a workflow that writes after closing has a bug this layer cannot fix by
     /// refusing one of the two writes.
-    #[allow(clippy::too_many_arguments)]
     async fn write_stream(
         &self,
-        workflow_id: &str,
-        step_id: i32,
+        caller: StepCaller<'_>,
         key: &str,
         value: &str,
         serialization: Option<&str>,
         written_by: WrittenBy,
-        owner_xid: &str,
     ) -> Result<(), Error>;
 
     /// Marks a stream closed, so a reader knows no more values are coming.
@@ -989,11 +1000,9 @@ pub trait SystemDatabase: Send + Sync {
     /// whether the close is a step of its own exactly as it does for a value.
     async fn close_stream(
         &self,
-        workflow_id: &str,
-        step_id: i32,
+        caller: StepCaller<'_>,
         key: &str,
         written_by: WrittenBy,
-        owner_xid: &str,
     ) -> Result<(), Error>;
 
     /// Releases the connections this backend holds.
@@ -1173,21 +1182,25 @@ pub trait SystemDatabase: Send + Sync {
     /// optional — if the step record committed without the event write, a replay would find the
     /// step already done, skip the write, and lose the value permanently.
     ///
-    /// `step_id` is required rather than optional because `workflow_events_history` keys on it:
-    /// `(workflow_uuid, key, function_id)` is its primary key and the column is `NOT NULL`, so
-    /// there is no history row to write without one.
+    /// The caller is required rather than optional because `workflow_events_history` keys on its
+    /// step: `(workflow_uuid, key, function_id)` is its primary key and the column is `NOT NULL`,
+    /// so there is no history row to write without one.
     ///
     /// Setting the same key twice replaces the current value and adds a history row, so the
     /// history is what a fork copies forward and the current value is what a reader sees.
-    #[allow(clippy::too_many_arguments)]
+    ///
+    /// **A failure of the write's own work is its answer**: either insert. It is recorded at
+    /// `caller.step_id`, in `caller.codec`, in a write of its own after the failed transaction
+    /// rolls back, so a replay returns it rather than writing again. A failure to record it comes
+    /// back instead. A failure of the checkpoint around the work — the owner and replay checks,
+    /// the step record and the commit — comes back as [`Error::Unrecorded`] when it would
+    /// otherwise read as the answer, and a transient failure comes back as it is.
     async fn set_event(
         &self,
-        workflow_id: &str,
-        step_id: i32,
+        caller: StepCaller<'_>,
         key: &str,
         value: &str,
         serialization: Option<&str>,
-        owner_xid: &str,
     ) -> Result<(), Error>;
 
     /// Reads a key another workflow published, waiting up to `timeout` for it to appear.
@@ -1223,6 +1236,15 @@ pub trait SystemDatabase: Send + Sync {
     ///
     /// Outside a workflow there is neither: the deadline is the wall clock, nothing is recorded,
     /// and the look that ended the wait is the whole answer.
+    ///
+    /// **Inside a workflow a failure of the read's own work is its answer**: the looks. It is
+    /// recorded at `caller.step_id`, in `caller.codec`, so a replay returns it rather than reading
+    /// again. A failure to record it comes back instead. A failure of the checkpoint around the
+    /// work — the deadline, the owner and replay checks, the step record and the commit — comes
+    /// back as [`Error::Unrecorded`] when it would otherwise read as the answer, and a transient
+    /// failure comes back as it is. A recorded deadline this build cannot read is the read's
+    /// answer too, as any step's unreadable record is. Outside a workflow every failure comes back
+    /// as it is.
     ///
     /// **Each look takes a connection**, so they run under the polling concurrency cap — the same
     /// one [`await_workflow_result`](Self::await_workflow_result) waits under, and for the same
