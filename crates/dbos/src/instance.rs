@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 
 use crate::alert::AlertHandler;
+use crate::background_jobs::BackgroundLease;
 use crate::config::Config;
 use crate::db_connection::{ApplicationConnection, DbConnection};
 use crate::enterprise::{ConductorConnection, EnterpriseEngine};
@@ -42,6 +43,8 @@ pub struct Executor {
     monitor_tasks: Tasks,
     /// Cancelled when shutdown begins, which is what the producers' loops watch to stop.
     stopping: CancellationToken,
+    /// Whether this process holds its version's background-jobs lock.
+    background_lease: BackgroundLease,
     /// The Conductor client, if configured: built by [`start`](Self::start), stopped by
     /// [`close`](Self::close).
     conductor: std::sync::Mutex<Option<Box<dyn ConductorConnection>>>,
@@ -156,6 +159,7 @@ impl Executor {
             workflow_tasks: Tasks::default(),
             monitor_tasks: Tasks::default(),
             stopping: CancellationToken::new(),
+            background_lease: BackgroundLease::default(),
             conductor: std::sync::Mutex::new(conductor),
         };
         Ok((executor, recovered))
@@ -232,6 +236,12 @@ impl Executor {
             () = self.stopping.cancelled() => false,
             () = crate::rt::sleep(duration) => true,
         }
+    }
+
+    /// Whether this process holds its version's background-jobs lock: set and cleared by the
+    /// background-jobs loop.
+    pub(crate) fn background_lease(&self) -> &BackgroundLease {
+        &self.background_lease
     }
 
     /// Whether shutdown has begun, for a producer about to start a pass.
@@ -393,8 +403,10 @@ impl Executor {
     /// Called after [`stop`](Self::stop), once no workflow is running.
     ///
     /// **The monitors outlive the drain** because a workflow still running may be waiting on the
-    /// timeout sweep to record that its deadline has passed. **The system database closes last**,
-    /// so everything before it could still checkpoint.
+    /// timeout sweep to record that its deadline has passed, and because a draining holder of the
+    /// background-jobs lock is still the process its peers wait on to sweep. Aborting them drops
+    /// the lock, so a peer takes over. **The system database closes last**, so everything before it
+    /// could still checkpoint.
     ///
     /// The Conductor client stops between the two: after the drain, so Conductor sees the executor
     /// alive while it runs workflows, and before the pool it reads through.
@@ -614,9 +626,9 @@ impl DBOS {
         // never taken. Sharing a backlog is what a fleet of one application does; reaching into
         // another's would be the same redirection that makes registering over its queue name an
         // error.
-        // Every executor sweeps every deadline of its application, so a workflow nobody is running
-        // still times out.
-        crate::timeout_sweep::spawn(Arc::clone(&executor));
+        // The timeout sweep and the release of delayed workflows, run by whichever process of this
+        // version holds their lock, so a workflow nobody is running still times out.
+        crate::background_jobs::spawn(Arc::clone(&executor));
         crate::dequeue::spawn(Arc::clone(&executor));
         // Last, so Conductor meets a fully running executor.
         executor.start_conductor();
@@ -654,8 +666,8 @@ impl DBOS {
     ///    meanwhile. Which ones are still running is logged once a second.
     /// 3. **Whatever is still running at the deadline is cancelled**, and logged by id. Its row is
     ///    left `PENDING`, so it is recovered from its last checkpoint rather than marked failed.
-    /// 4. The workflow-timeout sweep stops, after the wait, since a workflow still running may be
-    ///    waiting on it.
+    /// 4. The background jobs stop, after the wait: a workflow still running may be waiting on the
+    ///    timeout sweep.
     /// 5. The Conductor client stops, if there is one.
     /// 6. The system database closes last, so a workflow finishing during the wait can still
     ///    checkpoint.

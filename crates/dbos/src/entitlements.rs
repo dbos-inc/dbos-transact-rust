@@ -553,8 +553,8 @@ mod tests {
             .lock()
             .unwrap()
             .iter()
-            .filter(|event| event.starts_with("WARN"))
-            .cloned()
+            .filter(|event| event.level == tracing::Level::WARN)
+            .map(|event| event.message.clone())
             .collect();
         Logged { result, warnings }
     }

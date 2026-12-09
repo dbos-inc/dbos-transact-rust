@@ -283,6 +283,8 @@ mod test_hooks;
 #[cfg(feature = "engine")]
 mod alert;
 #[cfg(feature = "engine")]
+mod background_jobs;
+#[cfg(feature = "engine")]
 mod checkpoint;
 #[cfg(feature = "engine")]
 mod client;
@@ -346,8 +348,6 @@ mod sleep;
 mod step;
 #[cfg(feature = "engine")]
 mod stream;
-#[cfg(feature = "engine")]
-mod timeout_sweep;
 #[cfg(feature = "engine")]
 mod version;
 #[cfg(feature = "engine")]
@@ -603,9 +603,10 @@ pub mod __rt {
 /// The durable race itself is documented on [`select_step!`](crate::select_step); the reasoning
 /// behind what it records is in `select.rs`.
 ///
-/// It also holds `set_workflow_timeout_sweep_interval`, which this crate's tests use to make the
-/// workflow-timeout sweep run more often. It is here for the same reason: `pub` because a test
-/// binary is another crate, and not API.
+/// It also holds `set_background_jobs_interval`, which this crate's tests use to make the
+/// background jobs, the workflow-timeout sweep and the release of delayed workflows, run more
+/// often. It is here for the same reason: `pub` because a test binary is another crate, and not
+/// API.
 ///
 /// Gated on `engine` rather than on `macros`, which is what actually reaches it: these are the
 /// only paths into the race's core, and without them an engine-only build has a module of `pub`
@@ -617,7 +618,7 @@ pub mod __private {
         Branches, Racing, Recording, check_select, control_error, record_select,
     };
     // Not for a macro: the one knob tests need that applications shouldn't have.
-    pub use crate::timeout_sweep::set_interval as set_workflow_timeout_sweep_interval;
+    pub use crate::background_jobs::set_interval as set_background_jobs_interval;
 }
 
 /// Points in production code where this workspace's tests run something or make a call fail, and

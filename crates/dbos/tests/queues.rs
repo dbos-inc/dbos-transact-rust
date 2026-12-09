@@ -1732,7 +1732,7 @@ async fn an_incoherent_enqueue_is_refused() {
     dbos.shutdown().await;
 }
 
-/// **A delay holds the workflow `DELAYED` until it expires, then the supervisor releases it.**
+/// **A delay holds the workflow `DELAYED` until it expires, then the background jobs release it.**
 ///
 /// The status is not the caller's to choose — `NewWorkflow::initial_status` derives it from the
 /// queue-and-delay pair — so what is asserted is that the row starts `DELAYED`, that nothing runs
@@ -1783,7 +1783,7 @@ async fn a_delayed_enqueue_waits_before_it_is_dequeued() {
         WorkflowStatus::Delayed,
         "a delayed enqueue must not be ENQUEUED yet"
     );
-    // Comfortably inside the delay, and after several supervisor sweeps: the row is not eligible,
+    // Comfortably inside the delay, and after a release pass or more: the row is not eligible,
     // so no worker may have taken it.
     dbos::__rt::sleep(Duration::from_millis(1500)).await;
     assert_eq!(

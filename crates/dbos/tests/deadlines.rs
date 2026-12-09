@@ -319,7 +319,7 @@ async fn a_deadline_that_loses_to_a_recorded_outcome_reports_that_outcome() {
 /// milliseconds rather than every second. The interval is process-wide, so every launch in this
 /// binary from then on sweeps that often, which only makes the other tests' timeouts land sooner.
 fn sweeping_config(app_name: &str, db: &TestDatabase) -> Config {
-    dbos::__private::set_workflow_timeout_sweep_interval(Duration::from_millis(100));
+    dbos::__private::set_background_jobs_interval(Duration::from_millis(100));
     config(app_name, db)
 }
 

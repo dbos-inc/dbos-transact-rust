@@ -2305,7 +2305,7 @@ async fn a_workflow_can_be_retrieved_by_id() {
 }
 
 /// A delay can be moved while the workflow is still `DELAYED`, and the move is what decides when
-/// the supervisor releases it.
+/// the background jobs release it.
 #[tokio::test]
 async fn a_delayed_workflow_can_be_released_sooner() {
     let db = test_database().await;
@@ -2332,7 +2332,7 @@ async fn a_delayed_workflow_can_be_released_sooner() {
     .await
     .expect("registration failed");
 
-    // Far enough out that the test is not racing the supervisor.
+    // Far enough out that the test is not racing the release.
     let id = "held-back";
     let handle = workflow
         .start_with(
@@ -2360,7 +2360,7 @@ async fn a_delayed_workflow_can_be_released_sooner() {
     );
     assert_eq!(ran.load(Ordering::SeqCst), 0);
 
-    // Bring it forward to now, and the supervisor releases it on its next pass.
+    // Bring it forward to now, and the background jobs release it on their next pass.
     dbos.set_workflow_delay(id, dbos::WorkflowDelay::For(std::time::Duration::ZERO))
         .await
         .expect("delay failed");
