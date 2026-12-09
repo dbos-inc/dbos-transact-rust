@@ -2841,6 +2841,100 @@ async fn merging_attributes_deletes_the_keys_it_removes() {
     assert_eq!(read.attributes.as_deref(), Some(r#"{"kept": 2}"#));
 }
 
+/// **A merge removes a key whatever it is named**, and only that key: the names reach the database
+/// as an array's elements, so nothing in one is read as the array's own syntax.
+#[tokio::test]
+async fn merging_attributes_removes_a_key_whatever_it_is_named() {
+    let (sys, _db) = sysdb().await;
+    let names = [
+        "", " ", "it's", "a\"b", "a\\b", "a,b", "{a}", "NULL", "null", "$.a", "clé",
+    ];
+    let mut attributes: serde_json::Map<String, serde_json::Value> = names
+        .iter()
+        .map(|&name| (name.to_owned(), 1.into()))
+        .collect();
+    attributes.insert("a".to_owned(), 2.into());
+    let attributes = serde_json::Value::Object(attributes).to_string();
+    let wf = NewWorkflow {
+        attributes: Some(&attributes),
+        ..NewWorkflow::new("wf-odd-keys")
+    };
+    sys.init_workflow(&wf, None, WorkflowIdReusePolicy::ReturnExisting)
+        .await
+        .unwrap();
+
+    for (removed, name) in names.iter().enumerate() {
+        sys.update_workflow_attributes(
+            &["wf-odd-keys"],
+            AttributeUpdate::Merge {
+                set: "{}",
+                remove: &[name],
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        let read = sys.get_workflow("wf-odd-keys").await.unwrap().unwrap();
+        let left: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_str(&read.attributes.unwrap()).unwrap();
+        assert!(!left.contains_key(*name), "{name:?} is still in {left:?}");
+        assert_eq!(
+            left.len(),
+            names.len() - removed,
+            "after {name:?}: {left:?}"
+        );
+    }
+    let read = sys.get_workflow("wf-odd-keys").await.unwrap().unwrap();
+    assert_eq!(read.attributes.as_deref(), Some(r#"{"a": 2}"#));
+}
+
+/// **Attributes that are not an object count as empty when keys are removed too**, rather than
+/// losing the array's elements of that name or failing on a scalar.
+#[tokio::test]
+async fn merging_attributes_that_are_not_an_object_starts_from_none() {
+    let (sys, db) = sysdb().await;
+    let stored = [
+        ("wf-array", r#"["a", "b"]"#),
+        ("wf-string", r#""a""#),
+        ("wf-number", "1"),
+        ("wf-null", "null"),
+    ];
+    let pool = db.pool().await;
+    for (id, attributes) in stored {
+        sys.init_workflow(
+            &NewWorkflow::new(id),
+            None,
+            WorkflowIdReusePolicy::ReturnExisting,
+        )
+        .await
+        .unwrap();
+        // As another implementation might have left it.
+        sqlx::query(
+            "UPDATE dbos.workflow_status SET attributes = $2::jsonb WHERE workflow_uuid = $1",
+        )
+        .bind(id)
+        .bind(attributes)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+
+    sys.update_workflow_attributes(
+        &stored.map(|(id, _)| id),
+        AttributeUpdate::Merge {
+            set: r#"{"c": 1}"#,
+            remove: &["a"],
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    for (id, _) in stored {
+        let read = sys.get_workflow(id).await.unwrap().unwrap();
+        assert_eq!(read.attributes.as_deref(), Some(r#"{"c": 1}"#), "{id}");
+    }
+}
+
 /// **An attribute update of several workflows changes all of them or none.** One that names a
 /// missing workflow is refused naming every missing one, in the order listed and once each, and
 /// the workflows that exist keep their attributes.
@@ -2938,6 +3032,68 @@ async fn concurrent_merges_of_different_keys_all_land() {
             MERGERS,
             "round {round} lost a key: {attributes:?}"
         );
+    }
+}
+
+/// **Updates of overlapping sets of workflows, listed in different orders, all land in every one**,
+/// the keys they set and the keys they remove. One may wait for another, or be rolled back as a
+/// deadlock's victim and run again, but none fails or loses another's change.
+#[tokio::test(flavor = "multi_thread")]
+async fn concurrent_attribute_updates_of_the_same_workflows_all_land() {
+    let (sys, _db) = sysdb().await;
+    let sys = std::sync::Arc::new(sys);
+    const UPDATERS: usize = 8;
+    for round in 0..10 {
+        let ids: Vec<String> = (0..4)
+            .map(|i| format!("wf-batch-race-{round}-{i}"))
+            .collect();
+        let stale: serde_json::Map<String, serde_json::Value> = (0..UPDATERS)
+            .map(|i| (format!("stale{i}"), i.into()))
+            .collect();
+        let stale = serde_json::Value::Object(stale).to_string();
+        for id in &ids {
+            let wf = NewWorkflow {
+                attributes: Some(&stale),
+                ..NewWorkflow::new(id)
+            };
+            sys.init_workflow(&wf, None, WorkflowIdReusePolicy::ReturnExisting)
+                .await
+                .unwrap();
+        }
+        let mut updates = tokio::task::JoinSet::new();
+        for i in 0..UPDATERS {
+            let sys = std::sync::Arc::clone(&sys);
+            let mut ids = ids.clone();
+            ids.rotate_left(i % 4);
+            if i % 2 == 1 {
+                ids.reverse();
+            }
+            updates.spawn(async move {
+                let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+                let set = format!(r#"{{"k{i}": {i}}}"#);
+                let remove = format!("stale{i}");
+                sys.update_workflow_attributes(
+                    &ids,
+                    AttributeUpdate::Merge {
+                        set: &set,
+                        remove: &[&remove],
+                    },
+                    None,
+                )
+                .await
+            });
+        }
+        while let Some(updated) = updates.join_next().await {
+            updated.unwrap().unwrap();
+        }
+        let expected: serde_json::Map<String, serde_json::Value> =
+            (0..UPDATERS).map(|i| (format!("k{i}"), i.into())).collect();
+        for id in &ids {
+            let read = sys.get_workflow(id).await.unwrap().unwrap();
+            let attributes: serde_json::Map<String, serde_json::Value> =
+                serde_json::from_str(&read.attributes.unwrap()).unwrap();
+            assert_eq!(attributes, expected, "{id}");
+        }
     }
 }
 
