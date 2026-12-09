@@ -13,7 +13,8 @@ use std::sync::Arc;
 use serde::de::DeserializeOwned;
 
 use crate::checkpoint::{PendingStep, StepPlacement, StepPosition, StepWriter};
-use crate::db_connection::DbConnection;
+use crate::client_step::{AsValue, client_step, names as client_names};
+use crate::db_connection::{DbConnection, Owner};
 use crate::error::EngineOnly;
 use crate::error::{DurableError, EncodedError, Error, Failure, Result};
 use crate::rt::JoinHandle;
@@ -108,17 +109,25 @@ impl<R, E> WorkflowHandle<R, E> {
     }
 
     /// The workflow's status, as its row records it right now.
-    pub async fn status(&self) -> Result<WorkflowStatus> {
-        let row = self
-            .db_conn
-            .sysdb()
-            .get_workflow(&self.workflow_id)
-            .await
-            .map_err(Error::from_sysdb)?
-            .ok_or_else(|| Error::WorkflowNotFound {
-                workflow_id: self.workflow_id.clone(),
-            })?;
-        Ok(row.status)
+    ///
+    /// A plain read, except for a [`Client`](crate::Client)'s handle read from a workflow body:
+    /// that read is a step of the workflow, recorded as `DBOSClient.getStatus`.
+    pub fn status(&self) -> PendingStep<'_, WorkflowStatus> {
+        let db_conn = Arc::clone(&self.db_conn);
+        let workflow_id = self.workflow_id.clone();
+        let read = async move {
+            let row = db_conn
+                .sysdb()
+                .get_workflow(&workflow_id)
+                .await
+                .map_err(Error::from_sysdb)?
+                .ok_or(Error::WorkflowNotFound { workflow_id })?;
+            Ok(row.status)
+        };
+        match self.db_conn.owner() {
+            Owner::Client => client_step(client_names::GET_STATUS, Ok(()), |()| read, AsValue),
+            Owner::Application => PendingStep::unplaced("WorkflowHandle::status", read),
+        }
     }
 }
 
@@ -151,11 +160,11 @@ where
     /// is undefined — this call happens to finish, and a
     /// [`join_workflows`](crate::join_workflows()) over the same child does not.
     ///
-    /// **A handle from a [`Client`](crate::Client) awaited there is a plain wait**, because a
-    /// client has no step counter of its own to agree with the workflow's: nothing is recorded,
-    /// and a replayed body waits again. A handle from another *instance* is
-    /// [`Error::WrongInstance`] instead — there the two counters both exist, and the caller meant
-    /// one of them.
+    /// **A handle from a [`Client`](crate::Client) awaited in a workflow body is a step of that
+    /// workflow too**, recorded through the workflow's own connection as `DBOSClient.getResult`, so
+    /// a replay returns the recorded outcome without waiting again. A handle from another
+    /// *instance* is [`Error::WrongInstance`] instead — there the two counters both exist, and the
+    /// caller meant one of them.
     ///
     /// **An id that names no row is waited on when nothing has seen that row, and refused when
     /// something has.** A handle minted by a call that had the row in front of it — a start, an
@@ -207,11 +216,13 @@ where
             let placement = awaiting.placement().clone();
             (awaiting, placement)
         });
+        let name = match self.db_conn.owner() {
+            Owner::Client => client_names::GET_RESULT,
+            Owner::Application => step_names::GET_RESULT,
+        };
         // The placement is handed back beside the `ChildResultPlacement` that carries it, and the
         // await wants the latter: it is what holds the id this call already claimed.
-        PendingStep::placed(step_names::GET_RESULT, built, move |awaiting, _| {
-            self.settle(awaiting)
-        })
+        PendingStep::placed(name, built, move |awaiting, _| self.settle(awaiting))
     }
 
     /// The await itself, once something polls it.
@@ -231,7 +242,12 @@ where
                 workflow_id = self.workflow_id,
                 "the child's outcome was already recorded; the parent does not wait again"
             );
-            return Self::interpret(recorded, self.db_conn.serializer(), &self.workflow_id);
+            return Self::interpret(
+                recorded,
+                self.db_conn.serializer(),
+                awaiting.recorder_serializer(),
+                &self.workflow_id,
+            );
         }
 
         let started_at = Timestamp::now();
@@ -273,17 +289,11 @@ where
             polled = true;
         }
 
-        // Recorded from the outcome as it arrived, before it is decoded: the child's bytes go into
-        // the parent's row as the child's own row holds them, under the child's own tag, so the
-        // two copies cannot disagree about what the child returned.
+        // Recorded before it is decoded: the child's outcome goes into the parent's row as the
+        // child's own row holds it, under the child's own tag, so the two copies cannot disagree
+        // about what the child returned.
         let stand_in = awaiting
-            .record(
-                &self.db_conn,
-                &self.workflow_id,
-                &outcome,
-                polled,
-                started_at,
-            )
+            .record(&self.workflow_id, &outcome, polled, started_at)
             .await
             .map_err(Error::lift)?;
         // What a replay will read back, rather than the error that could not be recorded: a parent
@@ -317,15 +327,26 @@ where
     ///
     /// Which workflow the row belongs to was settled by [`ChildResultPlacement::check`] before
     /// this sees it, so what is left here is the outcome alone.
-    fn interpret(recorded: StepRecord, configured: &Serializer, workflow_id: &str) -> Result<R, E> {
+    ///
+    /// `recorder` is the calling workflow's serializer where a client's await was recorded through
+    /// it: an error under a tag it names is one of the await's own failures, read with it.
+    fn interpret(
+        recorded: StepRecord,
+        configured: &Serializer,
+        recorder: Option<&Serializer>,
+        workflow_id: &str,
+    ) -> Result<R, E> {
         let tag = recorded.serialization.as_deref();
         match recorded.error {
             None => decode_tagged(recorded.output.as_deref(), tag, configured, "result"),
-            Some(encoded) => Err(EncodedError {
-                encoded,
-                encoding: PayloadEncoding::of(tag, configured)?,
+            Some(encoded) => {
+                let own = recorder.and_then(|own| PayloadEncoding::of::<EngineOnly>(tag, own).ok());
+                let encoding = match own {
+                    Some(own) => own,
+                    None => PayloadEncoding::of(tag, configured)?,
+                };
+                Err(EncodedError { encoded, encoding }.decode(workflow_id))
             }
-            .decode(workflow_id)),
         }
     }
 }
@@ -354,21 +375,36 @@ where
 /// either. The name follows the layer below rather than that distinction — the awaited id is
 /// stored in `child_workflow_id` whoever started it, which is the column's meaning for every SDK
 /// sharing the database.
-pub(crate) struct ChildResultPlacement(StepPlacement);
+pub(crate) struct ChildResultPlacement {
+    placement: StepPlacement,
+    /// Whether the handle is a client's, whose await is a `DBOSClient.getResult` step.
+    client: bool,
+}
 
 impl ChildResultPlacement {
     /// Where this await stands, allocating its step id if it is to be recorded.
     ///
     /// The placement rules — and the argument for each of them — are
     /// [`StepPlacement::of`](crate::checkpoint::StepPlacement::of)'s, shared with every other
-    /// library step in the crate. What stays here is only what an *await* does with the answer.
+    /// library step in the crate, and a client's handle is placed by the same rules through
+    /// [`StepPlacement::here`]. What stays here is only what an *await* does with the answer.
     pub(crate) fn of(db_conn: &Arc<DbConnection>) -> std::result::Result<Self, Error> {
-        StepPlacement::of(db_conn, "awaiting a workflow's result").map(Self)
+        let placement = StepPlacement::through(db_conn, "awaiting a workflow's result")?;
+        Ok(Self {
+            placement,
+            client: db_conn.owner() == Owner::Client,
+        })
+    }
+
+    /// The calling workflow's connection, where a client's await is recorded through it.
+    fn client_recorder(&self) -> Option<&DbConnection> {
+        let recorder = self.placement.recorder().filter(|_| self.client)?;
+        Some(recorder)
     }
 
     /// Where this await stands, for the [`PendingStep`] that has to ask again on every poll.
     pub(crate) fn placement(&self) -> &StepPlacement {
-        &self.0
+        &self.placement
     }
 
     async fn check(
@@ -376,10 +412,16 @@ impl ChildResultPlacement {
         db_conn: &DbConnection,
         awaited_workflow_id: &str,
     ) -> std::result::Result<Option<StepRecord>, Error> {
+        if let Some(recorder) = self.client_recorder() {
+            return self
+                .placement
+                .check(recorder, client_names::GET_RESULT)
+                .await;
+        }
         let Some(StepPosition {
             workflow_id,
             step_id,
-        }) = self.0.step_position()
+        }) = self.placement.step_position()
         else {
             return Ok(None);
         };
@@ -412,13 +454,18 @@ impl ChildResultPlacement {
         Ok(Some(recorded))
     }
 
+    /// The calling workflow's serializer, for a client's await recorded through it.
+    fn recorder_serializer(&self) -> Option<&Serializer> {
+        self.client_recorder().map(DbConnection::serializer)
+    }
+
     /// Records the await's answer, and only that.
     ///
     /// A success, a failure and a cancellation are all things the child is finished doing and
     /// cannot take back, so the parent may safely be replayed straight past them. So is a failure
     /// to read the outcome that asking again would not change, such as a permanent database error,
     /// a deleted row, or a tag this build cannot read, when `polled` says the await read the
-    /// child's row: that failure is the await's answer, as a step's would be. What is left
+    /// child's row: that failure is the await's answer, as a step's would be. What an await leaves
     /// unrecorded is whatever a replay must not be pinned to:
     ///
     /// - **the parent being interrupted** — shutdown aborted the task, nothing is decided, and a
@@ -446,22 +493,25 @@ impl ChildResultPlacement {
     /// [`Error::MaxRecoveryAttemptsExceeded`], the same error a workflow gets for its own parking,
     /// whereas a cancelled child has an error of its own, [`Error::AwaitedWorkflowCancelled`].
     ///
-    /// An error of this await's own that the configured encoding refuses is recorded as
+    /// An error of this await's own is encoded by the connection that records it, the calling
+    /// workflow's. One that encoding refuses is recorded as
     /// [`EncodedError::refused`] records it, and that stand-in is returned, for the await to hand
     /// back in the error's place. Otherwise `None`.
     async fn record(
         &self,
-        db_conn: &DbConnection,
         child_workflow_id: &str,
         settled: &std::result::Result<EncodedOutput, Failure>,
         polled: bool,
         started_at: Timestamp,
     ) -> std::result::Result<Option<EncodedError>, Error> {
-        let Some(StepWriter {
-            workflow_id,
-            step_id,
-            owner_xid,
-        }) = self.0.step_writer()
+        let (
+            Some(StepWriter {
+                workflow_id,
+                step_id,
+                owner_xid,
+            }),
+            Some(recorder),
+        ) = (self.placement.step_writer(), self.placement.recorder())
         else {
             return Ok(None);
         };
@@ -482,7 +532,7 @@ impl ChildResultPlacement {
                     &Error::AwaitedWorkflowCancelled {
                         workflow_id: workflow_id.clone(),
                     },
-                    db_conn,
+                    recorder,
                 );
                 (Outcome::Error(&failed.encoded), &failed.encoding)
             }
@@ -491,12 +541,32 @@ impl ChildResultPlacement {
                     && failure.control().is_none()
                     && !matches!(failure, Error::MaxRecoveryAttemptsExceeded { .. }) =>
             {
-                (failed, stand_in) = encode_failure(failure, db_conn);
+                (failed, stand_in) = encode_failure(failure, recorder);
                 (Outcome::Error(&failed.encoded), &failed.encoding)
             }
             Err(Failure::Control(_)) => return Ok(None),
         };
-        db_conn
+        let timing = Some(StepTiming {
+            started_at,
+            completed_at: Timestamp::now(),
+        });
+        if self.client {
+            recorder
+                .sysdb()
+                .record_step(
+                    workflow_id,
+                    step_id,
+                    client_names::GET_RESULT,
+                    outcome,
+                    Some(encoding.name()),
+                    timing,
+                    owner_xid,
+                )
+                .await
+                .map_err(Error::from_sysdb)?;
+            return Ok(stand_in);
+        }
+        recorder
             .sysdb()
             .record_child_result(
                 workflow_id,
@@ -504,10 +574,7 @@ impl ChildResultPlacement {
                 child_workflow_id,
                 outcome,
                 Some(encoding.name()),
-                Some(StepTiming {
-                    started_at,
-                    completed_at: Timestamp::now(),
-                }),
+                timing,
                 owner_xid,
             )
             .await

@@ -5,11 +5,12 @@ use dbos::sysdb::retry::RetryPolicy;
 use dbos::sysdb::types::{
     AppScope, AttributeUpdate, AwaitedOutcome, AwaitedStream, CHILD_START_FAILED, Change, Debounce,
     DebounceRequest, DequeueStop, Dequeued, EncodedValue, Fork, ForkOptions, ForkPoint,
-    GetEventCaller, InitWorkflowCaller, Message, NewQueue, NewSchedule, NewWorkflow,
-    OnExistingQueue, Outcome, OutcomeWrite, PollingConcurrency, QualifiedWorkflowName, QueueRecord,
-    QueueUpdate, RateLimit, RenameBatching, RenameFrom, Rewind, RewindOptions, ScheduleFilter,
-    ScheduleStatus, ScheduleUpdate, StepCaller, StepCodec, StepTiming, Timestamp, WorkflowDelay,
-    WorkflowFilter, WorkflowIdReusePolicy, WorkflowRecord, WorkflowStatus, WrittenBy,
+    GetEventCaller, InitWorkflowCaller, InitWorkflowParent, Message, NewQueue, NewSchedule,
+    NewWorkflow, OnExistingQueue, Outcome, OutcomeWrite, PollingConcurrency, QualifiedWorkflowName,
+    QueueRecord, QueueUpdate, RateLimit, RenameBatching, RenameFrom, Rewind, RewindOptions,
+    ScheduleFilter, ScheduleStatus, ScheduleUpdate, StepCaller, StepCodec, StepTiming, Timestamp,
+    WorkflowDelay, WorkflowFilter, WorkflowIdReusePolicy, WorkflowRecord, WorkflowStatus,
+    WrittenBy,
 };
 use dbos::sysdb::{
     BackendError, BackendErrorKind, DEFAULT_SCHEMA, Error, INTERNAL_QUEUE,
@@ -733,7 +734,7 @@ async fn every_settable_field_round_trips() {
     let init = sys
         .init_workflow(
             &written,
-            Some(InitWorkflowCaller {
+            Some(InitWorkflowParent::Caller(InitWorkflowCaller {
                 parent_workflow_id: "wf-parent",
                 step_id: 0,
                 step_name: "checkout",
@@ -741,7 +742,7 @@ async fn every_settable_field_round_trips() {
                 owner_xid: &owner_token(&sys, "wf-parent").await,
                 codec: &support::TestCodec,
                 deduplication_joins: false,
-            }),
+            })),
             WorkflowIdReusePolicy::ReturnExisting,
         )
         .await
@@ -1530,9 +1531,13 @@ async fn seeded() -> (PostgresSystemDatabase, support::TestDatabase) {
                 codec: &support::TestCodec,
                 deduplication_joins: false,
             });
-        sys.init_workflow(wf, caller, WorkflowIdReusePolicy::ReturnExisting)
-            .await
-            .expect("seed insert failed");
+        sys.init_workflow(
+            wf,
+            caller.map(InitWorkflowParent::Caller),
+            WorkflowIdReusePolicy::ReturnExisting,
+        )
+        .await
+        .expect("seed insert failed");
         // **A millisecond apart, deliberately.** `created_at` is a millisecond stamp and a
         // listing orders by it alone, so seeds inserted inside one millisecond tie — and tied
         // rows come back in an order the query does not fix, which is how an ordering assertion
@@ -2194,9 +2199,13 @@ async fn cancelling_children_descends_the_whole_tree() {
             queue_name: (id == "wf-grandchild").then_some("tree-queue"),
             ..NewWorkflow::new(id)
         };
-        sys.init_workflow(&queued, caller, WorkflowIdReusePolicy::ReturnExisting)
-            .await
-            .unwrap();
+        sys.init_workflow(
+            &queued,
+            caller.map(InitWorkflowParent::Caller),
+            WorkflowIdReusePolicy::ReturnExisting,
+        )
+        .await
+        .unwrap();
     }
 
     let mut cancelled = sys
@@ -2233,7 +2242,7 @@ async fn cancelling_children_descends_the_whole_tree() {
     .unwrap();
     sys.init_workflow(
         &NewWorkflow::new("wf-child2"),
-        Some(InitWorkflowCaller {
+        Some(InitWorkflowParent::Caller(InitWorkflowCaller {
             parent_workflow_id: "wf-root2",
             step_id: 0,
             step_name: "spawn",
@@ -2241,7 +2250,7 @@ async fn cancelling_children_descends_the_whole_tree() {
             owner_xid: &owner_token(&sys, "wf-root2").await,
             codec: &support::TestCodec,
             deduplication_joins: false,
-        }),
+        })),
         WorkflowIdReusePolicy::ReturnExisting,
     )
     .await
@@ -3326,7 +3335,7 @@ async fn a_refused_child_start_is_recorded_unless_the_caller_joins() {
     let refused = sys
         .init_workflow(
             &workflow("wf-taken"),
-            Some(at(0, false)),
+            Some(InitWorkflowParent::Caller(at(0, false))),
             WorkflowIdReusePolicy::Reject,
         )
         .await
@@ -3363,7 +3372,11 @@ async fn a_refused_child_start_is_recorded_unless_the_caller_joins() {
         ..workflow("wf-kid")
     };
     let deduplicated = sys
-        .init_workflow(&kid, Some(at(1, true)), WorkflowIdReusePolicy::Reject)
+        .init_workflow(
+            &kid,
+            Some(InitWorkflowParent::Caller(at(1, true))),
+            WorkflowIdReusePolicy::Reject,
+        )
         .await
         .unwrap_err();
     assert!(
@@ -3376,9 +3389,13 @@ async fn a_refused_child_start_is_recorded_unless_the_caller_joins() {
     );
 
     // The same key for a caller that does not join: the refusal is its answer, and recorded.
-    sys.init_workflow(&kid, Some(at(2, false)), WorkflowIdReusePolicy::Reject)
-        .await
-        .unwrap_err();
+    sys.init_workflow(
+        &kid,
+        Some(InitWorkflowParent::Caller(at(2, false))),
+        WorkflowIdReusePolicy::Reject,
+    )
+    .await
+    .unwrap_err();
     assert!(
         sys.check_step("wf-parent", 2, "checkout")
             .await
@@ -3503,7 +3520,7 @@ async fn a_child_and_its_start_record_are_one_write() {
     };
     sys.init_workflow(
         &workflow("wf-kid"),
-        Some(start),
+        Some(InitWorkflowParent::Caller(start)),
         WorkflowIdReusePolicy::ReturnExisting,
     )
     .await
@@ -3543,7 +3560,7 @@ async fn a_child_and_its_start_record_are_one_write() {
     match sys
         .init_workflow(
             &workflow("wf-second-kid"),
-            Some(clash),
+            Some(InitWorkflowParent::Caller(clash)),
             WorkflowIdReusePolicy::ReturnExisting,
         )
         .await
@@ -4003,7 +4020,7 @@ async fn workflow_children_reach_the_whole_tree() {
             });
         sys.init_workflow(
             &NewWorkflow::new(id),
-            caller,
+            caller.map(InitWorkflowParent::Caller),
             WorkflowIdReusePolicy::ReturnExisting,
         )
         .await
@@ -4045,7 +4062,7 @@ async fn deleting_a_workflow_cascades_to_its_rows() {
             });
         sys.init_workflow(
             &NewWorkflow::new(id),
-            caller,
+            caller.map(InitWorkflowParent::Caller),
             WorkflowIdReusePolicy::ReturnExisting,
         )
         .await
@@ -4109,7 +4126,7 @@ async fn deleting_a_workflow_cascades_to_its_rows() {
             });
         sys.init_workflow(
             &NewWorkflow::new(id),
-            caller,
+            caller.map(InitWorkflowParent::Caller),
             WorkflowIdReusePolicy::ReturnExisting,
         )
         .await
@@ -8048,7 +8065,7 @@ async fn from_workflow_refuses_only_the_callers_own_line() {
                 );
         sys.init_workflow(
             &NewWorkflow::new(id),
-            caller,
+            caller.map(InitWorkflowParent::Caller),
             WorkflowIdReusePolicy::ReturnExisting,
         )
         .await
@@ -17694,7 +17711,7 @@ async fn a_stale_execution_writes_nothing() {
     assert!(refused(
         sys.init_workflow(
             &workflow("wf-child"),
-            Some(InitWorkflowCaller {
+            Some(InitWorkflowParent::Caller(InitWorkflowCaller {
                 parent_workflow_id: id,
                 step_id: 3,
                 step_name: "child",
@@ -17702,7 +17719,7 @@ async fn a_stale_execution_writes_nothing() {
                 owner_xid: stale,
                 codec: &support::TestCodec,
                 deduplication_joins: false,
-            }),
+            })),
             WorkflowIdReusePolicy::ReturnExisting,
         )
         .await,

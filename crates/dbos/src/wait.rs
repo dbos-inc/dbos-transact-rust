@@ -110,10 +110,11 @@
 //! whose arguments changed reads back the answer to the question it asked the first time, exactly
 //! as a [`sleep`](crate::sleep()) whose duration changed keeps the deadline it recorded.
 //!
-//! Outside a workflow the first-wait is not checkpointed either, which is the operator's and the
-//! client's case; inside a *step* it is plain too, by the leaf rule every id-allocating call in
-//! this crate follows. [`StepPlacement`] owns those rules and the argument for each. The all-wait
-//! is the same call in all of these places.
+//! Outside a workflow the first-wait is not checkpointed either, which is the operator's case;
+//! inside a *step* it is plain too, by the leaf rule every id-allocating call in this crate
+//! follows. [`StepPlacement`] owns those rules and the argument for each. The all-wait is the same
+//! call in all of these places. A [`Client`](crate::Client)'s waits follow the same placement rules
+//! and record their own steps, named `DBOSClient.waitFirst` and `DBOSClient.waitAll`.
 //!
 //! # Three surfaces, split by where the caller stands
 //!
@@ -167,6 +168,7 @@
 use std::sync::Arc;
 
 use crate::checkpoint::{PendingStep, StepPlacement, StepPosition, revive};
+use crate::client_step::{AsValue, client_step, names as client_names};
 use crate::db_connection::DbConnection;
 use crate::error::{Error, Result};
 use crate::instance::DBOS;
@@ -324,11 +326,10 @@ pub async fn join_workflows<E: crate::DurableError>(workflow_ids: &[&str]) -> cr
 /// ```
 ///
 /// Anything with the two waits on it goes there, which today is a [`DBOS`] or a
-/// [`Client`](crate::Client) — the macro names the method rather than a type, so a client's
-/// undurable wait and an instance's checkpointed one are the same expansion. **Inside a workflow,
-/// prefer the bare form**: it needs no handle, for the reason a registered closure that captured a
-/// [`DBOS`] would keep the instance alive for the life of the process, and a client's wait inside a
-/// workflow body is not checkpointed and so runs again on every replay.
+/// [`Client`](crate::Client) — the macro names the method rather than a type, so a client's wait
+/// and an instance's are the same expansion. **Inside a workflow, prefer the bare form**: it needs
+/// no handle, for the reason a registered closure that captured a [`DBOS`] would keep the instance
+/// alive for the life of the process.
 ///
 /// One wrinkle belongs to this form alone: an instance answers in the engine's own channel, so the
 /// expansion lifts that error into the caller's, and where nothing else says which channel that is
@@ -610,31 +611,42 @@ impl DBOS {
 /// The same two waits from outside the application.
 ///
 /// Identical to [`DBOS`]'s, with the two differences a client always has: there is no launch
-/// check, because a client is connected or it does not exist; and **nothing is checkpointed**,
-/// because a client has no step counter of its own to agree with a workflow's. Called from inside
-/// a workflow body, a client's wait runs again on replay — the line
-/// [`WorkflowHandle::result`](crate::WorkflowHandle::result) already draws for a client's handle
-/// awaited there.
+/// check, because a client is connected or it does not exist; and a wait made from a workflow body
+/// is a step of that workflow recorded through the workflow's own connection, under a
+/// `DBOSClient.` name, so a replay returns what the first run saw without waiting again. Inside a
+/// step, and outside a workflow, the wait is plain.
 ///
 /// Both waits are here because this is the surface an operator's tool wants most: a client is the
 /// caller most likely to hold a set of ids it did not start.
 impl crate::Client {
     /// Waits until one of these workflows finishes, and reports which.
     ///
-    /// See [`DBOS::select_workflow`]. Nothing is checkpointed, because a client has nothing to
-    /// checkpoint against.
-    pub async fn select_workflow(&self, workflow_ids: &[&str]) -> Result<String> {
-        let (db_conn, placement) = DbConnection::placed(self.db_connection(), "select_workflow")?;
-        DbConnection::select_workflow(&db_conn, placement, workflow_ids).await
+    /// See [`DBOS::select_workflow`]. From a workflow body it is a step, recorded as
+    /// `DBOSClient.waitFirst` with the winner's id.
+    pub fn select_workflow<'a>(&self, workflow_ids: &'a [&'a str]) -> PendingStep<'a, String> {
+        let db_conn = Arc::clone(self.db_connection());
+        client_step(
+            client_names::WAIT_FIRST,
+            Ok(()),
+            move |()| async move {
+                DbConnection::select_workflow(&db_conn, StepPlacement::Outside, workflow_ids).await
+            },
+            AsValue,
+        )
     }
 
     /// Waits until every one of these workflows has finished.
     ///
-    /// See [`DBOS::join_workflows`], which a client reaches by the same body: an all-wait is
-    /// checkpointed nowhere, so this surface differs from that one only in where it finds a
-    /// connection.
-    pub async fn join_workflows(&self, workflow_ids: &[&str]) -> Result<()> {
-        DbConnection::join_workflows(self.db_connection(), workflow_ids).await
+    /// See [`DBOS::join_workflows`], which a client reaches by the same body. From a workflow body
+    /// it is a step, recorded as `DBOSClient.waitAll`, so a replay does not wait again.
+    pub fn join_workflows<'a>(&self, workflow_ids: &'a [&'a str]) -> PendingStep<'a, ()> {
+        let db_conn = Arc::clone(self.db_connection());
+        client_step(
+            client_names::WAIT_ALL,
+            Ok(()),
+            move |()| async move { DbConnection::join_workflows(&db_conn, workflow_ids).await },
+            AsValue,
+        )
     }
 }
 
@@ -680,8 +692,8 @@ impl DbConnection {
     ///
     /// The free [`select_workflow`](fn@crate::select_workflow) and [`DBOS::select_workflow`] differ
     /// only in how they reach a connection and in which error channel they answer in, which is the
-    /// whole of what `built` carries; a [`Client`](crate::Client)'s stays a plain `async fn`,
-    /// because it takes no id and is legitimately driven from anywhere.
+    /// whole of what `built` carries. A [`Client`](crate::Client)'s records its step through
+    /// `client_step` instead, around this wait made with no placement.
     pub(crate) fn pending_select_workflow<'a, E: crate::DurableError + 'a>(
         built: Result<(Arc<Self>, StepPlacement)>,
         workflow_ids: &'a [&'a str],

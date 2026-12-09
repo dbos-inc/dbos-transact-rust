@@ -21,9 +21,9 @@ use crate::registry::{QualifiedWorkflowName, WorkflowRef};
 use crate::rt::AbortHandle;
 use crate::serialization::{EncodedOutput, PayloadEncoding, SerializationFormat, encode_input};
 use crate::sysdb::types::{
-    AwaitedOutcome, ChildStartFailed, DatabaseTime, InitWorkflowCaller, NewWorkflow, Outcome,
-    OutcomeWrite, StepCaller, Timestamp, WorkflowIdReusePolicy, WorkflowInitResult,
-    decode_step_value, validate_positive_duration,
+    AwaitedOutcome, ChildStartFailed, DatabaseTime, InitWorkflowCaller, InitWorkflowParent,
+    NewWorkflow, Outcome, OutcomeWrite, StepCaller, Timestamp, WorkflowIdReusePolicy,
+    WorkflowInitResult, decode_step_value, validate_positive_duration,
 };
 
 /// Attempts before a workflow is parked as `MAX_RECOVERY_ATTEMPTS_EXCEEDED`.
@@ -867,29 +867,33 @@ pub(crate) enum Submitted {
 ///
 /// Shared by everything that creates workflows — [`create`], behind [`WorkflowRef::start_with`],
 /// [`DBOS::enqueue_with`](crate::DBOS::enqueue_with) and a [`Debouncer`](crate::Debouncer), and
-/// [`Client::enqueue_with`](crate::Client::enqueue_with) — which differ in what they do with the
-/// answer and not in how they get it: [`create`] has a parent's launch to record and may have a
-/// body to spawn, a client has neither.
+/// [`insert_enqueued`], behind [`Client::enqueue_with`](crate::Client::enqueue_with) — which
+/// differ in what they do with the answer and not in how they get it: [`create`] has a parent's
+/// launch to record and may have a body to spawn, a client has neither.
 pub(crate) async fn init_or_join(
     db_conn: &DbConnection,
     new: &NewWorkflow<'_>,
     policy: DuplicationPolicy,
     reuse_policy: WorkflowIdReusePolicy,
-    caller: Option<InitWorkflowCaller<'_>>,
+    parent: Option<InitWorkflowParent<'_>>,
 ) -> Result<Submitted> {
     // **Set here, from the policy, whatever the caller passed**, because this loop is what
     // answers a deduplication refusal by joining the key's holder. Under `ReturnExisting` the
     // refusal is not the start's answer, so `init_workflow` must not record it at the parent's
     // step: the caller records the holder it joined there instead, and a second outcome at one
     // step would be nondeterminism.
-    let caller = caller.map(|caller| InitWorkflowCaller {
-        deduplication_joins: policy == DuplicationPolicy::ReturnExisting,
-        ..caller
+    let parent = parent.map(|parent| match parent {
+        InitWorkflowParent::Caller(caller) => InitWorkflowParent::Caller(InitWorkflowCaller {
+            deduplication_joins: policy == DuplicationPolicy::ReturnExisting,
+            ..caller
+        }),
+        id @ InitWorkflowParent::Id(_) => id,
     });
+    let caller = parent.and_then(|parent| parent.caller());
     loop {
         match db_conn
             .sysdb()
-            .init_workflow(new, caller, reuse_policy)
+            .init_workflow(new, parent, reuse_policy)
             .await
         {
             Ok(initialized) => return Ok(Submitted::Created(initialized)),
@@ -924,6 +928,24 @@ pub(crate) async fn init_or_join(
             }
             Err(error) => return Err(Error::from_sysdb(error)),
         }
+    }
+}
+
+/// Inserts a client's enqueued row, and returns the id of the workflow it holds.
+///
+/// `parent_workflow_id` is stored on the row and nothing else: a client's enqueue from a workflow
+/// body records the parent's step afterwards, through the workflow's own connection.
+pub(crate) async fn insert_enqueued(
+    db_conn: &DbConnection,
+    new: &NewWorkflow<'_>,
+    parent_workflow_id: Option<&str>,
+    policy: DuplicationPolicy,
+    reuse_policy: WorkflowIdReusePolicy,
+) -> Result<String> {
+    let parent = parent_workflow_id.map(InitWorkflowParent::Id);
+    match init_or_join(db_conn, new, policy, reuse_policy, parent).await? {
+        Submitted::Created(_) => Ok(new.workflow_id.to_owned()),
+        Submitted::Joined(holder) => Ok(holder),
     }
 }
 
@@ -1406,9 +1428,9 @@ pub(crate) fn placed_workflow_id(chosen: Option<&str>, placement: &StepPlacement
                 step_id: *step_id,
             }),
         ),
-        StepPlacement::Outside
-        | StepPlacement::InsideStep { .. }
-        | StepPlacement::ClientConnection => child_workflow_id(chosen, None),
+        StepPlacement::Outside | StepPlacement::InsideStep { .. } => {
+            child_workflow_id(chosen, None)
+        }
     }
 }
 
@@ -1551,17 +1573,19 @@ pub(crate) async fn create<R, E>(
         // and not only a crash window, since a start is a future and a combinator that races
         // one may drop it part-way — in which a child existed that nothing in its parent
         // pointed at. `None` is a root start, which has no parent and no step to record.
-        parent.as_ref().map(|parent| InitWorkflowCaller {
-            parent_workflow_id: parent.workflow_id(),
-            step_id: parent.step_id,
-            // The step name is the child workflow's bare name; see `Parent::record_child`,
-            // which records the joined case under the same one.
-            step_name: key.name(),
-            started_at,
-            owner_xid: parent.owner_xid(),
-            codec: executor.serializer(),
-            // `init_or_join` sets it from `duplication_policy`: it is what joins.
-            deduplication_joins: Default::default(),
+        parent.as_ref().map(|parent| {
+            InitWorkflowParent::Caller(InitWorkflowCaller {
+                parent_workflow_id: parent.workflow_id(),
+                step_id: parent.step_id,
+                // The step name is the child workflow's bare name; see `Parent::record_child`,
+                // which records the joined case under the same one.
+                step_name: key.name(),
+                started_at,
+                owner_xid: parent.owner_xid(),
+                codec: executor.serializer(),
+                // `init_or_join` sets it from `duplication_policy`: it is what joins.
+                deduplication_joins: Default::default(),
+            })
         }),
     )
     .await
@@ -1888,12 +1912,8 @@ impl StartPlacement {
                 step_id: *step_id,
             }),
             // `Outside` is a root start, which is the common case. `InsideStep` never reaches
-            // here — [`WorkflowRef::place`] turns it into [`Error::InsideStep`] — and
-            // `ClientConnection` cannot arise at all, since the connection the placement was
-            // taken against is this instance's own and a client's is never that.
-            StepPlacement::Outside
-            | StepPlacement::InsideStep { .. }
-            | StepPlacement::ClientConnection => None,
+            // here — [`WorkflowRef::place`] turns it into [`Error::InsideStep`].
+            StepPlacement::Outside | StepPlacement::InsideStep { .. } => None,
         }
     }
 }
@@ -2443,6 +2463,59 @@ mod tests {
 
     use super::*;
     use crate::log_capture::Capture;
+
+    /// An enqueue whose insert committed and is made again under the same creator token
+    /// recognizes its own row, under the reuse policy that refuses every other caller; another
+    /// token is refused. The parent named on the row is stored with no step of it recorded.
+    #[tokio::test]
+    async fn an_enqueue_retried_under_its_creator_token_recognizes_its_row() {
+        let db = dbos_test_support::test_database().await;
+        let client = crate::Client::connect(crate::ClientConfig::new(db.url()))
+            .await
+            .expect("connect failed");
+        let db_conn = client.db_connection();
+        let queue = QueueRequest::new("retried-enqueue");
+        let new = NewWorkflow {
+            name: Some("retried"),
+            ..new_workflow("retried-child", Some(&queue))
+        };
+        let insert = |creator_xid: &'static str| {
+            let new = NewWorkflow {
+                creator_xid: Some(creator_xid),
+                ..new.clone()
+            };
+            async move {
+                insert_enqueued(
+                    db_conn,
+                    &new,
+                    Some("some-parent"),
+                    DuplicationPolicy::Reject,
+                    WorkflowIdReusePolicy::Reject,
+                )
+                .await
+            }
+        };
+        assert_eq!(insert("token").await.unwrap(), "retried-child");
+        assert_eq!(insert("token").await.unwrap(), "retried-child");
+        let refused = insert("another-token").await;
+        assert!(
+            matches!(
+                refused,
+                Err(Error::SystemDatabase(
+                    crate::sysdb::Error::WorkflowIdInUse { .. }
+                ))
+            ),
+            "{refused:?}"
+        );
+        let row = db_conn
+            .sysdb()
+            .get_workflow("retried-child")
+            .await
+            .unwrap()
+            .expect("the row is missing");
+        assert_eq!(row.parent_workflow_id.as_deref(), Some("some-parent"));
+        client.close().await;
+    }
 
     /// A delay or a timeout the row cannot hold is refused with the start's other argument
     /// checks, which run before the start takes a step id.

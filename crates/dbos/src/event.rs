@@ -27,6 +27,7 @@ use serde::de::DeserializeOwned;
 
 use crate::DBOS;
 use crate::checkpoint::{Built, PendingStep, StepPlacement, StepWriter};
+use crate::client_step::{AsEncoded, client_step, names as client_names};
 use crate::context::Ctx;
 use crate::db_connection::DbConnection;
 use crate::error::{DurableError, Error, Result};
@@ -249,9 +250,12 @@ impl crate::Client {
     ///
     /// **The reader a client is built for.** An application publishes progress under a key with
     /// [`set_event`] and anything outside it — an HTTP handler answering "how far along is my
-    /// order?", a test waiting for a workflow to reach a known point — reads it here. Nothing
-    /// about it is checkpointed, because a client has no workflow to checkpoint against and no
-    /// replay to protect: the read is exactly one wait on the database.
+    /// order?", a test waiting for a workflow to reach a known point — reads it here.
+    ///
+    /// From a workflow body the read is one step of that workflow, recorded as
+    /// `DBOSClient.getEvent` with the value as it was published, so a replay returns what the first
+    /// run read, absence included. Inside a step, and outside a workflow, it is one plain wait on
+    /// the database.
     ///
     /// `Ok(None)` means the key was not there when the deadline passed — absence is a value, not
     /// an error, and `Duration::ZERO` makes this a poll: look once, do not wait.
@@ -261,18 +265,25 @@ impl crate::Client {
     /// it is woken by the application's notification, and looks again only once a minute, so
     /// against executors that don't push notifications each wait can take up to a minute. On
     /// CockroachDB it looks every second whatever the setting.
-    pub async fn get_event<T: DeserializeOwned>(
+    pub fn get_event<'a, T: DeserializeOwned + 'a>(
         &self,
-        workflow_id: &str,
-        key: &str,
+        workflow_id: &'a str,
+        key: &'a str,
         timeout: Duration,
-    ) -> Result<Option<T>> {
-        // No caller, and there is no case where there could be one: a client is not a workflow, so
-        // unlike `DBOS::get_event` there is no ambient context to reconcile with this handle's
-        // executor and no `WrongInstance` to refuse.
-        self.db_connection()
-            .get_event(workflow_id, key, timeout, None)
-            .await
+    ) -> PendingStep<'a, Option<T>> {
+        let db_conn = Arc::clone(self.db_connection());
+        client_step(
+            client_names::GET_EVENT,
+            Ok(()),
+            move |()| async move {
+                db_conn
+                    .sysdb()
+                    .get_event(workflow_id, key, timeout, None)
+                    .await
+                    .map_err(Error::from_sysdb)
+            },
+            AsEncoded::new(Arc::clone(self.db_connection())),
+        )
     }
 }
 

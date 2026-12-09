@@ -51,8 +51,12 @@ use std::time::SystemTime;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
-use crate::checkpoint::{PendingStep, StepPlacement, StepWriter};
+use crate::checkpoint::{AnswerCodec, PendingStep, RecordedOutput, StepPlacement, StepWriter};
 use crate::client::Client;
+use crate::client_step::{
+    AsHandle, AsHandles, AsValue, ClientRecord, client_step, names as client_names,
+    refuse_in_workflow_body,
+};
 use crate::context::Ctx;
 use crate::cron::{CronSchedule, firing_id, trigger_id};
 use crate::db_connection::DbConnection;
@@ -61,8 +65,8 @@ use crate::handle::WorkflowHandle;
 use crate::instance::DBOS;
 use crate::registry::{QualifiedWorkflowName, RegistrySnapshot, WorkflowRef};
 use crate::serialization::{
-    Floats, NonFinite, PayloadEncoding, SerializationFormat, Serializer, decode, encode,
-    encode_input,
+    Floats, NonFinite, PayloadEncoding, SerializationFormat, Serializer, decode, decode_tagged,
+    encode, encode_input,
 };
 use crate::sysdb::INTERNAL_QUEUE;
 use crate::sysdb::types::{
@@ -841,88 +845,233 @@ async fn refuse_unknown_queue(
 
 /// The same surface for a process outside the application.
 ///
-/// [`DBOS`]'s methods with a client's two differences: nothing is checkpointed, and nothing checks
-/// the workflow or the queue against a registration, because a client has neither — see
-/// [`ScheduleSpec::for_workflow`]. [`apply_schedules`](Self::apply_schedules),
-/// [`backfill_schedule`](Self::backfill_schedule) and [`trigger_schedule`](Self::trigger_schedule)
-/// are not refused inside a workflow either: a client's call is never recorded, so there is
-/// nothing for a replay to disagree with.
+/// [`DBOS`]'s methods with a client's two differences: a call from a workflow body is a step of
+/// that workflow recorded through the workflow's own connection, under a `DBOSClient.` name, and
+/// nothing checks the workflow or the queue against a registration, because a client has neither —
+/// see [`ScheduleSpec::for_workflow`]. [`backfill_schedule`](Self::backfill_schedule) and
+/// [`trigger_schedule`](Self::trigger_schedule) are refused in a workflow body with
+/// [`Error::InWorkflowBody`], before they take a step id: inside a step they are plain calls.
 impl Client {
-    /// Creates a schedule. See [`DBOS::create_schedule`].
-    pub async fn create_schedule(&self, spec: &ScheduleSpec) -> Result<()> {
-        spec.validate("create a schedule")?;
-        self.db_connection().create_schedule(spec, None).await
+    /// Creates a schedule. See [`DBOS::create_schedule`]. From a workflow body it is a step,
+    /// recorded as `DBOSClient.createSchedule`.
+    pub fn create_schedule<'a>(&self, spec: &'a ScheduleSpec) -> PendingStep<'a, ()> {
+        let db_conn = Arc::clone(self.db_connection());
+        client_step(
+            client_names::CREATE_SCHEDULE,
+            spec.validate("create a schedule"),
+            move |()| async move { db_conn.create_schedule(spec, None).await },
+            AsValue,
+        )
     }
 
     /// Creates or replaces a set of schedules, in one transaction. See [`DBOS::apply_schedules`].
-    pub async fn apply_schedules(&self, specs: &[ScheduleSpec]) -> Result<()> {
-        for spec in specs {
-            spec.validate("apply schedules")?;
-        }
-        self.db_connection().apply_schedules(specs).await
+    /// From a workflow body it is a step, recorded as `DBOSClient.applySchedules`.
+    pub fn apply_schedules<'a>(&self, specs: &'a [ScheduleSpec]) -> PendingStep<'a, ()> {
+        let db_conn = Arc::clone(self.db_connection());
+        let validated = specs
+            .iter()
+            .try_for_each(|spec| spec.validate("apply schedules"));
+        client_step(
+            client_names::APPLY_SCHEDULES,
+            validated,
+            move |()| async move { db_conn.apply_schedules(specs).await },
+            AsValue,
+        )
     }
 
-    /// The schedules matching `filter`. See [`DBOS::list_schedules`].
-    pub async fn list_schedules(&self, filter: &ScheduleFilter<'_>) -> Result<Vec<Schedule>> {
-        let db_conn = self.db_connection();
-        let records = db_conn.list_schedules(filter, None).await?;
-        Ok(records
-            .into_iter()
-            .map(|record| Schedule::from_record(record, db_conn.serializer()))
-            .collect())
+    /// The schedules matching `filter`. See [`DBOS::list_schedules`]. From a workflow body it is a
+    /// step, recorded as `DBOSClient.listSchedules` with the rows read.
+    pub fn list_schedules<'a>(
+        &self,
+        filter: &'a ScheduleFilter<'a>,
+    ) -> PendingStep<'a, Vec<Schedule>> {
+        let db_conn = Arc::clone(self.db_connection());
+        client_step(
+            client_names::LIST_SCHEDULES,
+            Ok(()),
+            move |()| async move { db_conn.list_schedules(filter, None).await },
+            AsSchedules(Arc::clone(self.db_connection())),
+        )
     }
 
-    /// The schedule with this name, or `None`.
-    pub async fn get_schedule(&self, name: &str) -> Result<Option<Schedule>> {
-        let db_conn = self.db_connection();
-        let record = db_conn.get_schedule(name, None).await?;
-        Ok(record.map(|record| Schedule::from_record(record, db_conn.serializer())))
+    /// The schedule with this name, or `None`. From a workflow body it is a step, recorded as
+    /// `DBOSClient.getSchedule` with the row read.
+    pub fn get_schedule<'a>(&self, name: &'a str) -> PendingStep<'a, Option<Schedule>> {
+        let db_conn = Arc::clone(self.db_connection());
+        client_step(
+            client_names::GET_SCHEDULE,
+            Ok(()),
+            move |()| async move { db_conn.get_schedule(name, None).await },
+            AsSchedules(Arc::clone(self.db_connection())),
+        )
     }
 
-    /// Changes a schedule's definition. See [`DBOS::update_schedule`].
-    pub async fn update_schedule(&self, name: &str, change: &ScheduleChange<'_>) -> Result<()> {
-        change.validate(name, "update a schedule")?;
-        let context = change.encode_context(self.db_connection().serializer())?;
-        self.db_connection()
-            .update_schedule(name, change, context.as_deref(), None)
-            .await
+    /// Changes a schedule's definition. See [`DBOS::update_schedule`]. From a workflow body it is a
+    /// step, recorded as `DBOSClient.updateSchedule`.
+    pub fn update_schedule<'a>(
+        &self,
+        name: &'a str,
+        change: &'a ScheduleChange<'a>,
+    ) -> PendingStep<'a, ()> {
+        let db_conn = Arc::clone(self.db_connection());
+        let context = change
+            .validate(name, "update a schedule")
+            .and_then(|()| change.encode_context(db_conn.serializer()));
+        client_step(
+            client_names::UPDATE_SCHEDULE,
+            context,
+            move |context| async move {
+                db_conn
+                    .update_schedule(name, change, context.as_deref(), None)
+                    .await
+            },
+            AsValue,
+        )
     }
 
-    /// Stops a schedule firing. See [`DBOS::pause_schedule`].
-    pub async fn pause_schedule(&self, name: &str) -> Result<()> {
-        self.db_connection()
-            .set_schedule_status(name, ScheduleStatus::Paused, None)
-            .await
+    /// Stops a schedule firing. See [`DBOS::pause_schedule`]. From a workflow body it is a step,
+    /// recorded as `DBOSClient.pauseSchedule`.
+    pub fn pause_schedule<'a>(&self, name: &'a str) -> PendingStep<'a, ()> {
+        let db_conn = Arc::clone(self.db_connection());
+        client_step(
+            client_names::PAUSE_SCHEDULE,
+            Ok(()),
+            move |()| async move {
+                db_conn
+                    .set_schedule_status(name, ScheduleStatus::Paused, None)
+                    .await
+            },
+            AsValue,
+        )
     }
 
-    /// Lets a paused schedule fire again.
-    pub async fn resume_schedule(&self, name: &str) -> Result<()> {
-        self.db_connection()
-            .set_schedule_status(name, ScheduleStatus::Active, None)
-            .await
+    /// Lets a paused schedule fire again. From a workflow body it is a step, recorded as
+    /// `DBOSClient.resumeSchedule`.
+    pub fn resume_schedule<'a>(&self, name: &'a str) -> PendingStep<'a, ()> {
+        let db_conn = Arc::clone(self.db_connection());
+        client_step(
+            client_names::RESUME_SCHEDULE,
+            Ok(()),
+            move |()| async move {
+                db_conn
+                    .set_schedule_status(name, ScheduleStatus::Active, None)
+                    .await
+            },
+            AsValue,
+        )
     }
 
-    /// Deletes a schedule. Deleting one that does not exist is not an error.
-    pub async fn delete_schedule(&self, name: &str) -> Result<()> {
-        self.db_connection().delete_schedule(name, None).await
+    /// Deletes a schedule. Deleting one that does not exist is not an error. From a workflow body
+    /// it is a step, recorded as `DBOSClient.deleteSchedule`.
+    pub fn delete_schedule<'a>(&self, name: &'a str) -> PendingStep<'a, ()> {
+        let db_conn = Arc::clone(self.db_connection());
+        client_step(
+            client_names::DELETE_SCHEDULE,
+            Ok(()),
+            move |()| async move { db_conn.delete_schedule(name, None).await },
+            AsValue,
+        )
     }
 
     /// Enqueues every tick of a schedule strictly between `start` and `end`. See
     /// [`DBOS::backfill_schedule`].
-    pub async fn backfill_schedule<R, E>(
+    ///
+    /// Refused in a workflow body with [`Error::InWorkflowBody`]; call it from a step.
+    pub fn backfill_schedule<'a, R: 'a, E: 'a>(
         &self,
-        name: &str,
+        name: &'a str,
         start: SystemTime,
         end: SystemTime,
-    ) -> Result<Vec<WorkflowHandle<R, E>>> {
-        self.db_connection()
-            .backfill_schedule(name, start, end, None)
-            .await
+    ) -> PendingStep<'a, Vec<WorkflowHandle<R, E>>> {
+        let db_conn = Arc::clone(self.db_connection());
+        client_step(
+            client_names::BACKFILL_SCHEDULE,
+            refuse_in_workflow_body(client_names::BACKFILL_SCHEDULE),
+            move |()| async move { db_conn.backfill_schedule(name, start, end, None).await },
+            AsHandles(Arc::clone(self.db_connection())),
+        )
     }
 
     /// Enqueues one run of a schedule's workflow now. See [`DBOS::trigger_schedule`].
-    pub async fn trigger_schedule<R, E>(&self, name: &str) -> Result<WorkflowHandle<R, E>> {
-        self.db_connection().trigger_schedule(name, None).await
+    ///
+    /// Refused in a workflow body with [`Error::InWorkflowBody`]; call it from a step.
+    pub fn trigger_schedule<'a, R: 'a, E: 'a>(
+        &self,
+        name: &'a str,
+    ) -> PendingStep<'a, WorkflowHandle<R, E>> {
+        let db_conn = Arc::clone(self.db_connection());
+        client_step(
+            client_names::TRIGGER_SCHEDULE,
+            refuse_in_workflow_body(client_names::TRIGGER_SCHEDULE),
+            move |()| async move { db_conn.trigger_schedule(name, None).await },
+            AsHandle(Arc::clone(self.db_connection())),
+        )
+    }
+}
+
+/// Schedules, recorded as the rows they were read from and built with the client's serializer.
+struct AsSchedules(Arc<DbConnection>);
+
+impl AnswerCodec<Vec<ScheduleRecord>> for AsSchedules {
+    type Out = Vec<Schedule>;
+
+    fn encode<'a>(
+        &self,
+        answer: &'a Vec<ScheduleRecord>,
+        serializer: &'a Serializer,
+    ) -> Result<RecordedOutput<'a>> {
+        RecordedOutput::encoded(answer, serializer, "schedules")
+    }
+
+    fn decode(
+        &self,
+        output: Option<&str>,
+        tag: Option<&str>,
+        serializer: &Serializer,
+    ) -> Result<Vec<Schedule>> {
+        let records: Vec<ScheduleRecord> = decode_tagged(output, tag, serializer, "schedules")?;
+        Ok(records.into_iter().map(|r| self.schedule(r)).collect())
+    }
+}
+
+impl ClientRecord<Vec<ScheduleRecord>> for AsSchedules {
+    fn finish(self, answer: Vec<ScheduleRecord>) -> Result<Vec<Schedule>> {
+        Ok(answer.into_iter().map(|r| self.schedule(r)).collect())
+    }
+}
+
+impl AnswerCodec<Option<ScheduleRecord>> for AsSchedules {
+    type Out = Option<Schedule>;
+
+    fn encode<'a>(
+        &self,
+        answer: &'a Option<ScheduleRecord>,
+        serializer: &'a Serializer,
+    ) -> Result<RecordedOutput<'a>> {
+        RecordedOutput::encoded(answer, serializer, "schedule")
+    }
+
+    fn decode(
+        &self,
+        output: Option<&str>,
+        tag: Option<&str>,
+        serializer: &Serializer,
+    ) -> Result<Option<Schedule>> {
+        let record: Option<ScheduleRecord> = decode_tagged(output, tag, serializer, "schedule")?;
+        Ok(record.map(|r| self.schedule(r)))
+    }
+}
+
+impl ClientRecord<Option<ScheduleRecord>> for AsSchedules {
+    fn finish(self, answer: Option<ScheduleRecord>) -> Result<Option<Schedule>> {
+        Ok(answer.map(|r| self.schedule(r)))
+    }
+}
+
+impl AsSchedules {
+    /// `record` as a schedule, built with the client's serializer.
+    fn schedule(&self, record: ScheduleRecord) -> Schedule {
+        Schedule::from_record(record, self.0.serializer())
     }
 }
 

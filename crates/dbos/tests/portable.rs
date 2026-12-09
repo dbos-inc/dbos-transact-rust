@@ -947,7 +947,8 @@ async fn a_start_of_an_existing_row_runs_it_in_its_own_encoding() {
 }
 
 /// A client called from a workflow body is still a client: its send takes the client's own
-/// serializer, not the surrounding workflow's format.
+/// serializer, not the surrounding workflow's format. The send is a `DBOSClient.send` step of the
+/// workflow.
 #[tokio::test]
 async fn a_client_inside_a_workflow_sends_as_a_client() {
     let db = test_database().await;
@@ -967,7 +968,10 @@ async fn a_client_inside_a_workflow_sends_as_a_client() {
     };
     dbos.launch().await.expect("launch failed");
 
-    let id = relay.run(()).await.unwrap();
+    let id = tokio::time::timeout(Duration::from_secs(30), relay.run(()))
+        .await
+        .expect("the relay did not finish")
+        .unwrap();
     assert_eq!(
         scalar(
             &db,
@@ -977,6 +981,16 @@ async fn a_client_inside_a_workflow_sends_as_a_client() {
         .await
         .as_deref(),
         Some("rust_serde")
+    );
+    assert_eq!(
+        scalar(
+            &db,
+            r#"SELECT function_name FROM "dbos"."operation_outputs" WHERE workflow_uuid = $1"#,
+            &id
+        )
+        .await
+        .as_deref(),
+        Some("DBOSClient.send")
     );
     dbos.shutdown().await;
 }

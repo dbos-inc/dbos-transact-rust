@@ -1788,15 +1788,11 @@ async fn a_client_lists_tags_and_delays_workflows() {
     client.close().await;
 }
 
-/// **A client's management call inside a workflow is not a step, where the same call on `DBOS`
-/// is.**
-///
-/// The line this crate already draws for a client's handle and its `get_event`, checked for the
-/// operator surface: the step id would have to come from an ambient context belonging to an
-/// instance the client is not. So the workflow records nothing, and a replay would make the call
-/// again.
+/// **A client's management call inside a workflow body is a step of that workflow**, recorded as
+/// `DBOSClient.cancelWorkflow` through the workflow's own connection, while the cancel itself goes
+/// through the client's.
 #[tokio::test]
-async fn a_clients_management_call_inside_a_workflow_is_not_a_step() {
+async fn a_clients_management_call_inside_a_workflow_is_a_step() {
     let db = test_database().await;
     let dbos = DBOS::new(config("client-inside", &db));
     let client = client("client-inside", &db).await;
@@ -1831,16 +1827,19 @@ async fn a_clients_management_call_inside_a_workflow_is_not_a_step() {
         .expect("enqueue failed");
 
     let operator_id = "the-client-operator";
-    operator
-        .run_with(
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        operator.run_with(
             target_id.to_owned(),
             dbos::RunOptions {
                 workflow_id: Some(operator_id),
                 ..Default::default()
             },
-        )
-        .await
-        .expect("the operator workflow failed");
+        ),
+    )
+    .await
+    .expect("the operator workflow did not finish")
+    .expect("the operator workflow failed");
 
     let reader = reader(&db).await;
     assert_eq!(
@@ -1853,13 +1852,17 @@ async fn a_clients_management_call_inside_a_workflow_is_not_a_step() {
         WorkflowStatus::Cancelled,
         "the client's cancel did not reach the row",
     );
-    assert!(
-        reader
-            .list_workflow_steps(operator_id, true, None, None, None)
-            .await
-            .expect("read failed")
-            .is_empty(),
-        "a client's call was checkpointed into the calling workflow's step sequence",
+    let steps = reader
+        .list_workflow_steps(operator_id, true, None, None, None)
+        .await
+        .expect("read failed");
+    assert_eq!(
+        steps
+            .iter()
+            .map(|step| (step.step_id, step.step_name.as_str(), step.error.is_some()))
+            .collect::<Vec<_>>(),
+        [(0, "DBOSClient.cancelWorkflow", false)],
+        "the client's call is not the calling workflow's first step",
     );
 
     client.close().await;

@@ -57,14 +57,14 @@ pub(crate) struct DbConnection {
 ///
 /// The one thing a connection remembers about where it came from, and it is remembered for one
 /// question: when a workflow awaits a handle whose connection is not its own, is that a mistake or
-/// a plain wait? Two instances of an application disagreeing is the mistake — each has a step
+/// a client's call? Two instances of an application disagreeing is the mistake — each has a step
 /// counter the other cannot see, and the caller meant one of them. A client is not a second
-/// instance of anything: it has no executor, no counter and nothing to checkpoint against, so a
-/// workflow reaching through one is doing the only thing a client can do.
+/// instance of anything: it has no executor and no counter, so a workflow reaching through one
+/// records the call as a `DBOSClient.` step through its own connection.
 ///
-/// Nothing else asks, which is why this is a flag on the connection rather than a second type: a
-/// client's connection and an application's differ in the settings above and in nothing a call
-/// through them has to branch on.
+/// Only a handle asks, which is why this is a flag on the connection rather than a second type: a
+/// client's connection and an application's differ in the settings above and in nothing else a
+/// call through them has to branch on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Owner {
     /// An [`Executor`](crate::Executor)'s: the connection an application runs its workflows
