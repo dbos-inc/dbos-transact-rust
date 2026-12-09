@@ -449,14 +449,14 @@ pub trait SystemDatabase: Send + Sync {
         caller: Option<StepCaller<'_>>,
     ) -> Result<(), Error>;
 
-    /// Replaces a workflow's attributes, clears them, or merges keys into them; see
-    /// [`AttributeUpdate`].
+    /// Replaces each workflow's attributes, clears them, or merges keys into them and deletes keys
+    /// from them; see [`AttributeUpdate`]. An id listed twice counts once.
     ///
     /// A merge is one statement, so concurrent merges of different keys never lose each other's.
     ///
-    /// An id no workflow has is [`Error::NonExistentWorkflow`], for either form; a workflow that
-    /// exists is updated whatever its
-    /// attributes were.
+    /// **All or nothing.** Ids no workflow has are [`Error::NonExistentWorkflow`], for either form,
+    /// naming every one of them in the order listed, and no workflow is changed. A workflow that
+    /// exists is updated whatever its attributes were.
     ///
     /// `caller` names the workflow step this runs as, when a workflow is doing it. Given one, the
     /// write and its step checkpoint **commit together** — see
@@ -464,7 +464,7 @@ pub trait SystemDatabase: Send + Sync {
     /// surface takes it.
     async fn update_workflow_attributes(
         &self,
-        workflow_id: &str,
+        workflow_ids: &[&str],
         update: AttributeUpdate<'_>,
         caller: Option<StepCaller<'_>>,
     ) -> Result<(), Error>;
