@@ -346,6 +346,50 @@ impl EnterpriseEngine {
             .await?;
         Ok(handle.workflow_id().to_owned())
     }
+
+    /// Enqueues a workflow whose input a client encoded, as a [`Client`](crate::Client)'s enqueue
+    /// inserts it, and returns the id of the workflow now holding the enqueue: its own, or the
+    /// holder of its deduplication id under
+    /// [`DuplicationPolicy::ReturnExisting`](crate::DuplicationPolicy::ReturnExisting). What a
+    /// client's `enqueue` message asks for.
+    pub async fn enqueue(&self, enqueue: &EncodedEnqueue<'_>) -> Result<String> {
+        enqueue.options.validate(enqueue.workflow)?;
+        crate::enqueue::insert_encoded(&self.db_conn, enqueue, None).await
+    }
+
+    /// Whether this executor can decode a value stored under the format `name`: the built-in
+    /// formats, no name at all, and its configured serializer's. An empty name is none of them.
+    pub fn reads_serialization(&self, name: Option<&str>) -> bool {
+        name != Some("")
+            && crate::serialization::PayloadEncoding::of::<crate::Error>(
+                name,
+                self.db_conn.serializer(),
+            )
+            .is_ok()
+    }
+}
+
+/// A workflow to enqueue whose input arrived encoded, for [`EnterpriseEngine::enqueue`].
+#[derive(Debug, Clone)]
+pub struct EncodedEnqueue<'a> {
+    /// The workflow to run, by name.
+    pub workflow: &'a crate::QualifiedWorkflowName,
+    /// The queue and the row's settings. Its `serialization` is unused: the input is encoded.
+    /// A `None` `workflow_id` draws a new id on every call, so a sender that may send the same
+    /// enqueue again must choose the id, or the second one enqueues a second workflow.
+    pub options: crate::EnqueueOptions<'a>,
+    /// The arguments, as the client encoded them.
+    pub input: Option<&'a str>,
+    /// The input's format name, stored as given.
+    pub serialization: Option<&'a str>,
+    /// The principal the client names, stored as given.
+    pub authenticated_user: Option<&'a str>,
+    /// That principal's roles, stored as given.
+    pub authenticated_roles: Vec<&'a str>,
+    /// Stored on the row, with no step of the parent recorded here.
+    pub parent_workflow_id: Option<&'a str>,
+    /// The token every attempt of this enqueue presents; `None` draws one.
+    pub creator_xid: Option<&'a str>,
 }
 
 /// The system database as a Postgres pool, for the SQL the enterprise crate owns.
@@ -691,5 +735,83 @@ mod tests {
         );
         assert!(!printed.contains("s3cret-key"), "{printed}");
         assert!(printed.contains(r#"key: "<redacted>""#), "{printed}");
+    }
+
+    /// JSON under a name of its own.
+    #[derive(Debug)]
+    struct Named;
+
+    impl crate::CustomSerializer for Named {
+        fn name(&self) -> &str {
+            "named_json"
+        }
+
+        fn serialize(
+            &self,
+            value: crate::Payload<'_>,
+        ) -> std::result::Result<String, Box<dyn std::error::Error + Send + Sync>> {
+            Ok(serde_json::to_string(&value)?)
+        }
+
+        fn deserialize(
+            &self,
+            text: &str,
+            into: crate::PayloadSlot<'_>,
+        ) -> std::result::Result<(), Box<dyn std::error::Error + Send + Sync>> {
+            let mut deserializer = serde_json::Deserializer::from_str(text);
+            into.fill(&mut deserializer)?;
+            Ok(deserializer.end()?)
+        }
+    }
+
+    const FORMAT_NAMES: [Option<&str>; 6] = [
+        Some("rust_serde"),
+        Some("portable_json"),
+        None,
+        Some("named_json"),
+        Some("unknown_json"),
+        Some(""),
+    ];
+
+    /// Keeps whether the engine it is handed reads each of `FORMAT_NAMES`, and builds no
+    /// connection.
+    struct Reads(Arc<std::sync::Mutex<Vec<bool>>>);
+
+    impl EnterpriseProvider for Reads {
+        fn conductor(
+            &self,
+            engine: EnterpriseEngine,
+            _: ConductorOptions,
+        ) -> Result<Box<dyn ConductorConnection>> {
+            *self.0.lock().unwrap() = FORMAT_NAMES
+                .iter()
+                .map(|name| engine.reads_serialization(*name))
+                .collect();
+            Err(crate::Error::Config("no Conductor here".to_owned()))
+        }
+    }
+
+    #[tokio::test]
+    async fn the_engine_reads_the_built_in_formats_no_name_and_its_own_serializer_s() {
+        let db = dbos_test_support::test_database().await;
+        let read = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let dbos = crate::DBOS::new(Config {
+            migrate: false,
+            app_version: Some("1".to_owned()),
+            conductor_key: Some("key".to_owned()),
+            conductor_url: Some("ws://127.0.0.1:9/conductor/v1alpha1".to_owned()),
+            enterprise: Some(Enterprise::new(Reads(Arc::clone(&read)))),
+            serializer: crate::Serializer::custom(Named),
+            ..Config::new("reads-serialization-app", db.url())
+        });
+        assert!(
+            dbos.launch().await.is_err(),
+            "the provider builds no connection"
+        );
+        assert_eq!(
+            *read.lock().unwrap(),
+            [true, true, true, true, false, false],
+            "{FORMAT_NAMES:?}"
+        );
     }
 }

@@ -21,6 +21,7 @@ use tracing::Instrument;
 use crate::checkpoint::{PendingStep, StepPlacement, revive};
 use crate::client_step::names;
 use crate::db_connection::DbConnection;
+use crate::enterprise::EncodedEnqueue;
 use crate::error::{Error, Result};
 use crate::handle::WorkflowHandle;
 use crate::identity::refuse_app_name;
@@ -386,68 +387,69 @@ impl Client {
     {
         let client = Arc::clone(self.db_connection());
         let built = input.and_then(|input| {
-            let attributes = encode_attributes(options.attributes)?;
-            Ok(((input, attributes), StepPlacement::here()))
+            // The insert encodes them again; checked here so they are refused before the step.
+            encode_attributes(options.attributes)?;
+            Ok((input, StepPlacement::here()))
         });
-        PendingStep::placed(
-            name,
-            built,
-            move |(input, attributes), placement| async move {
-                let enqueue = ClientEnqueue {
-                    workflow: &workflow,
-                    input: &input.input,
-                    encoding: &input.encoding,
-                    attributes: attributes.as_deref(),
-                    options: &options,
-                    debounce: None,
-                };
-                let (StepPlacement::Recorded { ctx, step_id }, Some(db_conn)) =
-                    (&placement, placement.recorder())
-                else {
-                    let workflow_id = enqueue.insert_as_root(&client).await?;
-                    return Ok(WorkflowHandle::polling(client, workflow_id, true));
-                };
-                if let Some(recorded) = placement.check(db_conn, name).await? {
-                    if let Some(error) = recorded.error {
-                        let tag = recorded.serialization.as_deref();
-                        return Err(revive(&error, tag, db_conn.serializer(), name));
-                    }
-                    let child = recorded.child_workflow_id.ok_or_else(|| {
-                        Error::SystemDatabase(crate::sysdb::Error::Malformed(format!(
-                            "the enqueue at step {step_id} of {} names no child",
-                            ctx.workflow_id()
-                        )))
-                    })?;
-                    return Ok(WorkflowHandle::polling(client, child, false));
+        PendingStep::placed(name, built, move |input, placement| async move {
+            let (StepPlacement::Recorded { ctx, step_id }, Some(db_conn)) =
+                (&placement, placement.recorder())
+            else {
+                let enqueue = client_enqueue(&workflow, &input.input, &input.encoding, options);
+                let workflow_id = insert_encoded(&client, &enqueue, None).await?;
+                return Ok(WorkflowHandle::polling(client, workflow_id, true));
+            };
+            if let Some(recorded) = placement.check(db_conn, name).await? {
+                if let Some(error) = recorded.error {
+                    let tag = recorded.serialization.as_deref();
+                    return Err(revive(&error, tag, db_conn.serializer(), name));
                 }
-                let app_name = ctx.executor().app_name();
-                let parent_id = ctx.workflow_id();
-                let workflow_id = placed_workflow_id(options.workflow_id, &placement);
-                // Named after the parent's step, so an enqueue that runs again recognises its own row.
-                let creator_xid = format!("{app_name}::{parent_id}:{step_id}");
-                let started_at = Timestamp::now();
-                let inserted = enqueue
-                    .insert(&client, &workflow_id, Some(parent_id), &creator_xid)
-                    .await;
-                let child = match inserted {
-                    Ok(child) => child,
-                    Err(error) => return Err(placement.fail(name, started_at, error).await),
-                };
-                db_conn
-                    .sysdb()
-                    .record_child_workflow(
-                        parent_id,
-                        &child,
-                        *step_id,
-                        name,
-                        Some(started_at),
-                        ctx.owner_xid(),
-                    )
-                    .await
-                    .map_err(Error::from_sysdb)?;
-                Ok(WorkflowHandle::polling(client, child, true))
-            },
-        )
+                let child = recorded.child_workflow_id.ok_or_else(|| {
+                    Error::SystemDatabase(crate::sysdb::Error::Malformed(format!(
+                        "the enqueue at step {step_id} of {} names no child",
+                        ctx.workflow_id()
+                    )))
+                })?;
+                return Ok(WorkflowHandle::polling(client, child, false));
+            }
+            let app_name = ctx.executor().app_name();
+            let parent_id = ctx.workflow_id();
+            let workflow_id = placed_workflow_id(options.workflow_id, &placement);
+            // Named after the parent's step, so an enqueue that runs again recognises its own row.
+            let creator_xid = format!("{app_name}::{parent_id}:{step_id}");
+            let started_at = Timestamp::now();
+            let enqueue = EncodedEnqueue {
+                parent_workflow_id: Some(parent_id),
+                creator_xid: Some(&creator_xid),
+                ..client_enqueue(
+                    &workflow,
+                    &input.input,
+                    &input.encoding,
+                    EnqueueOptions {
+                        workflow_id: Some(&workflow_id),
+                        ..options
+                    },
+                )
+            };
+            let inserted = insert_encoded(&client, &enqueue, None).await;
+            let child = match inserted {
+                Ok(child) => child,
+                Err(error) => return Err(placement.fail(name, started_at, error).await),
+            };
+            db_conn
+                .sysdb()
+                .record_child_workflow(
+                    parent_id,
+                    &child,
+                    *step_id,
+                    name,
+                    Some(started_at),
+                    ctx.owner_xid(),
+                )
+                .await
+                .map_err(Error::from_sysdb)?;
+            Ok(WorkflowHandle::polling(client, child, true))
+        })
     }
 
     /// An enqueue from an input already encoded in `encoding`, as a plain call: what a
@@ -463,17 +465,8 @@ impl Client {
         options: EnqueueOptions<'_>,
         debounce: Option<Debounced>,
     ) -> Result<WorkflowHandle<R, E>> {
-        let attributes = encode_attributes(options.attributes)?;
-        let workflow_id = ClientEnqueue {
-            workflow,
-            input,
-            encoding: &encoding,
-            attributes: attributes.as_deref(),
-            options: &options,
-            debounce,
-        }
-        .insert_as_root(self.db_connection())
-        .await?;
+        let enqueue = client_enqueue(workflow, input, &encoding, options);
+        let workflow_id = insert_encoded(self.db_connection(), &enqueue, debounce).await?;
         Ok(WorkflowHandle::polling(
             Arc::clone(self.db_connection()),
             workflow_id,
@@ -488,103 +481,112 @@ struct EncodedInput {
     encoding: PayloadEncoding,
 }
 
-/// A client's enqueue, encoded: everything its row is made of but the ids.
-struct ClientEnqueue<'r> {
+/// A client's own enqueue of `input`: no principal, and no parent or token until one is set.
+fn client_enqueue<'r>(
     workflow: &'r QualifiedWorkflowName,
     input: &'r str,
     encoding: &'r PayloadEncoding,
-    attributes: Option<&'r str>,
-    options: &'r EnqueueOptions<'r>,
-    debounce: Option<Debounced>,
+    options: EnqueueOptions<'r>,
+) -> EncodedEnqueue<'r> {
+    EncodedEnqueue {
+        workflow,
+        options,
+        input: Some(input),
+        serialization: Some(encoding.name()),
+        authenticated_user: None,
+        authenticated_roles: Vec::new(),
+        parent_workflow_id: None,
+        creator_xid: None,
+    }
 }
 
-impl ClientEnqueue<'_> {
-    /// Inserts the row with no parent, under the options' id or a generated one, and returns the
-    /// id of the workflow the caller now holds.
-    async fn insert_as_root(&self, db_conn: &DbConnection) -> Result<String> {
-        // Generated once, outside every retry: a second attempt under a fresh id or token would
-        // enqueue a *second* workflow if the first insert had in fact landed.
-        let generated;
-        let workflow_id = match self.options.workflow_id {
-            Some(id) => id,
-            None => {
-                generated = uuid::Uuid::new_v4().to_string();
-                &generated
-            }
-        };
-        let creator_xid = uuid::Uuid::new_v4().to_string();
-        self.insert(db_conn, workflow_id, None, &creator_xid).await
-    }
-
-    /// Inserts the row under `workflow_id`, naming `parent_workflow_id` as its parent and
-    /// presenting `creator_xid`, and returns the id of the workflow the caller now holds.
-    async fn insert(
-        &self,
-        db_conn: &DbConnection,
-        workflow_id: &str,
-        parent_workflow_id: Option<&str>,
-        creator_xid: &str,
-    ) -> Result<String> {
-        let options = self.options;
-        let new = NewWorkflow {
-            name: Some(self.workflow.name()),
-            class_name: self.workflow.class_name(),
-            config_name: self.workflow.config_name(),
-            input: Some(self.input),
-            serialization: Some(self.encoding.name()),
-            // **Nobody claims it.** A client runs nothing, and a queued row's executor is stamped
-            // by whichever one dequeues it — writing a claimant here would name a process that is
-            // never going to run it.
-            executor_id: None,
-            // The enqueue's own, then this client's. Naming another application deliberately is
-            // what lets a tool hand work to an application it is not; naming none at all writes an
-            // unclaimed row, which any application may run.
-            application_name: options.app_name.or_else(|| db_conn.app_name()),
-            // **Only if the caller said so.** A version pins the row to executors running exactly
-            // that code, and a client has no version of its own to offer — see
-            // [`EnqueueOptions::app_version`].
-            application_version: options.app_version,
-            // A budget, never a deadline: a queued workflow's deadline is computed on dequeue, so
-            // the wait in the queue is not part of the budget. `start_with` writes the pair the
-            // same way for the same reason. A client inherits no deadline, so `Inherit` is no
-            // timeout.
-            timeout: options.timeout.budget(),
-            deadline: None,
-            attributes: self.attributes,
-            is_debounced: self.debounce.is_some(),
-            debounce_timeout: self.debounce.and_then(|debounce| debounce.timeout),
-            creator_xid: Some(creator_xid),
-            // Always `Some`: a client cannot run a workflow, so every enqueue it makes names a
-            // queue — which is the difference from `start_with`, where the same base takes `None`.
-            ..new_workflow(workflow_id, Some(&options.queue_request()))
-        };
-        let holder = insert_enqueued(
-            db_conn,
-            &new,
-            parent_workflow_id,
-            options.duplication_policy,
-            options.workflow_id_reuse_policy,
-        )
-        .await
-        .map_err(|error| refused_start(Some(options.queue_name), error))?;
-        if holder == workflow_id {
-            tracing::debug!(
-                workflow_id,
-                workflow = %self.workflow,
-                queue = options.queue_name,
-                "the workflow is enqueued"
-            );
-        } else {
-            // The key was held and this caller asked to join whoever holds it, so the handle
-            // names that workflow rather than the id this call offered.
-            tracing::debug!(
-                workflow_id = holder,
-                deduplication_id = options.deduplication_id,
-                "the deduplication key is held; the handle joins its holder"
-            );
+/// Inserts `enqueue`'s row with its input as given, and returns the id of the workflow the caller
+/// now holds. The caller validates the options; `debounce` marks the row a debounced one.
+pub(crate) async fn insert_encoded(
+    db_conn: &DbConnection,
+    enqueue: &EncodedEnqueue<'_>,
+    debounce: Option<Debounced>,
+) -> Result<String> {
+    let options = &enqueue.options;
+    let attributes = encode_attributes(options.attributes)?;
+    // Generated once, outside every retry: a second attempt under a fresh id or token would
+    // enqueue a *second* workflow if the first insert had in fact landed.
+    let generated;
+    let workflow_id = match options.workflow_id {
+        Some(id) => id,
+        None => {
+            generated = uuid::Uuid::new_v4().to_string();
+            &generated
         }
-        Ok(holder)
+    };
+    let drawn;
+    let creator_xid = match enqueue.creator_xid {
+        Some(creator_xid) => creator_xid,
+        None => {
+            drawn = uuid::Uuid::new_v4().to_string();
+            &drawn
+        }
+    };
+    let new = NewWorkflow {
+        name: Some(enqueue.workflow.name()),
+        class_name: enqueue.workflow.class_name(),
+        config_name: enqueue.workflow.config_name(),
+        input: enqueue.input,
+        serialization: enqueue.serialization,
+        authenticated_user: enqueue.authenticated_user,
+        authenticated_roles: enqueue.authenticated_roles.clone(),
+        // **Nobody claims it.** A client runs nothing, and a queued row's executor is stamped
+        // by whichever one dequeues it — writing a claimant here would name a process that is
+        // never going to run it.
+        executor_id: None,
+        // The enqueue's own, then this client's. Naming another application deliberately is
+        // what lets a tool hand work to an application it is not; naming none at all writes an
+        // unclaimed row, which any application may run.
+        application_name: options.app_name.or_else(|| db_conn.app_name()),
+        // **Only if the caller said so.** A version pins the row to executors running exactly
+        // that code, and a client has no version of its own to offer — see
+        // [`EnqueueOptions::app_version`].
+        application_version: options.app_version,
+        // A budget, never a deadline: a queued workflow's deadline is computed on dequeue, so
+        // the wait in the queue is not part of the budget. `start_with` writes the pair the
+        // same way for the same reason. A client inherits no deadline, so `Inherit` is no
+        // timeout.
+        timeout: options.timeout.budget(),
+        deadline: None,
+        attributes: attributes.as_deref(),
+        is_debounced: debounce.is_some(),
+        debounce_timeout: debounce.and_then(|debounce| debounce.timeout),
+        creator_xid: Some(creator_xid),
+        // Always `Some`: a client cannot run a workflow, so every enqueue it makes names a
+        // queue — which is the difference from `start_with`, where the same base takes `None`.
+        ..new_workflow(workflow_id, Some(&options.queue_request()))
+    };
+    let holder = insert_enqueued(
+        db_conn,
+        &new,
+        enqueue.parent_workflow_id,
+        options.duplication_policy,
+        options.workflow_id_reuse_policy,
+    )
+    .await
+    .map_err(|error| refused_start(Some(options.queue_name), error))?;
+    if holder == workflow_id {
+        tracing::debug!(
+            workflow_id,
+            workflow = %enqueue.workflow,
+            queue = options.queue_name,
+            "the workflow is enqueued"
+        );
+    } else {
+        // The key was held and this caller asked to join whoever holds it, so the handle
+        // names that workflow rather than the id this call offered.
+        tracing::debug!(
+            workflow_id = holder,
+            deduplication_id = options.deduplication_id,
+            "the deduplication key is held; the handle joins its holder"
+        );
     }
+    Ok(holder)
 }
 
 /// The client's enqueue, from an application: a workflow named rather than registered, recorded as
@@ -807,5 +809,125 @@ mod tests {
             }
         );
         assert_eq!(options.workflow_id, Some("order-42"));
+    }
+
+    /// An encoded enqueue stores its input, format, identity and parent as given, under the
+    /// writer's application unless it names one, joins a deduplication key's holder when asked,
+    /// and is recognised by its token when it comes again.
+    #[tokio::test]
+    async fn an_encoded_enqueue_stores_its_row_as_given() {
+        let db = dbos_test_support::test_database().await;
+        let client = Client::connect(crate::ClientConfig {
+            app_name: Some("encoded-app".to_owned()),
+            ..crate::ClientConfig::new(db.url())
+        })
+        .await
+        .expect("connect failed");
+        let db_conn = client.db_connection();
+        let workflow = QualifiedWorkflowName::instance("encoded", "Box", "");
+        let attributes = serde_json::Map::from_iter([("tenant".to_owned(), "acme".into())]);
+        let enqueue = EncodedEnqueue {
+            workflow: &workflow,
+            options: EnqueueOptions {
+                workflow_id: Some("encoded-child"),
+                deduplication_id: Some("encoded-key"),
+                duplication_policy: DuplicationPolicy::ReturnExisting,
+                attributes: Some(&attributes),
+                ..EnqueueOptions::new("encoded-queue")
+            },
+            input: Some("[1]"),
+            serialization: None,
+            authenticated_user: Some("alice"),
+            authenticated_roles: vec!["admin", "ops"],
+            parent_workflow_id: Some("elsewhere"),
+            creator_xid: Some("token"),
+        };
+        assert_eq!(
+            insert_encoded(db_conn, &enqueue, None).await.unwrap(),
+            "encoded-child"
+        );
+        let row = db_conn
+            .sysdb()
+            .get_workflow("encoded-child")
+            .await
+            .unwrap()
+            .expect("the row is missing");
+        assert_eq!(row.name.as_deref(), Some("encoded"));
+        assert_eq!(row.class_name.as_deref(), Some("Box"));
+        assert_eq!(row.config_name, None);
+        assert_eq!(row.input.as_deref(), Some("[1]"));
+        assert_eq!(row.serialization, None);
+        assert_eq!(row.authenticated_user.as_deref(), Some("alice"));
+        assert_eq!(row.authenticated_roles, ["admin", "ops"]);
+        assert_eq!(row.parent_workflow_id.as_deref(), Some("elsewhere"));
+        assert_eq!(row.app_name.as_deref(), Some("encoded-app"));
+        assert_eq!(row.queue_name.as_deref(), Some("encoded-queue"));
+        let stored: serde_json::Value =
+            serde_json::from_str(row.attributes.as_deref().expect("no attributes")).unwrap();
+        assert_eq!(stored, serde_json::json!({"tenant": "acme"}));
+
+        // Another workflow under the same key joins the holder.
+        let joined = EncodedEnqueue {
+            options: EnqueueOptions {
+                workflow_id: Some("encoded-second"),
+                app_name: Some("other-app"),
+                ..enqueue.options.clone()
+            },
+            serialization: Some("portable_json"),
+            creator_xid: None,
+            ..enqueue.clone()
+        };
+        assert_eq!(
+            insert_encoded(db_conn, &joined, None).await.unwrap(),
+            "encoded-child"
+        );
+        assert!(
+            db_conn
+                .sysdb()
+                .get_workflow("encoded-second")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        // The same enqueue again under `Reject` recognises its row by its token; another token is
+        // refused.
+        let retried = EncodedEnqueue {
+            options: EnqueueOptions {
+                workflow_id_reuse_policy: WorkflowIdReusePolicy::Reject,
+                ..enqueue.options.clone()
+            },
+            ..enqueue.clone()
+        };
+        assert_eq!(
+            insert_encoded(db_conn, &retried, None).await.unwrap(),
+            "encoded-child"
+        );
+        let foreign = EncodedEnqueue {
+            creator_xid: Some("another-token"),
+            ..retried.clone()
+        };
+        assert!(matches!(
+            insert_encoded(db_conn, &foreign, None).await,
+            Err(Error::SystemDatabase(crate::sysdb::Error::WorkflowIdInUse { workflow_id, .. }))
+                if workflow_id == "encoded-child"
+        ));
+        // An enqueue that names another application is stored under it.
+        let elsewhere = EncodedEnqueue {
+            options: EnqueueOptions {
+                workflow_id: Some("encoded-elsewhere"),
+                app_name: Some("other-app"),
+                ..EnqueueOptions::new("encoded-queue")
+            },
+            ..enqueue.clone()
+        };
+        insert_encoded(db_conn, &elsewhere, None).await.unwrap();
+        let row = db_conn
+            .sysdb()
+            .get_workflow("encoded-elsewhere")
+            .await
+            .unwrap()
+            .expect("the row is missing");
+        assert_eq!(row.app_name.as_deref(), Some("other-app"));
+        client.close().await;
     }
 }
