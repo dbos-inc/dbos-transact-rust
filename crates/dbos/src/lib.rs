@@ -331,6 +331,8 @@ mod recovery;
 #[cfg(feature = "engine")]
 mod registry;
 #[cfg(feature = "engine")]
+mod remote;
+#[cfg(feature = "engine")]
 mod schedule;
 #[cfg(feature = "engine")]
 mod scheduler;
@@ -361,7 +363,7 @@ pub use alert::Alert;
 #[cfg(feature = "engine")]
 pub use checkpoint::PendingStep;
 #[cfg(feature = "engine")]
-pub use client::{Client, ClientConfig};
+pub use client::{Client, ClientConductor, ClientConfig, ClientConnection, ClientDatabase};
 #[cfg(feature = "engine")]
 pub use config::{Config, SYSTEM_DATABASE_URL_ENV};
 #[cfg(feature = "engine")]
@@ -639,13 +641,14 @@ pub mod __enterprise {
         EnterpriseProvider, EntitlementAnswer, EntitlementFailure, EntitlementRequest,
         PostgresAccess, RequestHeader,
     };
+    pub use crate::remote::{ConductorClient, ConductorClientOptions};
     // The key the enterprise crate's advisory locks take, derived as the queue claims' keys are.
     pub use crate::sysdb::lock_keys::advisory_lock_key;
     // What `PostgresAccess::dialect` answers.
     pub use crate::sysdb::migrations::Dialect;
     // The driver `PostgresAccess` speaks, so that the enterprise crate names the same one.
     pub use sqlx;
-    // `ConductorConnection` and `EnterpriseProvider` are declared with this macro, so
-    // implementations need it too.
+    // `ConductorConnection`, `ConductorClient` and `EnterpriseProvider` are declared with this
+    // macro, so implementations need it too.
     pub use async_trait::async_trait;
 }

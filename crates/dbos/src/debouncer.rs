@@ -753,7 +753,11 @@ impl<'a> DebouncerClient<'a> {
         options.validate(&self.workflow)?;
         refuse_durations(period, self.debounce_timeout)?;
 
-        let db_conn = self.client.db_connection();
+        let Some(db_conn) = self.client.database() else {
+            return Err(Error::NotSupportedThroughConductor {
+                operation: "debounce".into(),
+            });
+        };
         let encoding =
             PayloadEncoding::resolve(self.serialization, db_conn.serializer().encoding());
         let bounce = Bounce {
@@ -792,18 +796,17 @@ impl<'a> DebouncerClient<'a> {
                         app_name: bounce.target_app,
                         ..options.clone()
                     };
-                    let created = self
-                        .client
-                        .enqueue_encoded(
-                            &self.workflow,
-                            &bounce.input,
-                            bounce.encoding.clone(),
-                            options,
-                            Some(Debounced {
-                                timeout: self.debounce_timeout,
-                            }),
-                        )
-                        .await;
+                    let created = crate::enqueue::enqueue_encoded(
+                        db_conn,
+                        &self.workflow,
+                        &bounce.input,
+                        bounce.encoding.clone(),
+                        options,
+                        Some(Debounced {
+                            timeout: self.debounce_timeout,
+                        }),
+                    )
+                    .await;
                     if !lost_the_key(&created) {
                         return created;
                     }

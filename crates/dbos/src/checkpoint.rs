@@ -295,6 +295,28 @@ impl<'a, T, E> PendingStep<'a, T, E> {
         }
     }
 
+    /// The same call, running `then` once it has its answer, replayed or not.
+    pub(crate) fn after(self, then: impl FnOnce() + Send + 'a) -> Self
+    where
+        T: 'a,
+        E: 'a,
+    {
+        let Self {
+            name,
+            placement,
+            running,
+        } = self;
+        Self {
+            name,
+            placement,
+            running: Box::pin(async move {
+                let answer = running.await;
+                then();
+                answer
+            }),
+        }
+    }
+
     /// A call that takes no step id anywhere: `running` is the whole of it, wherever it is polled.
     pub(crate) fn unplaced(
         name: impl Into<Arc<str>>,

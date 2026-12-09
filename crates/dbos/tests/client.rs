@@ -15,10 +15,11 @@ use dbos::sysdb::types::WorkflowFilter;
 use dbos::sysdb::types::WorkflowStatus;
 use dbos::sysdb::{Error as SysdbError, SystemDatabase};
 use dbos::{
-    Change, Children, Client, ClientConfig, Config, DBOS, DuplicationPolicy, EngineOnly,
-    EnqueueOptions, Error, Fork, ForkOptions, PortableWorkflowArgs, QualifiedWorkflowName,
-    QueueChange, QueueConflict, QueueOptions, QueueRequest, ResumeOptions, SendMessage,
-    SendOptions, SerializationFormat, StartOptions, Timeout, WorkflowHandle, WorkflowIdReusePolicy,
+    Change, Children, Client, ClientConfig, ClientConnection, ClientDatabase, Config, DBOS,
+    DuplicationPolicy, EngineOnly, EnqueueOptions, Error, Fork, ForkOptions, PortableWorkflowArgs,
+    QualifiedWorkflowName, QueueChange, QueueConflict, QueueOptions, QueueRequest, ResumeOptions,
+    SendMessage, SendOptions, SerializationFormat, StartOptions, Timeout, WorkflowHandle,
+    WorkflowIdReusePolicy,
 };
 use dbos_test_support::{TestDatabase, raw_database, skewed_database, test_database};
 
@@ -1002,8 +1003,11 @@ async fn a_dropped_client_releases_its_connections() {
     let db = test_database().await;
     let client = Client::connect(ClientConfig {
         app_name: Some("client-drop".to_owned()),
-        use_listen_notify: true,
-        ..ClientConfig::new(format!("{}?application_name={TAG}", db.url()))
+        connection: ClientConnection::Database(ClientDatabase {
+            use_listen_notify: true,
+            ..ClientDatabase::new(format!("{}?application_name={TAG}", db.url()))
+        }),
+        ..ClientConfig::new("")
     })
     .await
     .expect("connect failed");
@@ -1375,8 +1379,11 @@ async fn a_bad_configuration_is_refused_at_connect() {
     ));
     assert!(matches!(
         refused(ClientConfig {
-            max_connections: 0,
-            ..ClientConfig::new("postgres://localhost/nothing")
+            connection: ClientConnection::Database(ClientDatabase {
+                max_connections: 0,
+                ..ClientDatabase::new("postgres://localhost/nothing")
+            }),
+            ..ClientConfig::new("")
         })
         .await,
         Error::Config(_)

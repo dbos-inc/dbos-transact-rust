@@ -42,7 +42,7 @@ use crate::enterprise::PostgresAccess;
 use crate::serialization::Serializer;
 use crate::sysdb::types::StepCaller;
 use crate::sysdb::{SystemDatabase, postgres};
-use crate::{ClientConfig, Error, Result};
+use crate::{ClientConfig, ClientDatabase, Error, Result};
 
 /// A connection to the system database, and the settings every call through it carries.
 pub(crate) struct DbConnection {
@@ -149,25 +149,28 @@ impl DbConnection {
     /// - **The application name may be absent**, which no application's may be. A nameless client
     ///   writes unclaimed rows and reads across every application.
     /// - **Notifications are opt-in.** The listener and notifier start only when
-    ///   [`ClientConfig::use_listen_notify`] is on, and it is off by default. A client can't tell
+    ///   [`ClientDatabase::use_listen_notify`] is on, and it is off by default. A client can't tell
     ///   whether the application's executors push notifications, and a listening client's event
     ///   waits re-read only once a minute, so against executors that don't push they stall.
     ///   Polling every second is correct against any application.
-    pub(crate) async fn for_client(config: &ClientConfig) -> Result<Self> {
+    pub(crate) async fn for_client(
+        config: &ClientConfig,
+        database: &ClientDatabase,
+    ) -> Result<Self> {
         config.validate()?;
 
         let sysdb = postgres::PostgresSystemDatabase::connect(&postgres::Config {
-            url: &config.database_url,
-            max_connections: config.max_connections,
-            use_listen_notify: config.use_listen_notify,
-            idle_transaction_timeout: config.idle_transaction_timeout,
+            url: &database.url,
+            max_connections: database.max_connections,
+            use_listen_notify: database.use_listen_notify,
+            idle_transaction_timeout: database.idle_transaction_timeout,
             migrate: false,
             settings: postgres::Settings {
-                schema: &config.schema,
+                schema: &database.schema,
                 executor_id: None,
                 application_name: config.app_name.as_deref(),
-                polling_concurrency: config.polling_concurrency,
-                notification_coalesce: config.notification_coalesce,
+                polling_concurrency: database.polling_concurrency,
+                notification_coalesce: database.notification_coalesce,
                 ..postgres::Settings::default()
             },
         })

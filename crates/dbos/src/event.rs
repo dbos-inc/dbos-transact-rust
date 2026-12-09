@@ -27,6 +27,7 @@ use serde::de::DeserializeOwned;
 
 use crate::DBOS;
 use crate::checkpoint::{Built, PendingStep, StepPlacement, StepWriter};
+use crate::client::Transport;
 use crate::client_step::{AsEncoded, client_step, names as client_names};
 use crate::context::Ctx;
 use crate::db_connection::DbConnection;
@@ -261,7 +262,7 @@ impl crate::Client {
     /// an error, and `Duration::ZERO` makes this a poll: look once, do not wait.
     ///
     /// The wait looks again every second, unless the client was connected with
-    /// [`ClientConfig::use_listen_notify`](crate::ClientConfig::use_listen_notify) turned on. Then
+    /// [`ClientDatabase::use_listen_notify`](crate::ClientDatabase::use_listen_notify) turned on. Then
     /// it is woken by the application's notification, and looks again only once a minute, so
     /// against executors that don't push notifications each wait can take up to a minute. On
     /// CockroachDB it looks every second whatever the setting.
@@ -271,18 +272,23 @@ impl crate::Client {
         key: &'a str,
         timeout: Duration,
     ) -> PendingStep<'a, Option<T>> {
-        let db_conn = Arc::clone(self.db_connection());
+        let transport = self.transport().clone();
         client_step(
             client_names::GET_EVENT,
             Ok(()),
             move |()| async move {
-                db_conn
-                    .sysdb()
-                    .get_event(workflow_id, key, timeout, None)
-                    .await
-                    .map_err(Error::from_sysdb)
+                match transport {
+                    Transport::Database(db_conn) => db_conn
+                        .sysdb()
+                        .get_event(workflow_id, key, timeout, None)
+                        .await
+                        .map_err(Error::from_sysdb),
+                    Transport::Conductor(remote) => {
+                        remote.get_event(workflow_id, key, timeout).await
+                    }
+                }
             },
-            AsEncoded::new(Arc::clone(self.db_connection())),
+            AsEncoded::new(self.serializer()),
         )
     }
 }

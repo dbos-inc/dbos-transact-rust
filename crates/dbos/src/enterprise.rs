@@ -16,6 +16,7 @@ use crate::config::Config;
 use crate::db_connection::DbConnection;
 use crate::identity::ConductorTarget;
 use crate::registry::RegistrySnapshot;
+use crate::remote::{ConductorClient, ConductorClientOptions};
 use crate::sysdb::SystemDatabase;
 use crate::sysdb::migrations::{Dialect, quote_identifier};
 use crate::sysdb::postgres::PostgresSystemDatabase;
@@ -79,6 +80,18 @@ pub trait EnterpriseProvider: Send + Sync + 'static {
         engine: EnterpriseEngine,
         options: ConductorOptions,
     ) -> Result<Box<dyn ConductorConnection>>;
+
+    /// Builds the connection a [`Client`](crate::Client) created with a Conductor key makes its
+    /// requests on, without waiting for it to open. The default has none.
+    fn conductor_client(
+        &self,
+        options: ConductorClientOptions,
+    ) -> Result<Box<dyn ConductorClient>> {
+        let _ = options;
+        Err(Error::Config(format!(
+            "this {ENTERPRISE_CRATE} crate has no Conductor client"
+        )))
+    }
 
     /// Sends the entitlement check's one request: a `GET` of [`url`](EntitlementRequest::url)
     /// carrying exactly [`headers`](EntitlementRequest::headers), and returns Conductor's answer,
@@ -369,7 +382,8 @@ impl EnterpriseEngine {
     }
 }
 
-/// A workflow to enqueue whose input arrived encoded, for [`EnterpriseEngine::enqueue`].
+/// A workflow to enqueue whose input is already encoded: what a client's `enqueue` request asks
+/// [`EnterpriseEngine::enqueue`] for, and what a client connected through Conductor sends.
 #[derive(Debug, Clone)]
 pub struct EncodedEnqueue<'a> {
     /// The workflow to run, by name.

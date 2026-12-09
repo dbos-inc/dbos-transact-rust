@@ -13,10 +13,12 @@ use std::sync::Arc;
 use serde::de::DeserializeOwned;
 
 use crate::checkpoint::{PendingStep, StepPlacement, StepPosition, StepWriter};
+use crate::client::Transport;
 use crate::client_step::{AsValue, client_step, names as client_names};
 use crate::db_connection::{DbConnection, Owner};
 use crate::error::EngineOnly;
 use crate::error::{DurableError, EncodedError, Error, Failure, Result};
+use crate::remote::Remote;
 use crate::rt::JoinHandle;
 use crate::serialization::{
     EncodedOutput, PayloadEncoding, Serializer, decode_tagged, encode_error,
@@ -40,7 +42,7 @@ use crate::sysdb::types::{Outcome, StepRecord, StepTiming, Timestamp, WorkflowSt
 /// # }
 /// ```
 pub struct WorkflowHandle<R, E = crate::EngineOnly> {
-    db_conn: Arc<DbConnection>,
+    transport: Transport,
     workflow_id: String,
     provenance: Provenance,
     /// `fn() -> (R, E)`: the handle holds neither, it only names them — which keeps it `Send`,
@@ -74,7 +76,7 @@ impl<R, E> WorkflowHandle<R, E> {
         task: JoinHandle<std::result::Result<EncodedOutput, Failure>>,
     ) -> Self {
         Self {
-            db_conn,
+            transport: Transport::Database(db_conn),
             workflow_id,
             provenance: Provenance::Local(task),
             types: PhantomData,
@@ -96,10 +98,43 @@ impl<R, E> WorkflowHandle<R, E> {
         fail_if_missing: bool,
     ) -> Self {
         Self {
-            db_conn,
+            transport: Transport::Database(db_conn),
             workflow_id,
             provenance: Provenance::Polling { fail_if_missing },
             types: PhantomData,
+        }
+    }
+
+    /// A client's handle over an id it was given or recorded, polling through its transport.
+    pub(crate) fn retrieved(transport: Transport, workflow_id: String) -> Self {
+        Self::polling_through(transport, workflow_id, false)
+    }
+
+    /// A client's handle polling through its transport, with [`polling`](Self::polling)'s
+    /// `fail_if_missing`.
+    pub(crate) fn polling_through(
+        transport: Transport,
+        workflow_id: String,
+        fail_if_missing: bool,
+    ) -> Self {
+        Self {
+            transport,
+            workflow_id,
+            provenance: Provenance::Polling { fail_if_missing },
+            types: PhantomData,
+        }
+    }
+
+    /// A handle over a workflow a client connected through Conductor reached.
+    pub(crate) fn remote(remote: &Arc<Remote>, workflow_id: String) -> Self {
+        Self::retrieved(Transport::Conductor(Arc::clone(remote)), workflow_id)
+    }
+
+    /// Whose handle this is: an application's, or a client's.
+    fn owner(&self) -> Owner {
+        match &self.transport {
+            Transport::Database(db_conn) => db_conn.owner(),
+            Transport::Conductor(_) => Owner::Client,
         }
     }
 
@@ -113,18 +148,24 @@ impl<R, E> WorkflowHandle<R, E> {
     /// A plain read, except for a [`Client`](crate::Client)'s handle read from a workflow body:
     /// that read is a step of the workflow, recorded as `DBOSClient.getStatus`.
     pub fn status(&self) -> PendingStep<'_, WorkflowStatus> {
-        let db_conn = Arc::clone(&self.db_conn);
+        let transport = self.transport.clone();
         let workflow_id = self.workflow_id.clone();
         let read = async move {
-            let row = db_conn
-                .sysdb()
-                .get_workflow(&workflow_id)
-                .await
-                .map_err(Error::from_sysdb)?
-                .ok_or(Error::WorkflowNotFound { workflow_id })?;
-            Ok(row.status)
+            let row = match transport {
+                Transport::Database(db_conn) => db_conn
+                    .sysdb()
+                    .get_workflow(&workflow_id)
+                    .await
+                    .map_err(Error::from_sysdb)?
+                    .map(|row| row.status),
+                Transport::Conductor(remote) => remote
+                    .workflow(&workflow_id, false)
+                    .await?
+                    .map(|row| row.status),
+            };
+            row.ok_or(Error::WorkflowNotFound { workflow_id })
         };
-        match self.db_conn.owner() {
+        match self.owner() {
             Owner::Client => client_step(client_names::GET_STATUS, Ok(()), |()| read, AsValue),
             Owner::Application => PendingStep::unplaced("WorkflowHandle::status", read),
         }
@@ -212,11 +253,15 @@ where
         // await in the parent has to be the same on the replay as it was on the run. A refusal
         // here is carried into the future by `placed`, so `handle.result().await?` keeps its
         // single `?` and nothing was claimed on the way to it.
-        let built = ChildResultPlacement::of(&self.db_conn).map(|awaiting| {
+        let placement = match &self.transport {
+            Transport::Database(db_conn) => ChildResultPlacement::of(db_conn),
+            Transport::Conductor(_) => Ok(ChildResultPlacement::for_client()),
+        };
+        let built = placement.map(|awaiting| {
             let placement = awaiting.placement().clone();
             (awaiting, placement)
         });
-        let name = match self.db_conn.owner() {
+        let name = match self.owner() {
             Owner::Client => client_names::GET_RESULT,
             Owner::Application => step_names::GET_RESULT,
         };
@@ -234,7 +279,7 @@ where
     /// ambient context and the connection, and the handle has no say in either.
     pub(crate) async fn settle(self, awaiting: ChildResultPlacement) -> Result<R, E> {
         if let Some(recorded) = awaiting
-            .check(&self.db_conn, &self.workflow_id)
+            .check(&self.transport, &self.workflow_id)
             .await
             .map_err(Error::lift)?
         {
@@ -244,7 +289,7 @@ where
             );
             return Self::interpret(
                 recorded,
-                self.db_conn.serializer(),
+                self.transport.serializer(),
                 awaiting.recorder_serializer(),
                 &self.workflow_id,
             );
@@ -267,9 +312,16 @@ where
             // Whether a missing row is "not yet" or "never again" is decided where the handle
             // was minted, because that is the only place that knows whether anything ever saw the
             // row.
-            Provenance::Polling { fail_if_missing } => {
-                self.db_conn.adopt(&self.workflow_id, fail_if_missing).await
-            }
+            Provenance::Polling { fail_if_missing } => match &self.transport {
+                Transport::Database(db_conn) => {
+                    db_conn.adopt(&self.workflow_id, fail_if_missing).await
+                }
+                Transport::Conductor(remote) => {
+                    remote
+                        .await_result(&self.workflow_id, fail_if_missing)
+                        .await
+                }
+            },
         };
         // A child's task hands back an answer that is not its outcome when it read its own row
         // and that read failed, as a cancelled or superseded child does, or when it could not
@@ -280,12 +332,13 @@ where
         // parent for recovery. The row was created by this process, so a missing one was deleted.
         if !polled
             && matches!(&outcome, Err(Failure::Control(failure)) if failure.control().is_none())
+            && let Transport::Database(db_conn) = &self.transport
         {
             tracing::debug!(
                 workflow_id = self.workflow_id,
                 "the child's task ended without its outcome; the parent reads the child's row"
             );
-            outcome = self.db_conn.adopt(&self.workflow_id, true).await;
+            outcome = db_conn.adopt(&self.workflow_id, true).await;
             polled = true;
         }
 
@@ -396,6 +449,15 @@ impl ChildResultPlacement {
         })
     }
 
+    /// Where a client's await stands: a step of the calling workflow where it is in a workflow
+    /// body.
+    fn for_client() -> Self {
+        Self {
+            placement: StepPlacement::here(),
+            client: true,
+        }
+    }
+
     /// The calling workflow's connection, where a client's await is recorded through it.
     fn client_recorder(&self) -> Option<&DbConnection> {
         let recorder = self.placement.recorder().filter(|_| self.client)?;
@@ -409,7 +471,7 @@ impl ChildResultPlacement {
 
     async fn check(
         &self,
-        db_conn: &DbConnection,
+        transport: &Transport,
         awaited_workflow_id: &str,
     ) -> std::result::Result<Option<StepRecord>, Error> {
         if let Some(recorder) = self.client_recorder() {
@@ -418,6 +480,9 @@ impl ChildResultPlacement {
                 .check(recorder, client_names::GET_RESULT)
                 .await;
         }
+        let Transport::Database(db_conn) = transport else {
+            return Ok(None);
+        };
         let Some(StepPosition {
             workflow_id,
             step_id,
@@ -532,7 +597,7 @@ impl ChildResultPlacement {
                     &Error::AwaitedWorkflowCancelled {
                         workflow_id: workflow_id.clone(),
                     },
-                    recorder,
+                    recorder.serializer(),
                 );
                 (Outcome::Error(&failed.encoded), &failed.encoding)
             }
@@ -541,7 +606,7 @@ impl ChildResultPlacement {
                     && failure.control().is_none()
                     && !matches!(failure, Error::MaxRecoveryAttemptsExceeded { .. }) =>
             {
-                (failed, stand_in) = encode_failure(failure, recorder);
+                (failed, stand_in) = encode_failure(failure, recorder.serializer());
                 (Outcome::Error(&failed.encoded), &failed.encoding)
             }
             Err(Failure::Control(_)) => return Ok(None),
@@ -587,9 +652,9 @@ impl ChildResultPlacement {
 /// again when it is a stand-in for an error the encoding refused.
 fn encode_failure(
     error: &Error<EngineOnly>,
-    db_conn: &DbConnection,
+    configured: &Serializer,
 ) -> (EncodedError, Option<EncodedError>) {
-    let encoding = db_conn.serializer().encoding();
+    let encoding = configured.encoding();
     match encode_error::<EngineOnly, EngineOnly>(error, &encoding) {
         Ok(encoded) => (EncodedError { encoded, encoding }, None),
         Err(refused) => {

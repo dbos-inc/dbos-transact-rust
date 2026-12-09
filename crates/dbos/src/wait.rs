@@ -168,6 +168,7 @@
 use std::sync::Arc;
 
 use crate::checkpoint::{PendingStep, StepPlacement, StepPosition, revive};
+use crate::client::Transport;
 use crate::client_step::{AsValue, client_step, names as client_names};
 use crate::db_connection::DbConnection;
 use crate::error::{Error, Result};
@@ -624,12 +625,22 @@ impl crate::Client {
     /// See [`DBOS::select_workflow`]. From a workflow body it is a step, recorded as
     /// `DBOSClient.waitFirst` with the winner's id.
     pub fn select_workflow<'a>(&self, workflow_ids: &'a [&'a str]) -> PendingStep<'a, String> {
-        let db_conn = Arc::clone(self.db_connection());
+        let transport = self.transport().clone();
         client_step(
             client_names::WAIT_FIRST,
             Ok(()),
             move |()| async move {
-                DbConnection::select_workflow(&db_conn, StepPlacement::Outside, workflow_ids).await
+                match transport {
+                    Transport::Database(db_conn) => {
+                        DbConnection::select_workflow(
+                            &db_conn,
+                            StepPlacement::Outside,
+                            workflow_ids,
+                        )
+                        .await
+                    }
+                    Transport::Conductor(remote) => remote.select_workflow(workflow_ids).await,
+                }
             },
             AsValue,
         )
@@ -640,11 +651,18 @@ impl crate::Client {
     /// See [`DBOS::join_workflows`], which a client reaches by the same body. From a workflow body
     /// it is a step, recorded as `DBOSClient.waitAll`, so a replay does not wait again.
     pub fn join_workflows<'a>(&self, workflow_ids: &'a [&'a str]) -> PendingStep<'a, ()> {
-        let db_conn = Arc::clone(self.db_connection());
+        let transport = self.transport().clone();
         client_step(
             client_names::WAIT_ALL,
             Ok(()),
-            move |()| async move { DbConnection::join_workflows(&db_conn, workflow_ids).await },
+            move |()| async move {
+                match transport {
+                    Transport::Database(db_conn) => {
+                        DbConnection::join_workflows(&db_conn, workflow_ids).await
+                    }
+                    Transport::Conductor(remote) => remote.join_workflows(workflow_ids).await,
+                }
+            },
             AsValue,
         )
     }

@@ -165,11 +165,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::checkpoint::{Built, PendingStep, StepPlacement, StepWriter};
+use crate::client::Transport;
 use crate::client_step::{AsHandle, AsHandles, AsValue, client_step, names};
 use crate::db_connection::DbConnection;
 use crate::error::{DurableError, Error, Result};
 use crate::handle::WorkflowHandle;
 use crate::instance::{DBOS, Executor};
+use crate::remote::Remote;
 use crate::sysdb::types::{
     AttributeUpdate, Fork as SysFork, ForkOptions as SysForkOptions, Rewind,
     RewindOptions as SysRewindOptions, StepRecord, WorkflowDelay, WorkflowFilter, WorkflowRecord,
@@ -1726,15 +1728,25 @@ impl crate::Client {
     /// # Ok(()) }
     /// ```
     pub fn cancel<'a>(&self, workflow_id: &'a str) -> PendingStep<'a, ()> {
-        let db_conn = Arc::clone(self.db_connection());
+        let transport = self.transport().clone();
         client_step(
             names::CANCEL_WORKFLOW,
             Ok(()),
             move |()| async move {
-                db_conn
-                    .cancel_all(&[workflow_id], Children::Skip, None, None)
-                    .await?;
-                Ok(())
+                match transport {
+                    Transport::Database(db_conn) => {
+                        db_conn
+                            .cancel_all(&[workflow_id], Children::Skip, None, None)
+                            .await?;
+                        Ok(())
+                    }
+                    Transport::Conductor(remote) => {
+                        remote
+                            .conductor()
+                            .cancel(&[workflow_id], Children::Skip)
+                            .await
+                    }
+                }
             },
             AsValue,
         )
@@ -1743,18 +1755,30 @@ impl crate::Client {
     /// Cancels workflows, and optionally everything descended from them.
     ///
     /// See [`DBOS::cancel_all`] for what the cascade does and why it is one transaction. Returns
-    /// the ids that actually moved. From a workflow body it is a step, recorded as
-    /// `DBOSClient.cancelWorkflows`.
+    /// the ids that actually moved; through Conductor, which does not say, the ids asked for. From
+    /// a workflow body it is a step, recorded as `DBOSClient.cancelWorkflows`.
     pub fn cancel_all<'a>(
         &self,
         workflow_ids: &'a [&'a str],
         children: Children,
     ) -> PendingStep<'a, Vec<String>> {
-        let db_conn = Arc::clone(self.db_connection());
+        let transport = self.transport().clone();
         client_step(
             names::CANCEL_WORKFLOWS,
             Ok(()),
-            move |()| async move { db_conn.cancel_all(workflow_ids, children, None, None).await },
+            move |()| async move {
+                match transport {
+                    Transport::Database(db_conn) => {
+                        db_conn.cancel_all(workflow_ids, children, None, None).await
+                    }
+                    Transport::Conductor(remote) => {
+                        if !workflow_ids.is_empty() {
+                            remote.conductor().cancel(workflow_ids, children).await?;
+                        }
+                        Ok(distinct(workflow_ids))
+                    }
+                }
+            },
             AsValue,
         )
     }
@@ -1778,20 +1802,26 @@ impl crate::Client {
         workflow_id: &'a str,
         options: ResumeOptions<'a>,
     ) -> PendingStep<'a, WorkflowHandle<R, E>> {
-        let db_conn = Arc::clone(self.db_connection());
+        let transport = self.transport().clone();
         client_step(
             names::RESUME_WORKFLOW,
             refuse_invalid_resume_options(&options),
             move |()| async move {
-                db_conn
-                    .resume_all(&[workflow_id], options, None, None)
-                    .await?
-                    .pop()
-                    .ok_or_else(|| {
-                        Error::Config(format!("resuming `{workflow_id}` produced no handle"))
-                    })
+                match transport {
+                    Transport::Database(db_conn) => db_conn
+                        .resume_all(&[workflow_id], options, None, None)
+                        .await?
+                        .pop()
+                        .ok_or_else(|| {
+                            Error::Config(format!("resuming `{workflow_id}` produced no handle"))
+                        }),
+                    Transport::Conductor(remote) => {
+                        remote.conductor().resume(&[workflow_id], &options).await?;
+                        Ok(WorkflowHandle::remote(&remote, workflow_id.to_owned()))
+                    }
+                }
             },
-            AsHandle(Arc::clone(self.db_connection())),
+            AsHandle(self.transport().clone()),
         )
     }
 
@@ -1802,12 +1832,27 @@ impl crate::Client {
         workflow_ids: &'a [&'a str],
         options: ResumeOptions<'a>,
     ) -> PendingStep<'a, Vec<WorkflowHandle<R, E>>> {
-        let db_conn = Arc::clone(self.db_connection());
+        let transport = self.transport().clone();
         client_step(
             names::RESUME_WORKFLOWS,
             refuse_invalid_resume_options(&options),
-            move |()| async move { db_conn.resume_all(workflow_ids, options, None, None).await },
-            AsHandles(Arc::clone(self.db_connection())),
+            move |()| async move {
+                match transport {
+                    Transport::Database(db_conn) => {
+                        db_conn.resume_all(workflow_ids, options, None, None).await
+                    }
+                    Transport::Conductor(remote) => {
+                        if !workflow_ids.is_empty() {
+                            remote.conductor().resume(workflow_ids, &options).await?;
+                        }
+                        Ok(workflow_ids
+                            .iter()
+                            .map(|id| WorkflowHandle::remote(&remote, (*id).to_owned()))
+                            .collect())
+                    }
+                }
+            },
+            AsHandles(self.transport().clone()),
         )
     }
 
@@ -1849,16 +1894,21 @@ impl crate::Client {
         fork: Fork<'a>,
         options: ForkOptions<'a>,
     ) -> PendingStep<'a, WorkflowHandle<R, E>> {
-        let db_conn = Arc::clone(self.db_connection());
+        let transport = self.transport().clone();
         client_step(
             names::FORK_WORKFLOW,
             refuse_invalid_forks(std::slice::from_ref(&fork), &options),
             move |()| async move {
-                db_conn
-                    .fork_one(fork.to_sys(), &options.to_sys(), None)
-                    .await
+                match transport {
+                    Transport::Database(db_conn) => {
+                        db_conn
+                            .fork_one(fork.to_sys(), &options.to_sys(), None)
+                            .await
+                    }
+                    Transport::Conductor(remote) => fork_through(&remote, fork, &options).await,
+                }
             },
-            AsHandle(Arc::clone(self.db_connection())),
+            AsHandle(self.transport().clone()),
         )
     }
 
@@ -1873,15 +1923,20 @@ impl crate::Client {
         forks: &'a [Fork<'a>],
         options: ForkOptions<'a>,
     ) -> PendingStep<'a, Vec<WorkflowHandle<R, E>>> {
-        let db_conn = Arc::clone(self.db_connection());
+        let transport = self.transport().clone();
         client_step(
             names::FORK_WORKFLOWS,
             refuse_invalid_forks(forks, &options),
             move |()| async move {
+                let Transport::Database(db_conn) = transport else {
+                    return Err(Error::NotSupportedThroughConductor {
+                        operation: "fork_all".into(),
+                    });
+                };
                 let forks: Vec<SysFork<'_>> = forks.iter().map(|fork| fork.to_sys()).collect();
                 db_conn.fork_all(&forks, &options.to_sys(), None).await
             },
-            AsHandles(Arc::clone(self.db_connection())),
+            AsHandles(self.transport().clone()),
         )
     }
 
@@ -1915,12 +1970,22 @@ impl crate::Client {
         workflow_id: &'a str,
         options: RewindOptions<'a>,
     ) -> PendingStep<'a, WorkflowHandle<R, E>> {
-        let db_conn = Arc::clone(self.db_connection());
+        let transport = self.transport().clone();
         client_step(
             names::REWIND_WORKFLOW,
             refuse_invalid_rewind_options(&options),
-            move |()| async move { db_conn.rewind(workflow_id, options, None).await },
-            AsHandle(Arc::clone(self.db_connection())),
+            move |()| async move {
+                match transport {
+                    Transport::Database(db_conn) => {
+                        db_conn.rewind(workflow_id, options, None).await
+                    }
+                    Transport::Conductor(remote) => {
+                        remote.conductor().rewind(workflow_id, &options).await?;
+                        Ok(WorkflowHandle::remote(&remote, workflow_id.to_owned()))
+                    }
+                }
+            },
+            AsHandle(self.transport().clone()),
         )
     }
 
@@ -1931,32 +1996,55 @@ impl crate::Client {
     /// [`WorkflowHandle::result`](crate::WorkflowHandle::result) records. From a workflow body it
     /// is a step, recorded as `DBOSClient.deleteWorkflow`.
     pub fn delete<'a>(&self, workflow_id: &'a str) -> PendingStep<'a, ()> {
-        let db_conn = Arc::clone(self.db_connection());
+        let transport = self.transport().clone();
         client_step(
             names::DELETE_WORKFLOW,
             Ok(()),
             move |()| async move {
-                db_conn
-                    .delete_all(&[workflow_id], Children::Skip, None)
-                    .await?;
-                Ok(())
+                match transport {
+                    Transport::Database(db_conn) => {
+                        db_conn
+                            .delete_all(&[workflow_id], Children::Skip, None)
+                            .await?;
+                        Ok(())
+                    }
+                    Transport::Conductor(remote) => {
+                        remote
+                            .conductor()
+                            .delete(&[workflow_id], Children::Skip)
+                            .await
+                    }
+                }
             },
             AsValue,
         )
     }
 
-    /// Deletes workflows, and optionally everything descended from them. Returns the rows removed.
-    /// From a workflow body it is a step, recorded as `DBOSClient.deleteWorkflows`.
+    /// Deletes workflows, and optionally everything descended from them. Returns the rows removed;
+    /// through Conductor, which does not say, the number of ids asked for. From a workflow body it
+    /// is a step, recorded as `DBOSClient.deleteWorkflows`.
     pub fn delete_all<'a>(
         &self,
         workflow_ids: &'a [&'a str],
         children: Children,
     ) -> PendingStep<'a, u64> {
-        let db_conn = Arc::clone(self.db_connection());
+        let transport = self.transport().clone();
         client_step(
             names::DELETE_WORKFLOWS,
             Ok(()),
-            move |()| async move { db_conn.delete_all(workflow_ids, children, None).await },
+            move |()| async move {
+                match transport {
+                    Transport::Database(db_conn) => {
+                        db_conn.delete_all(workflow_ids, children, None).await
+                    }
+                    Transport::Conductor(remote) => {
+                        if !workflow_ids.is_empty() {
+                            remote.conductor().delete(workflow_ids, children).await?;
+                        }
+                        Ok(distinct(workflow_ids).len() as u64)
+                    }
+                }
+            },
             AsValue,
         )
     }
@@ -1971,11 +2059,23 @@ impl crate::Client {
         workflow_id: &'a str,
         delay: WorkflowDelay,
     ) -> PendingStep<'a, ()> {
-        let db_conn = Arc::clone(self.db_connection());
+        let transport = self.transport().clone();
         client_step(
             names::SET_WORKFLOW_DELAY,
             Ok(()),
-            move |()| async move { db_conn.set_workflow_delay(workflow_id, delay, None).await },
+            move |()| async move {
+                match transport {
+                    Transport::Database(db_conn) => {
+                        db_conn.set_workflow_delay(workflow_id, delay, None).await
+                    }
+                    Transport::Conductor(remote) => {
+                        remote
+                            .conductor()
+                            .set_workflow_delay(workflow_id, delay)
+                            .await
+                    }
+                }
+            },
             AsValue,
         )
     }
@@ -1989,18 +2089,30 @@ impl crate::Client {
         workflow_id: &'a str,
         attributes: Option<&serde_json::Map<String, serde_json::Value>>,
     ) -> PendingStep<'a, ()> {
-        let db_conn = Arc::clone(self.db_connection());
+        let transport = self.transport().clone();
+        let built = crate::workflow::encode_attributes(attributes)
+            .map(|encoded| (encoded, attributes.cloned()));
         client_step(
             names::UPDATE_WORKFLOW_ATTRIBUTES,
-            crate::workflow::encode_attributes(attributes),
-            move |encoded| async move {
-                db_conn
-                    .update_workflow_attributes(
-                        workflow_id,
-                        AttributeUpdate::Replace(encoded.as_deref()),
-                        None,
-                    )
-                    .await
+            built,
+            move |(encoded, attributes)| async move {
+                match transport {
+                    Transport::Database(db_conn) => {
+                        db_conn
+                            .update_workflow_attributes(
+                                workflow_id,
+                                AttributeUpdate::Replace(encoded.as_deref()),
+                                None,
+                            )
+                            .await
+                    }
+                    Transport::Conductor(remote) => {
+                        remote
+                            .conductor()
+                            .update_workflow_attributes(workflow_id, attributes.as_ref(), false)
+                            .await
+                    }
+                }
             },
             AsValue,
         )
@@ -2015,14 +2127,30 @@ impl crate::Client {
         workflow_id: &'a str,
         attributes: &serde_json::Map<String, serde_json::Value>,
     ) -> PendingStep<'a, ()> {
-        let db_conn = Arc::clone(self.db_connection());
+        let transport = self.transport().clone();
+        let built = crate::workflow::encode_attribute_map(attributes)
+            .map(|encoded| (encoded, attributes.clone()));
         client_step(
             names::UPDATE_WORKFLOW_ATTRIBUTES,
-            crate::workflow::encode_attribute_map(attributes),
-            move |encoded| async move {
-                db_conn
-                    .update_workflow_attributes(workflow_id, AttributeUpdate::Merge(&encoded), None)
-                    .await
+            built,
+            move |(encoded, attributes)| async move {
+                match transport {
+                    Transport::Database(db_conn) => {
+                        db_conn
+                            .update_workflow_attributes(
+                                workflow_id,
+                                AttributeUpdate::Merge(&encoded),
+                                None,
+                            )
+                            .await
+                    }
+                    Transport::Conductor(remote) => {
+                        remote
+                            .conductor()
+                            .update_workflow_attributes(workflow_id, Some(&attributes), true)
+                            .await
+                    }
+                }
             },
             AsValue,
         )
@@ -2051,11 +2179,16 @@ impl crate::Client {
         &self,
         filter: &'a WorkflowFilter<'a>,
     ) -> PendingStep<'a, Vec<WorkflowRecord>> {
-        let db_conn = Arc::clone(self.db_connection());
+        let transport = self.transport().clone();
         client_step(
             names::LIST_WORKFLOWS,
             Ok(()),
-            move |()| async move { db_conn.list_workflows(filter, None).await },
+            move |()| async move {
+                match transport {
+                    Transport::Database(db_conn) => db_conn.list_workflows(filter, None).await,
+                    Transport::Conductor(remote) => remote.list_workflows(filter).await,
+                }
+            },
             AsValue,
         )
     }
@@ -2082,18 +2215,73 @@ impl crate::Client {
         workflow_id: &'a str,
         options: ListWorkflowStepsOptions,
     ) -> PendingStep<'a, Vec<StepRecord>> {
-        let db_conn = Arc::clone(self.db_connection());
+        let transport = self.transport().clone();
         client_step(
             names::LIST_WORKFLOW_STEPS,
             Ok(()),
             move |()| async move {
-                db_conn
-                    .list_workflow_steps(workflow_id, options, None)
-                    .await
+                match transport {
+                    Transport::Database(db_conn) => {
+                        db_conn
+                            .list_workflow_steps(workflow_id, options, None)
+                            .await
+                    }
+                    Transport::Conductor(remote) => {
+                        remote.conductor().list_steps(workflow_id, options).await
+                    }
+                }
             },
             AsValue,
         )
     }
+}
+
+/// Forks through Conductor under the id the caller chose, or a fresh one, so that a request
+/// Conductor relays again forks once.
+async fn fork_through<R, E>(
+    remote: &Arc<Remote>,
+    fork: Fork<'_>,
+    options: &ForkOptions<'_>,
+) -> Result<WorkflowHandle<R, E>> {
+    let unsent: Vec<&str> = [
+        (
+            "replacement_children",
+            !options.replacement_children.is_empty(),
+        ),
+        ("timeout", options.timeout.is_some()),
+    ]
+    .into_iter()
+    .filter_map(|(name, set)| set.then_some(name))
+    .collect();
+    if !unsent.is_empty() {
+        return Err(Error::NotSupportedThroughConductor {
+            operation: format!("fork_with ({})", unsent.join(", ")).into(),
+        });
+    }
+    let generated;
+    let forked_id = match fork.forked_id {
+        Some(id) => id,
+        None => {
+            generated = uuid::Uuid::new_v4().to_string();
+            &generated
+        }
+    };
+    let fork = Fork {
+        forked_id: Some(forked_id),
+        ..fork
+    };
+    let forked = remote.conductor().fork(fork, options).await?;
+    Ok(WorkflowHandle::remote(remote, forked))
+}
+
+/// `workflow_ids` without repeats, in the order given.
+fn distinct(workflow_ids: &[&str]) -> Vec<String> {
+    let mut seen = HashSet::new();
+    workflow_ids
+        .iter()
+        .filter(|id| seen.insert(**id))
+        .map(|id| (*id).to_owned())
+        .collect()
 }
 
 /// The operator surface, on the connection every caller reaches it through.
