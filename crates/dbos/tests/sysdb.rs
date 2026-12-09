@@ -2626,7 +2626,7 @@ async fn attributes_are_replaced_not_merged() {
         .unwrap();
 
     sys.update_workflow_attributes(
-        "wf-attrs",
+        &["wf-attrs"],
         AttributeUpdate::Replace(Some(r#"{"tier": "silver"}"#)),
         None,
     )
@@ -2640,7 +2640,7 @@ async fn attributes_are_replaced_not_merged() {
         "a replacement drops keys the new value omits, got {attributes}",
     );
 
-    sys.update_workflow_attributes("wf-attrs", AttributeUpdate::Replace(None), None)
+    sys.update_workflow_attributes(&["wf-attrs"], AttributeUpdate::Replace(None), None)
         .await
         .unwrap();
     let read = sys.get_workflow("wf-attrs").await.unwrap().unwrap();
@@ -2662,9 +2662,16 @@ async fn merging_attributes_adds_keys_and_keeps_the_rest() {
     let merge = |json: &'static str| {
         let sys = &sys;
         async move {
-            sys.update_workflow_attributes("wf-merge", AttributeUpdate::Merge(json), None)
-                .await
-                .unwrap();
+            sys.update_workflow_attributes(
+                &["wf-merge"],
+                AttributeUpdate::Merge {
+                    set: json,
+                    remove: &[],
+                },
+                None,
+            )
+            .await
+            .unwrap();
             let read = sys.get_workflow("wf-merge").await.unwrap().unwrap();
             serde_json::from_str::<serde_json::Value>(&read.attributes.unwrap()).unwrap()
         }
@@ -2701,14 +2708,28 @@ async fn merging_attributes_adds_keys_and_keeps_the_rest() {
     )
     .await
     .unwrap();
-    sys.update_workflow_attributes("wf-merge-empty", AttributeUpdate::Merge("{}"), None)
-        .await
-        .unwrap();
+    sys.update_workflow_attributes(
+        &["wf-merge-empty"],
+        AttributeUpdate::Merge {
+            set: "{}",
+            remove: &[],
+        },
+        None,
+    )
+    .await
+    .unwrap();
     let read = sys.get_workflow("wf-merge-empty").await.unwrap().unwrap();
     assert_eq!(read.attributes.as_deref(), Some("{}"));
 
     let refused = sys
-        .update_workflow_attributes("wf-merge", AttributeUpdate::Merge("[1]"), None)
+        .update_workflow_attributes(
+            &["wf-merge"],
+            AttributeUpdate::Merge {
+                set: "[1]",
+                remove: &[],
+            },
+            None,
+        )
         .await;
     assert!(
         matches!(&refused, Err(Error::InvalidInput { field, .. }) if field == "attributes"),
@@ -2725,10 +2746,13 @@ async fn updating_the_attributes_of_a_missing_workflow_is_refused() {
     for update in [
         AttributeUpdate::Replace(Some(r#"{"a": 1}"#)),
         AttributeUpdate::Replace(None),
-        AttributeUpdate::Merge(r#"{"a": 1}"#),
+        AttributeUpdate::Merge {
+            set: r#"{"a": 1}"#,
+            remove: &[],
+        },
     ] {
         let refused = sys
-            .update_workflow_attributes("wf-nobody-has", update, None)
+            .update_workflow_attributes(&["wf-nobody-has"], update, None)
             .await;
         assert!(
             matches!(
@@ -2739,6 +2763,136 @@ async fn updating_the_attributes_of_a_missing_workflow_is_refused() {
             "{update:?}: {refused:?}"
         );
     }
+}
+
+/// **A merge also deletes keys**, in the same write that sets others. Deleting a key that isn't
+/// there is no error, and a value set replaces the key's whole value, stored as it was given.
+#[tokio::test]
+async fn merging_attributes_deletes_the_keys_it_removes() {
+    let (sys, _db) = sysdb().await;
+    let wf = NewWorkflow {
+        attributes: Some(r#"{"stale": 1, "kept": 2, "nested": {"a": 1, "b": 2}}"#),
+        ..NewWorkflow::new("wf-remove")
+    };
+    for wf in [&wf, &NewWorkflow::new("wf-remove-none")] {
+        sys.init_workflow(wf, None, WorkflowIdReusePolicy::ReturnExisting)
+            .await
+            .unwrap();
+    }
+
+    sys.update_workflow_attributes(
+        &["wf-remove", "wf-remove-none"],
+        AttributeUpdate::Merge {
+            set: r#"{"nested": {"c": 3}, "note": null, "big": 123456789012345678901234567890}"#,
+            remove: &["stale", "never-there"],
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    let read = sys.get_workflow("wf-remove").await.unwrap().unwrap();
+    let attributes = read.attributes.unwrap();
+    assert!(
+        attributes.contains("123456789012345678901234567890"),
+        "a large integer is stored as given, got {attributes}"
+    );
+    let mut attributes: serde_json::Value = serde_json::from_str(&attributes).unwrap();
+    attributes.as_object_mut().unwrap().remove("big");
+    assert_eq!(
+        attributes,
+        serde_json::json!({"kept": 2, "nested": {"c": 3}, "note": null})
+    );
+
+    // Only the keys named, and a removal alone leaves an object, even of nothing.
+    for (id, remaining) in [("wf-remove", r#"{"kept": 2}"#), ("wf-remove-none", "{}")] {
+        sys.update_workflow_attributes(
+            &[id],
+            AttributeUpdate::Merge {
+                set: "{}",
+                remove: &["nested", "note", "big"],
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        let read = sys.get_workflow(id).await.unwrap().unwrap();
+        assert_eq!(read.attributes.as_deref(), Some(remaining), "{id}");
+    }
+
+    let refused = sys
+        .update_workflow_attributes(
+            &["wf-remove"],
+            AttributeUpdate::Merge {
+                set: r#"{"kept": 3, "fine": 1}"#,
+                remove: &["other", "kept"],
+            },
+            None,
+        )
+        .await;
+    assert!(
+        matches!(
+            &refused,
+            Err(Error::InvalidInput { field, detail })
+                if field == "attributes" && detail == r#"keys both set and removed: ["kept"]"#
+        ),
+        "{refused:?}"
+    );
+    let read = sys.get_workflow("wf-remove").await.unwrap().unwrap();
+    assert_eq!(read.attributes.as_deref(), Some(r#"{"kept": 2}"#));
+}
+
+/// **An attribute update of several workflows changes all of them or none.** One that names a
+/// missing workflow is refused naming every missing one, in the order listed and once each, and
+/// the workflows that exist keep their attributes.
+#[tokio::test]
+async fn updating_the_attributes_of_several_workflows_is_all_or_nothing() {
+    let (sys, _db) = sysdb().await;
+    for id in ["wf-batch-a", "wf-batch-b", "wf-batch-other"] {
+        let wf = NewWorkflow {
+            attributes: Some(r#"{"stale": 1}"#),
+            ..NewWorkflow::new(id)
+        };
+        sys.init_workflow(&wf, None, WorkflowIdReusePolicy::ReturnExisting)
+            .await
+            .unwrap();
+    }
+    let attributes = async |id: &str| sys.get_workflow(id).await.unwrap().unwrap().attributes;
+    let update = AttributeUpdate::Merge {
+        set: r#"{"tier": 1}"#,
+        remove: &["stale"],
+    };
+
+    let refused = sys
+        .update_workflow_attributes(
+            &["wf-z", "wf-batch-a", "wf-y", "wf-batch-b", "wf-z"],
+            update,
+            None,
+        )
+        .await;
+    assert!(
+        matches!(
+            &refused,
+            Err(Error::NonExistentWorkflow { workflow_ids }) if workflow_ids == &["wf-z", "wf-y"]
+        ),
+        "{refused:?}"
+    );
+    sys.update_workflow_attributes(&[], update, None)
+        .await
+        .unwrap();
+    for id in ["wf-batch-a", "wf-batch-b"] {
+        assert_eq!(attributes(id).await.as_deref(), Some(r#"{"stale": 1}"#));
+    }
+
+    sys.update_workflow_attributes(&["wf-batch-b", "wf-batch-a", "wf-batch-b"], update, None)
+        .await
+        .unwrap();
+    for id in ["wf-batch-a", "wf-batch-b"] {
+        assert_eq!(attributes(id).await.as_deref(), Some(r#"{"tier": 1}"#));
+    }
+    assert_eq!(
+        attributes("wf-batch-other").await.as_deref(),
+        Some(r#"{"stale": 1}"#)
+    );
 }
 
 /// **Merges of different keys into one workflow all land, however they interleave**, which a read
@@ -2762,8 +2916,15 @@ async fn concurrent_merges_of_different_keys_all_land() {
             let (sys, id) = (std::sync::Arc::clone(&sys), id.clone());
             merges.spawn(async move {
                 let json = format!(r#"{{"k{i}": {i}}}"#);
-                sys.update_workflow_attributes(&id, AttributeUpdate::Merge(&json), None)
-                    .await
+                sys.update_workflow_attributes(
+                    &[&id],
+                    AttributeUpdate::Merge {
+                        set: &json,
+                        remove: &[],
+                    },
+                    None,
+                )
+                .await
             });
         }
         while let Some(merged) = merges.join_next().await {
@@ -5306,7 +5467,7 @@ async fn attributes_must_be_a_json_object() {
 
         // And on update.
         match sys
-            .update_workflow_attributes("wf-attr-ok", AttributeUpdate::Replace(Some(bad)), None)
+            .update_workflow_attributes(&["wf-attr-ok"], AttributeUpdate::Replace(Some(bad)), None)
             .await
         {
             Err(Error::InvalidInput { field, .. }) => assert_eq!(field, "attributes"),
@@ -5316,13 +5477,13 @@ async fn attributes_must_be_a_json_object() {
 
     // An object is fine, and so is clearing.
     sys.update_workflow_attributes(
-        "wf-attr-ok",
+        &["wf-attr-ok"],
         AttributeUpdate::Replace(Some(r#"{"tenant":"acme"}"#)),
         None,
     )
     .await
     .unwrap();
-    sys.update_workflow_attributes("wf-attr-ok", AttributeUpdate::Replace(None), None)
+    sys.update_workflow_attributes(&["wf-attr-ok"], AttributeUpdate::Replace(None), None)
         .await
         .unwrap();
 

@@ -1913,39 +1913,61 @@ pub struct StepTiming {
 /// It matters beyond tidiness: `attributes @> …` in [`WorkflowFilter`] is containment against an
 /// object, so a stored array or scalar would silently never match.
 pub(crate) fn validate_attributes(attributes: Option<&str>) -> Result<(), Error> {
-    let Some(json) = attributes else {
-        return Ok(());
-    };
-    serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(json).map_err(|e| {
-        Error::InvalidInput {
-            field: "attributes".into(),
-            detail: format!("must be a JSON object: {e}"),
-        }
-    })?;
+    if let Some(json) = attributes {
+        parse_attributes(json)?;
+    }
     Ok(())
 }
 
-/// What an attribute update does to a workflow's attributes. Each carries an encoded JSON
-/// object, which the system database checks is one before writing.
+/// The object `json` encodes, or why it isn't one.
+fn parse_attributes(json: &str) -> Result<serde_json::Map<String, serde_json::Value>, Error> {
+    serde_json::from_str(json).map_err(|e| Error::InvalidInput {
+        field: "attributes".into(),
+        detail: format!("must be a JSON object: {e}"),
+    })
+}
+
+/// What an attribute update does to each workflow's attributes. The attributes are an encoded
+/// JSON object, which the system database checks is one before writing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AttributeUpdate<'a> {
     /// Replace them with this object, or clear them with `None`.
     Replace(Option<&'a str>),
-    /// Merge this object's top-level keys into them, in one statement, so two merges of different
-    /// keys never lose each other's.
+    /// Write and delete top-level keys of them, keeping every other key, in one statement, so two
+    /// merges of different keys never lose each other's.
     ///
-    /// A key already there takes the new value; a key set to `null` is stored as `null` rather
-    /// than removed. Attributes that are absent, or are not an object, count as an empty one.
-    Merge(&'a str),
+    /// Attributes that are absent, or are not an object, count as an empty one.
+    Merge {
+        /// The object whose keys are written. A key already there takes the new value whole; a key
+        /// set to `null` is stored as `null` rather than removed.
+        set: &'a str,
+        /// The keys deleted. One that isn't there is no error; one that is also in `set` is.
+        remove: &'a [&'a str],
+    },
 }
 
 impl AttributeUpdate<'_> {
-    /// Rejects an update whose attributes are not a JSON object, as
-    /// [`validate_attributes`] does.
+    /// Rejects an update whose attributes are not a JSON object, as [`validate_attributes`] does,
+    /// and a merge that both sets and removes a key.
     pub(crate) fn validate(&self) -> Result<(), Error> {
         match *self {
             AttributeUpdate::Replace(attributes) => validate_attributes(attributes),
-            AttributeUpdate::Merge(attributes) => validate_attributes(Some(attributes)),
+            AttributeUpdate::Merge { set, remove } => {
+                let set = parse_attributes(set)?;
+                let conflicting: Vec<&str> = remove
+                    .iter()
+                    .copied()
+                    .filter(|&key| set.contains_key(key))
+                    .collect();
+                if conflicting.is_empty() {
+                    Ok(())
+                } else {
+                    Err(Error::InvalidInput {
+                        field: "attributes".into(),
+                        detail: format!("keys both set and removed: {conflicting:?}"),
+                    })
+                }
+            }
         }
     }
 }
