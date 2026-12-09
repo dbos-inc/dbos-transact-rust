@@ -353,7 +353,8 @@ impl EnterpriseEngine {
     /// [`DuplicationPolicy::ReturnExisting`](crate::DuplicationPolicy::ReturnExisting). What a
     /// client's `enqueue` message asks for.
     pub async fn enqueue(&self, enqueue: &EncodedEnqueue<'_>) -> Result<String> {
-        crate::enqueue::insert_encoded(&self.db_conn, enqueue).await
+        enqueue.options.validate(enqueue.workflow)?;
+        crate::enqueue::insert_encoded(&self.db_conn, enqueue, None).await
     }
 
     /// Whether this executor can decode a value stored under the format `name`: the built-in
@@ -374,6 +375,8 @@ pub struct EncodedEnqueue<'a> {
     /// The workflow to run, by name.
     pub workflow: &'a crate::QualifiedWorkflowName,
     /// The queue and the row's settings. Its `serialization` is unused: the input is encoded.
+    /// A `None` `workflow_id` draws a new id on every call, so a sender that may send the same
+    /// enqueue again must choose the id, or the second one enqueues a second workflow.
     pub options: crate::EnqueueOptions<'a>,
     /// The arguments, as the client encoded them.
     pub input: Option<&'a str>,

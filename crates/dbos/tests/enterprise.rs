@@ -10,15 +10,16 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use dbos::__enterprise::{
-    ConductorConnection, ConductorOptions, EnterpriseEngine, EnterpriseProvider, EntitlementAnswer,
-    EntitlementFailure, EntitlementRequest, async_trait,
+    ConductorConnection, ConductorOptions, EncodedEnqueue, EnterpriseEngine, EnterpriseProvider,
+    EntitlementAnswer, EntitlementFailure, EntitlementRequest, async_trait,
 };
 use dbos::sysdb::postgres::{PostgresSystemDatabase, Settings};
 use dbos::sysdb::types::WorkflowStatus;
 use dbos::sysdb::{BackendError, BackendErrorKind, SystemDatabase};
 use dbos::{
-    Config, CustomSerializer, DBOS, Enterprise, Error, Payload, PayloadSlot, ScheduleSpec,
-    ScheduledWorkflowInput, SerializationFormat, Serializer, StartOptions, WorkflowOptions,
+    Config, CustomSerializer, DBOS, EnqueueOptions, Enterprise, Error, Payload, PayloadSlot,
+    QualifiedWorkflowName, ScheduleSpec, ScheduledWorkflowInput, SerializationFormat, Serializer,
+    StartOptions, WorkflowOptions,
 };
 
 use dbos_test_support::{TestDatabase, test_database};
@@ -568,6 +569,44 @@ async fn the_engine_backfills_and_triggers_a_schedule() {
         ),
         "{missing:?}"
     );
+    dbos.shutdown().await;
+}
+
+/// The engine checks an encoded enqueue's options before it writes anything, and enqueues one
+/// that passes under the id it names.
+#[dbos_test_support::test]
+async fn the_engine_checks_an_encoded_enqueue_s_options() {
+    let db = test_database().await;
+    let seen = Arc::new(Seen::default());
+    let dbos = DBOS::new(with_conductor(config("enterprise-enqueue-app", &db), &seen));
+    let (dbos, engine) = launched(dbos, &seen).await;
+    let workflow = QualifiedWorkflowName::from("encoded");
+    let enqueue = EncodedEnqueue {
+        workflow: &workflow,
+        options: EnqueueOptions {
+            workflow_id: Some("engine-encoded"),
+            ..EnqueueOptions::new("encoded-queue")
+        },
+        input: Some("[1]"),
+        serialization: None,
+        authenticated_user: None,
+        authenticated_roles: Vec::new(),
+        parent_workflow_id: None,
+        creator_xid: None,
+    };
+    assert_eq!(engine.enqueue(&enqueue).await.unwrap(), "engine-encoded");
+
+    let refused = EncodedEnqueue {
+        options: EnqueueOptions {
+            workflow_id: Some("engine-refused"),
+            ..EnqueueOptions::new("")
+        },
+        ..enqueue.clone()
+    };
+    let error = engine.enqueue(&refused).await.unwrap_err();
+    assert!(matches!(error, Error::InvalidArgument { .. }), "{error:?}");
+    let row = engine.sysdb().get_workflow("engine-refused").await.unwrap();
+    assert!(row.is_none());
     dbos.shutdown().await;
 }
 
