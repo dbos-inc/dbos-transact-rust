@@ -72,15 +72,13 @@
 //! it reaches the counter — an unlaunched instance, another instance's handle, an argument the call
 //! cannot answer — moves no slot at all.
 //!
-//! **The same call on a [`Client`](crate::Client) is not**, and cannot be. The step id would have to
-//! come from the ambient context, which belongs to a `DBOS` instance the client is not — possibly
-//! against another database entirely — so a client's management call runs again on replay. That is
-//! the line already drawn for a client's handle awaited inside a workflow
-//! ([`WorkflowHandle::result`](crate::WorkflowHandle::result)) and for its
-//! [`get_event`](crate::Client::get_event): a client is a guest, and a guest does not write into its
-//! host's step sequence.
+//! **The same call on a [`Client`](crate::Client) is a step too**, placed by the same rules from
+//! the ambient context and named `DBOSClient.` and the operation, but recorded differently: the
+//! client makes the change through its own connection, possibly against another database, and the
+//! step is recorded afterwards through the calling workflow's own. The two are separate commits, so
+//! a crash between them makes the call again on recovery.
 //!
-//! **The checkpoint commits with the operation**, in one transaction, because the step id travels
+//! **An instance's checkpoint commits with the operation**, in one transaction, because the step id travels
 //! down into the system database rather than wrapping the call here — see
 //! [`fork_workflows`](crate::sysdb::SystemDatabase::fork_workflows). Nothing in this module records
 //! a step of its own, and there is no wrapper left to record one: the atomic version costs the same
@@ -167,6 +165,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::checkpoint::{Built, PendingStep, StepPlacement, StepWriter};
+use crate::client_step::{AsHandle, AsHandles, AsValue, client_step, names};
 use crate::db_connection::DbConnection;
 use crate::error::{DurableError, Error, Result};
 use crate::handle::WorkflowHandle;
@@ -1703,12 +1702,11 @@ impl DBOS {
 ///
 /// Every method here is [`DBOS`]'s, and the differences are the two a client always has. **There is
 /// no launch check**, because a client is connected or it does not exist — `connect` hands back a
-/// usable client or an error, so none of these can fail with [`Error::NotLaunched`]. And **nothing
-/// is checkpointed**: called from inside a workflow, a client's management call runs again on
-/// replay, where the same call on `DBOS` would replay its recorded step. A client has no step
-/// counter of its own to agree with the workflow's, and the ambient context belongs to an instance
-/// this client is not — the line [`WorkflowHandle::result`](crate::WorkflowHandle::result) already
-/// draws for a client's handle awaited inside a workflow.
+/// usable client or an error, so none of these can fail with [`Error::NotLaunched`]. And **a call
+/// from a workflow body is a step of that workflow** recorded through the workflow's own
+/// connection, under a `DBOSClient.` name, rather than in the transaction that makes the change:
+/// the change and its record are two commits, so a crash between them makes the call again on
+/// recovery. Inside a step, and outside a workflow, a client's call is plain.
 ///
 /// **Scope follows the client's application name.** A nameless client reads and writes across every
 /// application sharing the database, which is what a cross-application operator's tool wants and
@@ -1718,64 +1716,99 @@ impl crate::Client {
     /// Stops a workflow, and any executor running it.
     ///
     /// See [`DBOS::cancel`]. A cancelled workflow stays in the database and can be
-    /// [`resume`](Self::resume)d.
+    /// [`resume`](Self::resume)d. From a workflow body it is a step, recorded as
+    /// `DBOSClient.cancelWorkflow`; a workflow that cancels itself this way is cancelled, and the
+    /// call reports [`Error::WorkflowCancelled`], as the step's record is refused.
     ///
     /// ```no_run
     /// # async fn f(client: &dbos::Client) -> dbos::Result<()> {
     /// client.cancel("stuck-workflow").await?;
     /// # Ok(()) }
     /// ```
-    pub async fn cancel(&self, workflow_id: &str) -> Result<()> {
-        self.cancel_all(&[workflow_id], Children::Skip).await?;
-        Ok(())
+    pub fn cancel<'a>(&self, workflow_id: &'a str) -> PendingStep<'a, ()> {
+        let db_conn = Arc::clone(self.db_connection());
+        client_step(
+            names::CANCEL_WORKFLOW,
+            Ok(()),
+            move |()| async move {
+                db_conn
+                    .cancel_all(&[workflow_id], Children::Skip, None, None)
+                    .await?;
+                Ok(())
+            },
+            AsValue,
+        )
     }
 
     /// Cancels workflows, and optionally everything descended from them.
     ///
     /// See [`DBOS::cancel_all`] for what the cascade does and why it is one transaction. Returns
-    /// the ids that actually moved.
-    pub async fn cancel_all(
+    /// the ids that actually moved. From a workflow body it is a step, recorded as
+    /// `DBOSClient.cancelWorkflows`.
+    pub fn cancel_all<'a>(
         &self,
-        workflow_ids: &[&str],
+        workflow_ids: &'a [&'a str],
         children: Children,
-    ) -> Result<Vec<String>> {
-        self.db_connection()
-            .cancel_all(workflow_ids, children, None, None)
-            .await
+    ) -> PendingStep<'a, Vec<String>> {
+        let db_conn = Arc::clone(self.db_connection());
+        client_step(
+            names::CANCEL_WORKFLOWS,
+            Ok(()),
+            move |()| async move { db_conn.cancel_all(workflow_ids, children, None, None).await },
+            AsValue,
+        )
     }
 
     /// Puts a workflow back on a queue, and hands back a handle to watch it.
     ///
-    /// See [`DBOS::resume`]. The handle polls, as every handle a client holds does.
-    pub async fn resume<R, E>(&self, workflow_id: &str) -> Result<WorkflowHandle<R, E>> {
+    /// See [`DBOS::resume`]. The handle polls, as every handle a client holds does. From a
+    /// workflow body it is a step, recorded as `DBOSClient.resumeWorkflow` with the workflow's id.
+    pub fn resume<'a, R: 'a, E: 'a>(
+        &self,
+        workflow_id: &'a str,
+    ) -> PendingStep<'a, WorkflowHandle<R, E>> {
         self.resume_with(workflow_id, ResumeOptions::default())
-            .await
     }
 
     /// [`resume`](Self::resume), naming the queue or the partition the workflow goes back on. What
     /// is not named stays as the workflow has it, so a queue that is deleted or never polled
     /// strands the workflow until it is named elsewhere.
-    pub async fn resume_with<R, E>(
+    pub fn resume_with<'a, R: 'a, E: 'a>(
         &self,
-        workflow_id: &str,
-        options: ResumeOptions<'_>,
-    ) -> Result<WorkflowHandle<R, E>> {
-        self.resume_all(&[workflow_id], options)
-            .await?
-            .pop()
-            .ok_or_else(|| Error::Config(format!("resuming `{workflow_id}` produced no handle")))
+        workflow_id: &'a str,
+        options: ResumeOptions<'a>,
+    ) -> PendingStep<'a, WorkflowHandle<R, E>> {
+        let db_conn = Arc::clone(self.db_connection());
+        client_step(
+            names::RESUME_WORKFLOW,
+            refuse_invalid_resume_options(&options),
+            move |()| async move {
+                db_conn
+                    .resume_all(&[workflow_id], options, None, None)
+                    .await?
+                    .pop()
+                    .ok_or_else(|| {
+                        Error::Config(format!("resuming `{workflow_id}` produced no handle"))
+                    })
+            },
+            AsHandle(Arc::clone(self.db_connection())),
+        )
     }
 
-    /// Resumes workflows, handing back a handle to each in the order given.
-    pub async fn resume_all<R, E>(
+    /// Resumes workflows, handing back a handle to each in the order given. From a workflow body
+    /// it is a step, recorded as `DBOSClient.resumeWorkflows` with the workflows' ids.
+    pub fn resume_all<'a, R: 'a, E: 'a>(
         &self,
-        workflow_ids: &[&str],
-        options: ResumeOptions<'_>,
-    ) -> Result<Vec<WorkflowHandle<R, E>>> {
-        refuse_invalid_resume_options(&options)?;
-        self.db_connection()
-            .resume_all(workflow_ids, options, None, None)
-            .await
+        workflow_ids: &'a [&'a str],
+        options: ResumeOptions<'a>,
+    ) -> PendingStep<'a, Vec<WorkflowHandle<R, E>>> {
+        let db_conn = Arc::clone(self.db_connection());
+        client_step(
+            names::RESUME_WORKFLOWS,
+            refuse_invalid_resume_options(&options),
+            move |()| async move { db_conn.resume_all(workflow_ids, options, None, None).await },
+            AsHandles(Arc::clone(self.db_connection())),
+        )
     }
 
     /// Forks a workflow from `start_step`, enqueueing the fork and handing back a handle to it.
@@ -1783,6 +1816,11 @@ impl crate::Client {
     /// See [`DBOS::fork`]. **This is what an operator's tool exists for**: a workflow that failed
     /// against broken code is forked onto a fixed deployment, and
     /// [`ForkOptions::app_version`] is how it names one.
+    ///
+    /// From a workflow body it is a step, recorded as `DBOSClient.forkWorkflow` with the fork's
+    /// id, and a replay hands back a handle to that fork. A fork with no
+    /// [`forked_id`](Fork::forked_id) that the workflow makes again after a crash between the fork
+    /// and its record is a second fork.
     ///
     /// ```no_run
     /// # async fn f(client: &dbos::Client) -> dbos::Result<()> {
@@ -1796,51 +1834,66 @@ impl crate::Client {
     ///     .await?;
     /// # Ok(()) }
     /// ```
-    pub async fn fork<R, E>(
+    pub fn fork<'a, R: 'a, E: 'a>(
         &self,
-        workflow_id: &str,
+        workflow_id: &'a str,
         start_step: i32,
-    ) -> Result<WorkflowHandle<R, E>> {
+    ) -> PendingStep<'a, WorkflowHandle<R, E>> {
         self.fork_with(Fork::new(workflow_id, start_step), ForkOptions::default())
-            .await
     }
 
     /// [`fork`](Self::fork), with the chosen id, version, queue, timeout and replacement children
     /// spelled out. See [`DBOS::fork_with`].
-    pub async fn fork_with<R, E>(
+    pub fn fork_with<'a, R: 'a, E: 'a>(
         &self,
-        fork: Fork<'_>,
-        options: ForkOptions<'_>,
-    ) -> Result<WorkflowHandle<R, E>> {
-        refuse_invalid_forks(std::slice::from_ref(&fork), &options)?;
-        self.db_connection()
-            .fork_one(fork.to_sys(), &options.to_sys(), None)
-            .await
+        fork: Fork<'a>,
+        options: ForkOptions<'a>,
+    ) -> PendingStep<'a, WorkflowHandle<R, E>> {
+        let db_conn = Arc::clone(self.db_connection());
+        client_step(
+            names::FORK_WORKFLOW,
+            refuse_invalid_forks(std::slice::from_ref(&fork), &options),
+            move |()| async move {
+                db_conn
+                    .fork_one(fork.to_sys(), &options.to_sys(), None)
+                    .await
+            },
+            AsHandle(Arc::clone(self.db_connection())),
+        )
     }
 
     /// Forks workflows, handing back a handle to each fork in the order given.
     ///
     /// See [`DBOS::fork_all`]: every source must exist, or the call fails and no fork is written.
     /// A fan-out re-run against fixed code is exactly the job an operator reaches for a client to
-    /// do.
-    pub async fn fork_all<R, E>(
+    /// do. From a workflow body it is a step, recorded as `DBOSClient.forkWorkflows` with the
+    /// forks' ids.
+    pub fn fork_all<'a, R: 'a, E: 'a>(
         &self,
-        forks: &[Fork<'_>],
-        options: ForkOptions<'_>,
-    ) -> Result<Vec<WorkflowHandle<R, E>>> {
-        refuse_invalid_forks(forks, &options)?;
-        let forks: Vec<SysFork<'_>> = forks.iter().map(|fork| fork.to_sys()).collect();
-        self.db_connection()
-            .fork_all(&forks, &options.to_sys(), None)
-            .await
+        forks: &'a [Fork<'a>],
+        options: ForkOptions<'a>,
+    ) -> PendingStep<'a, Vec<WorkflowHandle<R, E>>> {
+        let db_conn = Arc::clone(self.db_connection());
+        client_step(
+            names::FORK_WORKFLOWS,
+            refuse_invalid_forks(forks, &options),
+            move |()| async move {
+                let forks: Vec<SysFork<'_>> = forks.iter().map(|fork| fork.to_sys()).collect();
+                db_conn.fork_all(&forks, &options.to_sys(), None).await
+            },
+            AsHandles(Arc::clone(self.db_connection())),
+        )
     }
 
     /// Re-runs a finished workflow from its first step, under the same id.
     ///
-    /// See [`DBOS::rewind`]. The handle polls, as every handle a client holds does.
-    pub async fn rewind<R, E>(&self, workflow_id: &str) -> Result<WorkflowHandle<R, E>> {
+    /// See [`DBOS::rewind`]. The handle polls, as every handle a client holds does. From a
+    /// workflow body it is a step, recorded as `DBOSClient.rewindWorkflow` with the workflow's id.
+    pub fn rewind<'a, R: 'a, E: 'a>(
+        &self,
+        workflow_id: &'a str,
+    ) -> PendingStep<'a, WorkflowHandle<R, E>> {
         self.rewind_with(workflow_id, RewindOptions::default())
-            .await
     }
 
     /// [`rewind`](Self::rewind), choosing the step it re-runs from and where it runs.
@@ -1857,81 +1910,130 @@ impl crate::Client {
     ///     .await?;
     /// # Ok(()) }
     /// ```
-    pub async fn rewind_with<R, E>(
+    pub fn rewind_with<'a, R: 'a, E: 'a>(
         &self,
-        workflow_id: &str,
-        options: RewindOptions<'_>,
-    ) -> Result<WorkflowHandle<R, E>> {
-        refuse_invalid_rewind_options(&options)?;
-        self.db_connection()
-            .rewind(workflow_id, options, None)
-            .await
+        workflow_id: &'a str,
+        options: RewindOptions<'a>,
+    ) -> PendingStep<'a, WorkflowHandle<R, E>> {
+        let db_conn = Arc::clone(self.db_connection());
+        client_step(
+            names::REWIND_WORKFLOW,
+            refuse_invalid_rewind_options(&options),
+            move |()| async move { db_conn.rewind(workflow_id, options, None).await },
+            AsHandle(Arc::clone(self.db_connection())),
+        )
     }
 
     /// Removes a workflow and everything recorded against it.
     ///
     /// See [`DBOS::delete`]. Anyone awaiting the deleted workflow goes on waiting — deleting a row
     /// and never creating it are indistinguishable to a waiter, which
-    /// [`WorkflowHandle::result`](crate::WorkflowHandle::result) records.
-    pub async fn delete(&self, workflow_id: &str) -> Result<()> {
-        self.delete_all(&[workflow_id], Children::Skip).await?;
-        Ok(())
+    /// [`WorkflowHandle::result`](crate::WorkflowHandle::result) records. From a workflow body it
+    /// is a step, recorded as `DBOSClient.deleteWorkflow`.
+    pub fn delete<'a>(&self, workflow_id: &'a str) -> PendingStep<'a, ()> {
+        let db_conn = Arc::clone(self.db_connection());
+        client_step(
+            names::DELETE_WORKFLOW,
+            Ok(()),
+            move |()| async move {
+                db_conn
+                    .delete_all(&[workflow_id], Children::Skip, None)
+                    .await?;
+                Ok(())
+            },
+            AsValue,
+        )
     }
 
     /// Deletes workflows, and optionally everything descended from them. Returns the rows removed.
-    pub async fn delete_all(&self, workflow_ids: &[&str], children: Children) -> Result<u64> {
-        self.db_connection()
-            .delete_all(workflow_ids, children, None)
-            .await
+    /// From a workflow body it is a step, recorded as `DBOSClient.deleteWorkflows`.
+    pub fn delete_all<'a>(
+        &self,
+        workflow_ids: &'a [&'a str],
+        children: Children,
+    ) -> PendingStep<'a, u64> {
+        let db_conn = Arc::clone(self.db_connection());
+        client_step(
+            names::DELETE_WORKFLOWS,
+            Ok(()),
+            move |()| async move { db_conn.delete_all(workflow_ids, children, None).await },
+            AsValue,
+        )
     }
 
     /// Moves a delayed workflow's release time.
     ///
     /// See [`DBOS::set_workflow_delay`]. Only a `DELAYED` row moves: a workflow already released is
-    /// running or queued, and pushing its delay out would not recall it.
-    pub async fn set_workflow_delay(&self, workflow_id: &str, delay: WorkflowDelay) -> Result<()> {
-        self.db_connection()
-            .set_workflow_delay(workflow_id, delay, None)
-            .await
+    /// running or queued, and pushing its delay out would not recall it. From a workflow body it is
+    /// a step, recorded as `DBOSClient.setWorkflowDelay`.
+    pub fn set_workflow_delay<'a>(
+        &self,
+        workflow_id: &'a str,
+        delay: WorkflowDelay,
+    ) -> PendingStep<'a, ()> {
+        let db_conn = Arc::clone(self.db_connection());
+        client_step(
+            names::SET_WORKFLOW_DELAY,
+            Ok(()),
+            move |()| async move { db_conn.set_workflow_delay(workflow_id, delay, None).await },
+            AsValue,
+        )
     }
 
     /// Replaces the attributes attached to a workflow, or clears them.
     ///
-    /// See [`DBOS::update_workflow_attributes`]. `None` clears.
-    pub async fn update_workflow_attributes(
+    /// See [`DBOS::update_workflow_attributes`]. `None` clears. From a workflow body it is a step,
+    /// recorded as `DBOSClient.updateWorkflowAttributes`.
+    pub fn update_workflow_attributes<'a>(
         &self,
-        workflow_id: &str,
+        workflow_id: &'a str,
         attributes: Option<&serde_json::Map<String, serde_json::Value>>,
-    ) -> Result<()> {
-        let encoded = crate::workflow::encode_attributes(attributes)?;
-        self.db_connection()
-            .update_workflow_attributes(
-                workflow_id,
-                AttributeUpdate::Replace(encoded.as_deref()),
-                None,
-            )
-            .await
+    ) -> PendingStep<'a, ()> {
+        let db_conn = Arc::clone(self.db_connection());
+        client_step(
+            names::UPDATE_WORKFLOW_ATTRIBUTES,
+            crate::workflow::encode_attributes(attributes),
+            move |encoded| async move {
+                db_conn
+                    .update_workflow_attributes(
+                        workflow_id,
+                        AttributeUpdate::Replace(encoded.as_deref()),
+                        None,
+                    )
+                    .await
+            },
+            AsValue,
+        )
     }
 
     /// Merges keys into a workflow's attributes, in one statement.
     ///
-    /// See [`DBOS::merge_workflow_attributes`].
-    pub async fn merge_workflow_attributes(
+    /// See [`DBOS::merge_workflow_attributes`]. From a workflow body it is a step, recorded as
+    /// `DBOSClient.updateWorkflowAttributes`.
+    pub fn merge_workflow_attributes<'a>(
         &self,
-        workflow_id: &str,
+        workflow_id: &'a str,
         attributes: &serde_json::Map<String, serde_json::Value>,
-    ) -> Result<()> {
-        let encoded = crate::workflow::encode_attribute_map(attributes)?;
-        self.db_connection()
-            .update_workflow_attributes(workflow_id, AttributeUpdate::Merge(&encoded), None)
-            .await
+    ) -> PendingStep<'a, ()> {
+        let db_conn = Arc::clone(self.db_connection());
+        client_step(
+            names::UPDATE_WORKFLOW_ATTRIBUTES,
+            crate::workflow::encode_attribute_map(attributes),
+            move |encoded| async move {
+                db_conn
+                    .update_workflow_attributes(workflow_id, AttributeUpdate::Merge(&encoded), None)
+                    .await
+            },
+            AsValue,
+        )
     }
 
     /// Reads the workflows matching a filter.
     ///
     /// See [`DBOS::list_workflows`]. Queued workflows are listed with
     /// [`WorkflowFilter::queues_only`] rather than a second method; with no `status` it lists the
-    /// queue's live work, and naming statuses shows the rest.
+    /// queue's live work, and naming statuses shows the rest. From a workflow body it is a step,
+    /// recorded as `DBOSClient.listWorkflows`.
     ///
     /// ```no_run
     /// # async fn f(client: &dbos::Client) -> dbos::Result<()> {
@@ -1945,8 +2047,17 @@ impl crate::Client {
     ///     .await?;
     /// # Ok(()) }
     /// ```
-    pub async fn list_workflows(&self, filter: &WorkflowFilter<'_>) -> Result<Vec<WorkflowRecord>> {
-        self.db_connection().list_workflows(filter, None).await
+    pub fn list_workflows<'a>(
+        &self,
+        filter: &'a WorkflowFilter<'a>,
+    ) -> PendingStep<'a, Vec<WorkflowRecord>> {
+        let db_conn = Arc::clone(self.db_connection());
+        client_step(
+            names::LIST_WORKFLOWS,
+            Ok(()),
+            move |()| async move { db_conn.list_workflows(filter, None).await },
+            AsValue,
+        )
     }
 
     /// Reads the steps a workflow has recorded, in the order it recorded them, each with its output
@@ -1954,23 +2065,34 @@ impl crate::Client {
     ///
     /// [`list_workflow_steps_with`](Self::list_workflow_steps_with) can leave the outputs out, or
     /// read one page of a long workflow's steps.
-    pub async fn list_workflow_steps(&self, workflow_id: &str) -> Result<Vec<StepRecord>> {
+    pub fn list_workflow_steps<'a>(
+        &self,
+        workflow_id: &'a str,
+    ) -> PendingStep<'a, Vec<StepRecord>> {
         self.list_workflow_steps_with(workflow_id, ListWorkflowStepsOptions::default())
-            .await
     }
 
     /// Reads the steps a workflow has recorded, choosing what each step carries and which page to
     /// read.
     ///
-    /// See [`DBOS::list_workflow_steps_with`].
-    pub async fn list_workflow_steps_with(
+    /// See [`DBOS::list_workflow_steps_with`]. From a workflow body it is a step, recorded as
+    /// `DBOSClient.listWorkflowSteps`.
+    pub fn list_workflow_steps_with<'a>(
         &self,
-        workflow_id: &str,
+        workflow_id: &'a str,
         options: ListWorkflowStepsOptions,
-    ) -> Result<Vec<StepRecord>> {
-        self.db_connection()
-            .list_workflow_steps(workflow_id, options, None)
-            .await
+    ) -> PendingStep<'a, Vec<StepRecord>> {
+        let db_conn = Arc::clone(self.db_connection());
+        client_step(
+            names::LIST_WORKFLOW_STEPS,
+            Ok(()),
+            move |()| async move {
+                db_conn
+                    .list_workflow_steps(workflow_id, options, None)
+                    .await
+            },
+            AsValue,
+        )
     }
 }
 
@@ -1978,11 +2100,10 @@ impl crate::Client {
 ///
 /// Each method here is the whole operation — the system-database call, its logging, and the handles
 /// it hands back — and takes `caller` for the one thing the surfaces above it disagree about.
-/// [`DBOS`] passes the workflow it is being called from, so the call checkpoints as a step and a
-/// replay does not run it twice; [`Client`](crate::Client) always passes `None`, because a client
-/// has no step counter of its own to agree with a workflow's. That is the same line
-/// [`WorkflowHandle::result`](crate::WorkflowHandle::result) draws for a client's handle awaited
-/// inside a workflow, and `DbConnection::get_event` for a client's read.
+/// [`DBOS`] passes the workflow it is being called from, so the call checkpoints as a step in the
+/// transaction that makes it and a replay does not run it twice; [`Client`](crate::Client) passes
+/// `None`, because its step is recorded in another database: the workflow's, through
+/// `client_step`.
 ///
 /// Cancel and resume also take `from_workflow`, the workflow making the call, which they refuse to
 /// target. It is not `caller` with the step dropped: inside a step body the call records nothing

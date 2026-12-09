@@ -10,11 +10,11 @@ use tracing::Instrument;
 
 use tokio_util::sync::CancellationToken;
 
-use crate::checkpoint::{PendingStep, StepDurability, StepPlacement, revive};
+use crate::checkpoint::{AnswerCodec, PendingStep, RecordedOutput, StepDurability, StepPlacement};
 use crate::context::{Ctx, StepStatus};
-use crate::error::{DurableError, EncodedError, EngineOnly, Error, Result};
-use crate::serialization::{PayloadEncoding, Serializer, decode_tagged, encode, encode_error};
-use crate::sysdb::types::{AwaitedOutcome, Outcome, StepTiming, Timestamp};
+use crate::error::{DurableError, EngineOnly, Error, Result};
+use crate::serialization::{Serializer, decode_tagged};
+use crate::sysdb::types::{AwaitedOutcome, Timestamp};
 
 /// A step's retry predicate: given a failure, whether to try again.
 ///
@@ -372,9 +372,9 @@ where
     // the placement rather than the ambient context, so nothing here needs to own one.
     let (ctx, step_id) = match Ctx::with_current(|here| placement.check_here(name, here))? {
         StepDurability::Recorded { ctx, step_id } => (ctx, step_id),
-        // Outside a workflow, inside another step's body, or on a client's connection. The step
-        // claimed no id in any of them, so there is nothing to check against and nothing to
-        // record; `built` names which, rather than this deciding again.
+        // Outside a workflow, or inside another step's body. The step claimed no id in either, so
+        // there is nothing to check against and nothing to record; `built` names which, rather
+        // than this deciding again.
         StepDurability::Plain => {
             tracing::debug!(
                 step_name = name,
@@ -385,34 +385,12 @@ where
         }
     };
 
-    let executor = ctx.executor();
-    let workflow_id = ctx.workflow_id();
-
     // Before the check, not after it: the recorded duration covers the whole step, including the
     // round trip that asks whether it has already run.
     let started_at = Timestamp::now();
 
-    let recorded = executor
-        .sysdb()
-        .check_step(workflow_id, step_id, name)
-        .await
-        .map_err(Error::from_sysdb)?;
-    if let Some(recorded) = recorded {
-        tracing::debug!(
-            step_id,
-            step_name = name,
-            "the step replays from its checkpoint; the body does not run"
-        );
-        let tag = recorded.serialization.as_deref();
-        return match recorded.error {
-            Some(error) => Err(revive(&error, tag, executor.serializer(), name)),
-            None => decode_tagged(
-                recorded.output.as_deref(),
-                tag,
-                executor.serializer(),
-                "step result",
-            ),
-        };
+    if let Some(replayed) = placement.replay(name, &BodyValue).await? {
+        return Ok(replayed);
     }
 
     let attempts = options.max_attempts.max(1);
@@ -440,8 +418,9 @@ where
         match supervise(ctx, name, status, &options, async { body().await }, span).await {
             Ok(value) => break Ok(value),
             // Not the step's result and not retryable: a cancelled workflow, a shutdown, or a
-            // database that is down says nothing about whether the body would succeed. Returning
-            // here leaves the row untouched, so the workflow stays `PENDING` and is recovered.
+            // database that is down says nothing about whether the body would succeed. The record
+            // below leaves the row untouched for one, so the workflow stays `PENDING` and is
+            // recovered.
             Err(error) if error.control().is_some() => {
                 tracing::debug!(
                     step_id,
@@ -449,7 +428,7 @@ where
                     attempt,
                     "a control signal ended the step; it is not retried and nothing is checkpointed"
                 );
-                return Err(error);
+                break Err(error);
             }
             Err(error) if attempt >= attempts => {
                 if failures.is_empty() {
@@ -507,112 +486,39 @@ where
         }
     };
 
-    // Built once and held, not rebuilt per attempt: `record_step` compares the stored completion
-    // time against this one to tell its own retried write from another execution's, and a fresh
-    // timestamp on a retry would read as somebody else.
-    let timing = Some(StepTiming {
-        started_at,
-        completed_at: Timestamp::now(),
-    });
-    let encoding = executor.serializer().encoding();
-    let serialization = Some(encoding.name());
-
     // **Encoded after the loop, so a refusal spends no attempt.** A refusal is taken as final: the
     // built-in encodings refuse a value or an error the same way on every attempt, so running the
     // body again — its side effects included — could only be refused again. A custom serializer
     // that fails for a passing reason, a key service it calls being down for instance, has that
     // failure recorded as final too. Nor is a refusal offered to `should_retry`, which judges the
     // body's failures, not the engine's handling of them.
-    let (encoded, failed, outcome) = match outcome {
-        Ok(value) => match encode::<T, E>(&value, &encoding, "step result") {
-            Ok(output) => (output, false, Ok(value)),
-            // A value the encoding refuses is the step's failure, recorded as its error. The body
-            // has run, side effects and all, so leaving the position unrecorded would have a
-            // replay or a recovery run it again — and a workflow that handles the error and
-            // carries on would reach that replay with the side effects done twice.
-            Err(refused) => {
-                // A type the encoding cannot write is a bug in the workflow, and the recorded
-                // error may be read long after, by someone else.
-                tracing::warn!(
-                    step_id,
-                    step_name = name,
-                    error = %refused,
-                    "the step's result could not be encoded; it is recorded as the step's error"
-                );
-                let (encoded, answer) =
-                    encode_step_error(refused, &encoding, executor.serializer(), name);
-                (encoded, true, Err(answer))
-            }
-        },
-        Err(error) => {
-            // A control error cannot arrive here: the loop above returns on one without leaving
-            // itself, precisely so that a cancelled workflow's step is not recorded as *failed* and
-            // replayed as permanently so. What reaches this arm is the step's own outcome.
-            debug_assert!(error.control().is_none());
-            let (encoded, answer) =
-                encode_step_error(error, &encoding, executor.serializer(), name);
-            (encoded, true, Err(answer))
-        }
-    };
-
-    executor
-        .sysdb()
-        .record_step(
-            workflow_id,
-            step_id,
-            name,
-            if failed {
-                Outcome::Error(&encoded)
-            } else {
-                Outcome::Output(Some(&encoded))
-            },
-            serialization,
-            timing,
-            ctx.owner_xid(),
-        )
+    //
+    // A value the encoding refuses is the step's failure, recorded as its error. The body has run,
+    // side effects and all, so leaving the position unrecorded would have a replay or a recovery
+    // run it again — and a workflow that handles the error and carries on would reach that replay
+    // with the side effects done twice.
+    placement
+        .settle(name, &BodyValue, started_at, outcome)
         .await
-        .map_err(Error::from_sysdb)?;
-    if failed {
-        tracing::debug!(
-            step_id,
-            step_name = name,
-            "the step failed; its error is recorded"
-        );
-    } else {
-        tracing::debug!(
-            step_id,
-            step_name = name,
-            "the step ran; its output is recorded"
-        );
-    }
-    outcome
 }
 
-/// A step's error as its row records it, and the error to hand the body.
-///
-/// **The error itself, encoded, not a description of it**: a replay gives back the error that
-/// failed exactly as it gives back the value that succeeded, and the body gets the error as it was.
-///
-/// **Total, like a workflow's**, because a step that ran owes its position an outcome. An error the
-/// encoding refuses is recorded as [`EncodedError::refused`] records it, and the body is then handed
-/// what a replay will read back from that, not the error it could not record: a body that handles
-/// the error and carries on has to take the same branch on every execution.
-///
-/// Also how a stream read records the failures that are its answer, a stream read being a step of
-/// its own whose replay revives what it recorded as a step's is revived.
-pub(crate) fn encode_step_error<E: DurableError>(
-    error: Error<E>,
-    encoding: &PayloadEncoding,
-    configured: &Serializer,
-    name: &str,
-) -> (String, Error<E>) {
-    match encode_error::<E, EngineOnly>(&error, encoding) {
-        Ok(encoded) => (encoded, error),
-        Err(refused) => {
-            let recorded = EncodedError::refused(&error, refused, encoding.clone(), "step error");
-            let replayed = revive(&recorded.encoded, Some(encoding.name()), configured, name);
-            (recorded.encoded, replayed)
-        }
+/// A step body's value, recorded in the workflow's serializer.
+struct BodyValue;
+
+impl<T: Serialize + DeserializeOwned> AnswerCodec<T> for BodyValue {
+    type Out = T;
+
+    fn encode<'a>(&self, answer: &'a T, serializer: &'a Serializer) -> Result<RecordedOutput<'a>> {
+        RecordedOutput::encoded(answer, serializer, "step result")
+    }
+
+    fn decode(
+        &self,
+        output: Option<&str>,
+        tag: Option<&str>,
+        serializer: &Serializer,
+    ) -> Result<T> {
+        decode_tagged(output, tag, serializer, "step result")
     }
 }
 
@@ -785,6 +691,7 @@ pub(crate) async fn observe_cancellation(ctx: &Ctx) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sysdb::types::Outcome;
 
     /// The growth curve, and that the cap is a cap.
     #[test]

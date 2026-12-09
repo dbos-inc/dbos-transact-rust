@@ -27,11 +27,14 @@
 //!   the step's own checkpoint stands for everything its body did, and allocating an id inside one
 //!   would shift every later step onto the wrong replay slot.
 //! - Inside a workflow at a step boundary the call is a step of that workflow.
-//! - Reached through a handle whose connection is not the ambient workflow's, the answer depends
-//!   on *whose* connection it is — a [`Client`](crate::Client)'s degrades to the plain call, a
-//!   second application instance's is [`Error::WrongInstance`].
+//! - Reached through a handle whose connection is not the ambient workflow's — a second
+//!   application instance's — the call is [`Error::WrongInstance`].
 //!
-//! Those four cases and the argument for each are written once and shared by every caller that
+//! A [`Client`](crate::Client)'s call is placed by the same rules, through
+//! [`here`](StepPlacement::here): it makes the call through its own connection and, from a workflow
+//! body, records it as a step of that workflow through the workflow's connection.
+//!
+//! Those cases and the argument for each are written once and shared by every caller that
 //! has the same question, so a library step cannot answer one of them differently from the rest.
 //!
 //! **What is *not* shared is the write**, and deliberately. A child await records the awaited id
@@ -63,17 +66,59 @@
 //! a runtime's own race, such as `tokio::select!`, which takes any future — there the prose is what
 //! stands between a body and the mistake.
 
+use std::borrow::Cow;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::Poll;
 
+use serde::Serialize;
+
 use crate::context::Ctx;
 use crate::db_connection::{DbConnection, Owner};
-use crate::error::{DurableError, Error};
+use crate::error::{DurableError, EncodedError, EngineOnly, Error};
 use crate::instance::Executor;
-use crate::serialization::{PayloadEncoding, Serializer, decode_error};
+use crate::serialization::{PayloadEncoding, Serializer, decode_error, encode, encode_error};
 use crate::sysdb::types::{Outcome, StepRecord, StepTiming, Timestamp, WorkflowOwner};
+
+/// What a recorded call writes of its answer: the output column and the tag it is encoded under.
+pub(crate) struct RecordedOutput<'a> {
+    pub(crate) output: Option<Cow<'a, str>>,
+    pub(crate) serialization: Option<Cow<'a, str>>,
+}
+
+impl<'a> RecordedOutput<'a> {
+    /// `value` in `serializer`; `what` names it in a refusal.
+    pub(crate) fn encoded<T: Serialize>(
+        value: &T,
+        serializer: &'a Serializer,
+        what: &'static str,
+    ) -> Result<Self, Error> {
+        Ok(Self {
+            output: Some(Cow::Owned(encode(value, &serializer.encoding(), what)?)),
+            serialization: Some(Cow::Borrowed(serializer.name())),
+        })
+    }
+}
+
+/// How a recorded call writes its answer `T`, and what a replay reads back from the record.
+pub(crate) trait AnswerCodec<T>: Send + Sync {
+    /// What a replay returns.
+    type Out;
+    /// What to record of `answer`; `serializer` is the recording workflow's.
+    fn encode<'a>(
+        &self,
+        answer: &'a T,
+        serializer: &'a Serializer,
+    ) -> Result<RecordedOutput<'a>, Error>;
+    /// The recorded output and its tag, as a replay returns them.
+    fn decode(
+        &self,
+        output: Option<&str>,
+        tag: Option<&str>,
+        serializer: &Serializer,
+    ) -> Result<Self::Out, Error>;
+}
 
 /// Where a recorded call sits in its workflow: what a replay reads back, and all it needs.
 #[derive(Debug, Clone, Copy)]
@@ -247,6 +292,18 @@ impl<'a, T, E> PendingStep<'a, T, E> {
                 let (carried, placement) = built.map_err(Error::lift)?;
                 run(carried, placement).await
             }),
+        }
+    }
+
+    /// A call that takes no step id anywhere: `running` is the whole of it, wherever it is polled.
+    pub(crate) fn unplaced(
+        name: impl Into<Arc<str>>,
+        running: impl Future<Output = crate::Result<T, E>> + Send + 'a,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            placement: None,
+            running: Box::pin(running),
         }
     }
 
@@ -468,6 +525,31 @@ pub(crate) fn revive<E: DurableError>(
     }
 }
 
+/// A step's error as its row records it, and the error to hand the body.
+///
+/// **The error itself, encoded, not a description of it**: a replay gives back the error that
+/// failed exactly as it gives back the value that succeeded, and the body gets the error as it was.
+///
+/// **Total, like a workflow's**, because a step that ran owes its position an outcome. An error the
+/// encoding refuses is recorded as [`EncodedError::refused`] records it, and the body is then handed
+/// what a replay will read back from that, not the error it could not record: a body that handles
+/// the error and carries on has to take the same branch on every execution.
+fn encode_step_error<E: DurableError>(
+    error: Error<E>,
+    encoding: &PayloadEncoding,
+    configured: &Serializer,
+    name: &str,
+) -> (String, Error<E>) {
+    match encode_error::<E, EngineOnly>(&error, encoding) {
+        Ok(encoded) => (encoded, error),
+        Err(refused) => {
+            let recorded = EncodedError::refused(&error, refused, encoding.clone(), "step error");
+            let replayed = revive(&recorded.encoded, Some(encoding.name()), configured, name);
+            (recorded.encoded, replayed)
+        }
+    }
+}
+
 /// Where a durable call stands: which of the workflow's step ids it occupies, if any.
 ///
 /// **One type for both kinds of step.** A *user step* is what [`step`](crate::step()) and
@@ -503,19 +585,6 @@ pub(crate) enum StepPlacement {
     /// **Only ever built where that marker is present.** [`here`](Self::here) and [`of`](Self::of)
     /// are the only constructors, and each reaches this arm only for a `Ctx` inside a step body.
     InsideStep { ctx: Ctx },
-    /// Reached through a [`Client`](crate::Client)'s connection. A client has no step counter to
-    /// agree with this workflow's, and no execution of its own that a recorded call could belong
-    /// to, so the call degrades to the undurable version of itself — which is what
-    /// `Client::enqueue` documents and what `Client::get_event` already does for the read.
-    ///
-    /// A handle from *another instance* is not this case: that is [`Error::WrongInstance`],
-    /// because two instances each have a counter and the caller meant one of them.
-    ///
-    /// **A variant of its own rather than sharing an uncheckpointed one with
-    /// [`InsideStep`](Self::InsideStep)**, because the two want opposite treatment. A client's
-    /// call is legitimately driven from anywhere and nothing pins it; an in-step call has to be
-    /// held to the body it was built in.
-    ClientConnection,
     /// Inside a workflow at a step boundary: this call is a step of that workflow.
     ///
     /// Holds the [`Ctx`] rather than a copy of its workflow id, because a user step needs it to
@@ -545,32 +614,29 @@ impl StepPlacement {
             return Ok(Self::InsideStep { ctx });
         }
         // Where the two halves would be combined: a step id is about to come from this workflow's
-        // counter while the write goes through the caller's own connection. What that means
-        // depends on whose connection it is, and it is the one question [`Owner`] exists for.
-        //
-        // The comparison is of *databases* rather than of executors, because the database is what
-        // the two halves would disagree about, and it is the thing a connection from a
-        // [`Client`](crate::Client) has in common with one from a running executor.
+        // counter while the write goes through the caller's own connection. Another instance's
+        // connection would record where the workflow that allocated the id cannot see it, so it is
+        // refused. A client's call never reaches here: it places through `here` and records
+        // through the workflow's own connection.
         if !Arc::ptr_eq(ctx.executor().db_connection(), db_conn) {
-            return match db_conn.owner() {
-                // **A client's is a plain call, not a refusal.** There is no second counter here
-                // to have meant instead — a client has none — so the operation degrades to the
-                // undurable version of itself, which is what `Client::enqueue` documents about a
-                // client used from inside a workflow body and what `Client::get_event` already
-                // does for the read.
-                Owner::Client => Ok(Self::ClientConnection),
-                // **Another instance's is the mistake the variant was raised for.** Both
-                // instances have a step counter, the caller meant one of them, and the record
-                // would land where the workflow that allocated the id cannot see it. Refused
-                // rather than quietly downgraded, because a second instance in a process is
-                // nearly always a wiring error and this is the only place it shows.
-                Owner::Application => Err(Error::WrongInstance {
-                    operation: operation.into(),
-                }),
-            };
+            return Err(Error::WrongInstance {
+                operation: operation.into(),
+            });
         }
         let step_id = ctx.next_step_id();
         Ok(Self::Recorded { ctx, step_id })
+    }
+
+    /// Where a call reached through `db_conn` stands: a client's by [`here`](Self::here), an
+    /// application's by [`of`](Self::of).
+    pub(crate) fn through(
+        db_conn: &Arc<DbConnection>,
+        operation: &'static str,
+    ) -> Result<Self, Error> {
+        match db_conn.owner() {
+            Owner::Client => Ok(Self::here()),
+            Owner::Application => Self::of(db_conn, operation),
+        }
     }
 
     /// Where a call served by `executor` stands, with that executor kept beside the placement.
@@ -622,10 +688,11 @@ impl StepPlacement {
 
     /// Where a call served by the ambient workflow's own executor stands.
     ///
-    /// [`of`](Self::of) with no second connection to disagree with, which is every *user* step:
-    /// [`step`](crate::step()) is always served by the workflow it is written in, so
-    /// [`ClientConnection`](Self::ClientConnection) is unreachable and [`Error::WrongInstance`]
-    /// cannot arise. That is the whole of why this cannot fail where `of` can.
+    /// [`of`](Self::of) with no second connection to disagree with, which is every *user* step and
+    /// every call a [`Client`](crate::Client) makes: [`step`](crate::step()) is always served by
+    /// the workflow it is written in, and a client's call records through the workflow's own
+    /// connection, so [`Error::WrongInstance`] cannot arise. That is the whole of why this cannot
+    /// fail where `of` can.
     ///
     /// Allocating is the point, and it happens here rather than at the poll: the position of this
     /// call has to be the same on the replay as it was on the run, and building is what fixes it.
@@ -661,7 +728,7 @@ impl StepPlacement {
     pub(crate) fn next_step_id(&self) -> Option<i32> {
         match self {
             Self::Recorded { ctx, .. } => Some(ctx.next_step_id()),
-            Self::Outside | Self::InsideStep { .. } | Self::ClientConnection => None,
+            Self::Outside | Self::InsideStep { .. } => None,
         }
     }
 
@@ -669,19 +736,18 @@ impl StepPlacement {
     pub(crate) fn step_id(&self) -> Option<i32> {
         match self {
             Self::Recorded { step_id, .. } => Some(*step_id),
-            Self::Outside | Self::InsideStep { .. } | Self::ClientConnection => None,
+            Self::Outside | Self::InsideStep { .. } => None,
         }
     }
 
     /// How to describe this place in [`Error::StepBuiltElsewhere`].
     ///
-    /// Three of the four arms are a [`Ctx`] or the absence of one, so they go through
+    /// Every arm is a [`Ctx`] or the absence of one, so they go through
     /// [`describe`](Self::describe) — the same function the *polled* side of that error uses, so
     /// the two halves of one message cannot end up in different dialects.
     pub(crate) fn whereabouts(&self) -> std::borrow::Cow<'static, str> {
         match self {
             Self::Recorded { ctx, .. } | Self::InsideStep { ctx } => Self::describe(Some(ctx)),
-            Self::ClientConnection => "on a client's connection".into(),
             Self::Outside => Self::describe(None),
         }
     }
@@ -747,11 +813,6 @@ impl StepPlacement {
                 Ok(StepDurability::Plain)
             }
             (Self::Outside, None) => Ok(StepDurability::Plain),
-            // **Pinned to nothing, on purpose.** A client's call has no counter anywhere to
-            // disagree with and no execution of its own to belong to, so it is the undurable
-            // version of itself wherever it is driven — which is the whole reason this is a
-            // variant of its own rather than an uncheckpointed one shared with `InsideStep`.
-            (Self::ClientConnection, _) => Ok(StepDurability::Plain),
             // Everything else is a claim nobody here can honour.
             //
             // Both places are described the same way, except when both are step bodies: two
@@ -782,12 +843,11 @@ impl StepPlacement {
     }
 
     /// The workflow making this call, recorded or not: `Some` inside a step body too, where
-    /// [`step_position`](Self::step_position) is `None`. `None` outside a workflow and through a
-    /// client.
+    /// [`step_position`](Self::step_position) is `None`. `None` outside a workflow.
     pub(crate) fn workflow_id(&self) -> Option<&str> {
         match self {
             Self::Recorded { ctx, .. } | Self::InsideStep { ctx } => Some(ctx.workflow_id()),
-            Self::Outside | Self::ClientConnection => None,
+            Self::Outside => None,
         }
     }
 
@@ -828,9 +888,8 @@ impl StepPlacement {
     /// The executor serving this call, where the placement knows one.
     ///
     /// **`Some` wherever there is a workflow**, including inside a step body, where the call is
-    /// plain but still has an instance behind it. `None` is [`Outside`](Self::Outside) and
-    /// [`ClientConnection`](Self::ClientConnection): the first has no instance in scope, and the
-    /// second was reached through a connection this placement never took an executor from.
+    /// plain but still has an instance behind it. `None` is [`Outside`](Self::Outside), which has
+    /// no instance in scope.
     ///
     /// **For callers that would otherwise read the ambient context twice** — once for the
     /// executor and once through [`here`](Self::here) for the placement. Taking both from one
@@ -839,7 +898,7 @@ impl StepPlacement {
     pub(crate) fn executor(&self) -> Option<&Arc<Executor>> {
         match self {
             Self::Recorded { ctx, .. } | Self::InsideStep { ctx } => Some(ctx.executor()),
-            Self::Outside | Self::ClientConnection => None,
+            Self::Outside => None,
         }
     }
 
@@ -892,6 +951,20 @@ impl StepPlacement {
         outcome: Outcome<'_>,
         started_at: Timestamp,
     ) -> Result<(), Error> {
+        let tag = Some(db_conn.serializer().name());
+        self.write(db_conn, step_name, outcome, tag, started_at)
+            .await
+    }
+
+    /// [`record`](Self::record) under `serialization` rather than the connection's own tag.
+    async fn write(
+        &self,
+        db_conn: &DbConnection,
+        step_name: &str,
+        outcome: Outcome<'_>,
+        serialization: Option<&str>,
+        started_at: Timestamp,
+    ) -> Result<(), Error> {
         let Some(StepWriter {
             workflow_id,
             step_id,
@@ -907,7 +980,7 @@ impl StepPlacement {
                 step_id,
                 step_name,
                 outcome,
-                Some(db_conn.serializer().name()),
+                serialization,
                 Some(StepTiming {
                     started_at,
                     completed_at: Timestamp::now(),
@@ -916,6 +989,126 @@ impl StepPlacement {
             )
             .await
             .map_err(Error::from_sysdb)
+    }
+
+    /// The connection a recorded call checks and records through: the workflow's own.
+    pub(crate) fn recorder(&self) -> Option<&Arc<DbConnection>> {
+        match self {
+            Self::Recorded { ctx, .. } => Some(ctx.executor().db_connection()),
+            Self::Outside | Self::InsideStep { .. } => None,
+        }
+    }
+
+    /// What this call recorded, read back through `codec`; `None` where it recorded nothing.
+    pub(crate) async fn replay<T, C, E>(
+        &self,
+        name: &str,
+        codec: &C,
+    ) -> crate::Result<Option<C::Out>, E>
+    where
+        C: AnswerCodec<T>,
+        E: DurableError,
+    {
+        let Some(recorder) = self.recorder() else {
+            return Ok(None);
+        };
+        let Some(recorded) = self.check(recorder, name).await.map_err(Error::lift)? else {
+            return Ok(None);
+        };
+        tracing::debug!(
+            step_id = ?self.step_id(),
+            step_name = name,
+            "the step replays from its checkpoint"
+        );
+        let tag = recorded.serialization.as_deref();
+        match recorded.error {
+            Some(error) => Err(revive(&error, tag, recorder.serializer(), name)),
+            None => codec
+                .decode(recorded.output.as_deref(), tag, recorder.serializer())
+                .map(Some)
+                .map_err(Error::lift),
+        }
+    }
+
+    /// Records `answer` through `codec` and hands it back. An answer the codec refuses is
+    /// recorded as the call's error; an error goes through [`fail`](Self::fail).
+    pub(crate) async fn settle<T, C, E>(
+        &self,
+        name: &str,
+        codec: &C,
+        started_at: Timestamp,
+        answer: crate::Result<T, E>,
+    ) -> crate::Result<T, E>
+    where
+        C: AnswerCodec<T>,
+        E: DurableError,
+    {
+        let Some(recorder) = self.recorder() else {
+            return answer;
+        };
+        let value = match answer {
+            Ok(value) => value,
+            Err(error) => return Err(self.fail(name, started_at, error).await),
+        };
+        let refused = match codec.encode(&value, recorder.serializer()) {
+            Ok(encoded) => {
+                let outcome = Outcome::Output(encoded.output.as_deref());
+                let tag = encoded.serialization.as_deref();
+                self.write(recorder, name, outcome, tag, started_at)
+                    .await
+                    .map_err(Error::lift)?;
+                tracing::debug!(
+                    step_id = ?self.step_id(),
+                    step_name = name,
+                    "the step ran; its output is recorded"
+                );
+                None
+            }
+            Err(refused) => Some(refused),
+        };
+        let Some(refused) = refused else {
+            return Ok(value);
+        };
+        tracing::warn!(
+            step_id = ?self.step_id(),
+            step_name = name,
+            error = %refused,
+            "the step's result could not be encoded; it is recorded as the step's error"
+        );
+        Err(self.fail(name, started_at, refused.lift()).await)
+    }
+
+    /// Records `error` as this call's answer and returns what the call answers with. A control
+    /// error is returned unrecorded, and so is a failure of the record itself.
+    pub(crate) async fn fail<E: DurableError>(
+        &self,
+        name: &str,
+        started_at: Timestamp,
+        error: Error<E>,
+    ) -> Error<E> {
+        let Some(recorder) = self.recorder() else {
+            return error;
+        };
+        if error.control().is_some() {
+            return error;
+        }
+        let encoding = recorder.serializer().encoding();
+        let (encoded, answer) = encode_step_error(error, &encoding, recorder.serializer(), name);
+        let outcome = Outcome::Error(&encoded);
+        match self
+            .write(recorder, name, outcome, Some(encoding.name()), started_at)
+            .await
+        {
+            Ok(()) => {
+                tracing::debug!(
+                    step_id = ?self.step_id(),
+                    step_name = name,
+                    "the step failed; its error is recorded"
+                );
+                answer
+            }
+            Err(unrecorded) => unrecorded.lift(),
+        }
     }
 
     /// Records `error` as this call's answer, where the system database's own runner would have
@@ -1181,25 +1374,6 @@ mod tests {
                 Some(&in_step),
                 "refused",
                 "built before the step",
-            ),
-            // Pinned to nothing: a client has no counter anywhere to disagree with.
-            (
-                &StepPlacement::ClientConnection,
-                None,
-                "plain",
-                "a client's, outside",
-            ),
-            (
-                &StepPlacement::ClientConnection,
-                Some(&proper),
-                "plain",
-                "a client's, in a workflow",
-            ),
-            (
-                &StepPlacement::ClientConnection,
-                Some(&in_step),
-                "plain",
-                "a client's, in a step",
             ),
         ] {
             assert_eq!(

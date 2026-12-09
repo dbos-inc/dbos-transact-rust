@@ -70,6 +70,7 @@ use serde::de::DeserializeOwned;
 
 use crate::DBOS;
 use crate::checkpoint::{Built, PendingStep, StepPlacement, StepWriter};
+use crate::client_step::{AsValue, client_step, names as client_names};
 use crate::context::Ctx;
 use crate::db_connection::DbConnection;
 use crate::error::{DurableError, Error, Result};
@@ -652,47 +653,49 @@ impl crate::Client {
     /// system database's non-existent-workflow error: the foreign key catches it, so a message is
     /// never left addressed to nothing.
     ///
-    /// **A client's send is not a step**, and that is the difference from a workflow's. A
-    /// workflow's send is checkpointed, so a replay does not send twice; a client has no replay and
-    /// no step sequence, and [`SendMessage::idempotency_key`] is the mechanism it has instead — the
-    /// key becomes the row's identity, so a retried request delivers one message.
-    pub async fn send<T: Serialize>(&self, destination_id: &str, message: &T) -> Result<()> {
+    /// **From a workflow body the send is a step of that workflow**, recorded as
+    /// `DBOSClient.send`, so a replay does not send again. The send and its record are two commits,
+    /// so a workflow recovered between them sends again: [`SendMessage::idempotency_key`] is what
+    /// makes that second send deliver nothing, as it does for a retried request outside a
+    /// workflow. Inside a step, and outside a workflow, the send is plain.
+    pub fn send<'a, T: Serialize>(&self, destination_id: &str, message: &T) -> PendingStep<'a, ()> {
         self.send_with(
             SendMessage::new(destination_id, message),
             SendOptions::default(),
         )
-        .await
     }
 
     /// [`send`](Self::send), with a [`SendMessage`] that may carry a topic or an idempotency key,
     /// and [`SendOptions`] rather than the defaults.
-    pub async fn send_with<T: Serialize>(
+    pub fn send_with<'a, T: Serialize>(
         &self,
         message: SendMessage<'_, T>,
         options: SendOptions,
-    ) -> Result<()> {
-        // Encoded here rather than inside the write, so a client reaches the payload the same way
-        // the two checkpointed surfaces do. They have to encode at the call, ahead of the step id;
-        // a client has no id to be ahead of, but one encoding path for all three is worth more
-        // than the one it saved.
-        // The client's own serializer, never a surrounding workflow's: a client called from a
-        // workflow body is still a client, and writes as one.
+    ) -> PendingStep<'a, ()> {
+        // Encoded before the step id is taken, so a payload that cannot be encoded takes none. The
+        // client's own serializer, never a surrounding workflow's: a client called from a workflow
+        // body is still a client, and writes as one.
         let encoding = PayloadEncoding::resolve(
             options.serialization,
             self.db_connection().serializer().encoding(),
         );
-        let encoded = encode_one(&message, encoding)?;
-        // No caller: a client is never inside a workflow, so there is no step to record the send
-        // against and nothing to replay it for.
-        self.db_connection()
-            .send_encoded(
-                &encoded.as_sysdb_message(),
-                &encoded.encoding,
-                None,
-                options.send_to_forks,
-                None,
-            )
-            .await
+        let db_conn = Arc::clone(self.db_connection());
+        client_step(
+            client_names::SEND,
+            encode_one(&message, encoding),
+            move |encoded| async move {
+                db_conn
+                    .send_encoded(
+                        &encoded.as_sysdb_message(),
+                        &encoded.encoding,
+                        None,
+                        options.send_to_forks,
+                        None,
+                    )
+                    .await
+            },
+            AsValue,
+        )
     }
 
     /// Sends many messages in one transaction.
@@ -707,16 +710,21 @@ impl crate::Client {
     ///
     /// One payload type for the whole batch, which is what typing it costs. A batch of genuinely
     /// different shapes is a batch of `serde_json::Value`, or two calls.
-    pub async fn send_bulk<T: Serialize>(&self, messages: &[SendMessage<'_, T>]) -> Result<()> {
-        self.send_bulk_with(messages, SendOptions::default()).await
+    ///
+    /// From a workflow body the batch is one step, recorded as `DBOSClient.sendBulk`.
+    pub fn send_bulk<'a, T: Serialize>(
+        &self,
+        messages: &[SendMessage<'_, T>],
+    ) -> PendingStep<'a, ()> {
+        self.send_bulk_with(messages, SendOptions::default())
     }
 
     /// [`send_bulk`](Self::send_bulk), with [`SendOptions`] rather than the defaults.
-    pub async fn send_bulk_with<T: Serialize>(
+    pub fn send_bulk_with<'a, T: Serialize>(
         &self,
         messages: &[SendMessage<'_, T>],
         options: SendOptions,
-    ) -> Result<()> {
+    ) -> PendingStep<'a, ()> {
         // Encoded up front, so nothing is sent when one payload cannot be: the batch is one
         // transaction, and failing halfway through the encoding would be the prefix a batch exists
         // to avoid.
@@ -724,16 +732,22 @@ impl crate::Client {
             options.serialization,
             self.db_connection().serializer().encoding(),
         );
-        let encoded = encode_all(messages, &encoding)?;
-        let messages: Vec<SysdbMessage<'_>> = encoded
-            .iter()
-            .map(EncodedSendMessage::as_sysdb_message)
-            .collect();
-        // No caller: a client is never inside a workflow, so there is no step to record the batch
-        // against and nothing to replay it for.
-        self.db_connection()
-            .send_all_encoded(&messages, &encoding, None, options.send_to_forks, None)
-            .await
+        let db_conn = Arc::clone(self.db_connection());
+        let encoded = encode_all(messages, &encoding);
+        client_step(
+            client_names::SEND_BULK,
+            encoded,
+            move |encoded| async move {
+                let messages: Vec<SysdbMessage<'_>> = encoded
+                    .iter()
+                    .map(EncodedSendMessage::as_sysdb_message)
+                    .collect();
+                db_conn
+                    .send_all_encoded(&messages, &encoding, None, options.send_to_forks, None)
+                    .await
+            },
+            AsValue,
+        )
     }
 }
 

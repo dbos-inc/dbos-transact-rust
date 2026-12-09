@@ -287,6 +287,8 @@ mod checkpoint;
 #[cfg(feature = "engine")]
 mod client;
 #[cfg(feature = "engine")]
+mod client_step;
+#[cfg(feature = "engine")]
 mod config;
 #[cfg(feature = "engine")]
 mod context;

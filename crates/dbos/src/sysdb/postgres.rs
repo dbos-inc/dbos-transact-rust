@@ -89,9 +89,9 @@ use super::types::{
     AppScope, ApplicationRowCounts, AttributeUpdate, AwaitedOutcome, AwaitedStream, Change,
     DatabaseTime, Debounce, DebounceHolder, DebounceRequest, DequeueStop, Dequeued, EncodedValue,
     ErrorRecord, EventRecord, Fork, ForkOptions, ForkPoint, GetEventCaller, IdleTransactionTimeout,
-    InitWorkflowCaller, Message, NewQueue, NewSchedule, NewWorkflow, NotificationRecord,
-    OnExistingQueue, Outcome, PollingConcurrency, QueueRecord, QueueUpdate, RateLimit,
-    RenameBatching, RenameFrom, Rewind, RewindOptions, ScheduleFilter, ScheduleRecord,
+    InitWorkflowCaller, InitWorkflowParent, Message, NewQueue, NewSchedule, NewWorkflow,
+    NotificationRecord, OnExistingQueue, Outcome, PollingConcurrency, QueueRecord, QueueUpdate,
+    RateLimit, RenameBatching, RenameFrom, Rewind, RewindOptions, ScheduleFilter, ScheduleRecord,
     ScheduleStatus, ScheduleUpdate, StepCaller, StepCodec, StepRecord, StepTiming, StreamRead,
     StreamRecord, Timestamp, UpdatedQueue, UpsertedQueue, VersionInfo, WakeTime, WorkflowDelay,
     WorkflowFilter, WorkflowIdReusePolicy, WorkflowOwner, WorkflowRecord, WorkflowStatus,
@@ -2396,6 +2396,7 @@ fn refuse_unbatchable(workflow: &NewWorkflow<'_>) -> Result<(), Error> {
     }
     for (field, set) in [
         ("deduplication_id", workflow.deduplication_id.is_some()),
+        ("creator_xid", workflow.creator_xid.is_some()),
         ("is_debounced", workflow.is_debounced),
         ("debounce_timeout", workflow.debounce_timeout.is_some()),
     ] {
@@ -3964,11 +3965,8 @@ impl PostgresSystemDatabase {
         Ok(!recorded)
     }
 
-    /// [`init_workflow`](SystemDatabase::init_workflow), presenting `creator_xid` as the call's
-    /// creator token.
-    ///
-    /// Two calls with one token are one logical attempt whose first commit's acknowledgement was
-    /// lost, which is how a test stages that retry without losing an acknowledgement.
+    /// The insert behind [`init_workflow`](SystemDatabase::init_workflow), presenting
+    /// `creator_xid` as the call's creator token.
     ///
     /// **A failed start is the start's answer**, and recorded at the parent's step so a replay gets
     /// it too, when [`InitWorkflowCaller::records`] says so and the failure is the start's own
@@ -3977,14 +3975,23 @@ impl PostgresSystemDatabase {
     /// the commit. A failure of those has no checkpoint to record, and is returned as it is. An
     /// argument refused before the transaction opens is not recorded either, since a replay
     /// refuses it the same.
-    async fn init_workflow_as(
+    async fn insert_workflow(
         &self,
         workflow: &NewWorkflow<'_>,
-        caller: Option<InitWorkflowCaller<'_>>,
+        parent: Option<InitWorkflowParent<'_>>,
         reuse_policy: WorkflowIdReusePolicy,
         creator_xid: &str,
     ) -> Result<WorkflowInitResult, Error> {
         workflow.validate()?;
+        if let Some(InitWorkflowParent::Id("")) = parent {
+            return Err(Error::InvalidInput {
+                field: "parent_workflow_id".into(),
+                detail: "must be absent rather than empty".to_owned(),
+            });
+        }
+        let parent_workflow_id = parent.map(|parent| parent.workflow_id());
+        // The parent whose step this insert records, if any.
+        let caller = parent.and_then(|parent| parent.caller());
         let workflow_table = &self.tables.workflow_status;
         // Derived, never supplied: a caller cannot enqueue a workflow and label it SUCCESS.
         let initial_status = workflow.initial_status();
@@ -4135,9 +4142,9 @@ impl PostgresSystemDatabase {
             .bind(initial_attempts)
             .bind(timeout_ms)
             .bind(workflow.deadline.map(Timestamp::as_epoch_ms))
-            // The child's own back-pointer, from the caller that is also recording the start:
-            // one value, both rows, no way for them to name different parents.
-            .bind(caller.map(|caller| caller.parent_workflow_id))
+            // The child's own back-pointer. For a caller it is the value the start is recorded
+            // under too, so the two rows cannot name different parents.
+            .bind(parent_workflow_id)
             .bind(creator_xid)
             .bind(workflow.serialization)
             .bind(workflow.attributes)
@@ -4631,16 +4638,23 @@ impl SystemDatabase for PostgresSystemDatabase {
     async fn init_workflow(
         &self,
         workflow: &NewWorkflow,
-        caller: Option<InitWorkflowCaller<'_>>,
+        parent: Option<InitWorkflowParent<'_>>,
         reuse_policy: WorkflowIdReusePolicy,
     ) -> Result<WorkflowInitResult, Error> {
-        // The creator token is per logical attempt, not per statement, so it is generated here,
-        // outside the retry. If a commit acknowledgement is lost, the retry must present the same
-        // token or it will fail to recognise its own insert and conclude someone else created the
-        // row, which would report `should_execute: false` for a workflow this caller does in fact
-        // own.
-        let creator_xid = uuid::Uuid::new_v4().to_string();
-        self.init_workflow_as(workflow, caller, reuse_policy, &creator_xid)
+        // The creator token is per logical attempt, not per statement, so one the caller did not
+        // give is generated here, outside the retry. If a commit acknowledgement is lost, the
+        // retry must present the same token or it will fail to recognise its own insert and
+        // conclude someone else created the row, which would report `should_execute: false` for a
+        // workflow this caller does in fact own.
+        let generated;
+        let creator_xid = match workflow.creator_xid {
+            Some(given) => given,
+            None => {
+                generated = uuid::Uuid::new_v4().to_string();
+                &generated
+            }
+        };
+        self.insert_workflow(workflow, parent, reuse_policy, creator_xid)
             .await
     }
 
@@ -9945,6 +9959,14 @@ mod tests {
     };
     use crate::sysdb::{BackendError, BackendErrorKind, Error, SystemDatabase};
     use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+
+    /// `workflow`, presenting `creator_xid` as its creator token.
+    fn presenting<'a>(workflow: &NewWorkflow<'a>, creator_xid: &'a str) -> NewWorkflow<'a> {
+        NewWorkflow {
+            creator_xid: Some(creator_xid),
+            ..workflow.clone()
+        }
+    }
     use std::time::Duration;
     use tokio::sync::Semaphore;
 
@@ -11528,7 +11550,11 @@ mod tests {
         };
 
         let first = sys
-            .init_workflow_as(&wf, None, WorkflowIdReusePolicy::ReturnExisting, "creator")
+            .init_workflow(
+                &presenting(&wf, "creator"),
+                None,
+                WorkflowIdReusePolicy::ReturnExisting,
+            )
             .await
             .expect("the insert failed");
         assert!(first.should_execute);
@@ -11552,7 +11578,11 @@ mod tests {
 
         // The same token: the first attempt's commit landed, but its caller never heard.
         let retried = sys
-            .init_workflow_as(&wf, None, WorkflowIdReusePolicy::ReturnExisting, "creator")
+            .init_workflow(
+                &presenting(&wf, "creator"),
+                None,
+                WorkflowIdReusePolicy::ReturnExisting,
+            )
             .await
             .expect("the retry failed");
         assert!(retried.should_execute, "the retry recognises its own row");
@@ -11588,25 +11618,24 @@ mod tests {
 
         // A fresh id is not in use.
         let created = sys
-            .init_workflow_as(&first, None, reject, "creator")
+            .init_workflow(&presenting(&first, "creator"), None, reject)
             .await
             .expect("the insert failed");
         assert!(created.should_execute);
 
         // The same token, as a retry after a lost acknowledgement sends: its own row, not a reuse.
         let retried = sys
-            .init_workflow_as(&first, None, reject, "creator")
+            .init_workflow(&presenting(&first, "creator"), None, reject)
             .await
             .expect("a retry of the insert that created the row is not a reuse");
         assert!(retried.should_execute, "the retry recognises its own row");
 
         // Another caller joins by default.
         let joined = sys
-            .init_workflow_as(
-                &second,
+            .init_workflow(
+                &presenting(&second, "joiner"),
                 None,
                 WorkflowIdReusePolicy::ReturnExisting,
-                "joiner",
             )
             .await
             .expect("the join failed");
@@ -11625,7 +11654,7 @@ mod tests {
                 .await
                 .unwrap();
             let refused = sys
-                .init_workflow_as(&second, None, reject, "rejecter")
+                .init_workflow(&presenting(&second, "rejecter"), None, reject)
                 .await;
             assert_eq!(
                 refused.map(|_| ()),
@@ -11648,7 +11677,7 @@ mod tests {
             ..second.clone()
         };
         assert!(matches!(
-            sys.init_workflow_as(&nameless, None, reject, "rejecter")
+            sys.init_workflow(&presenting(&nameless, "rejecter"), None, reject)
                 .await,
             Err(Error::WorkflowIdInUse { name: None, .. })
         ));
@@ -11668,7 +11697,7 @@ mod tests {
     /// a reuse, and so is any other parent's start of the id.
     #[tokio::test]
     async fn a_rejecting_child_start_adopts_only_its_parents_unrecorded_child() {
-        use crate::sysdb::types::{InitWorkflowCaller, WorkflowInitResult};
+        use crate::sysdb::types::{InitWorkflowCaller, InitWorkflowParent, WorkflowInitResult};
 
         let db = dbos_test_support::test_database().await;
         let pool = db.pool().await;
@@ -11691,7 +11720,7 @@ mod tests {
             ..NewWorkflow::new("the-child")
         };
         let at = |parent_workflow_id: &'static str, step_id| {
-            Some(InitWorkflowCaller {
+            Some(InitWorkflowParent::Caller(InitWorkflowCaller {
                 parent_workflow_id,
                 owner_xid: &owners[parent_workflow_id],
                 step_id,
@@ -11699,25 +11728,25 @@ mod tests {
                 started_at: Timestamp::now(),
                 codec: &UnitCodec,
                 deduplication_joins: false,
-            })
+            }))
         };
         let in_use = |result: Result<WorkflowInitResult, Error>| {
             matches!(result, Err(Error::WorkflowIdInUse { .. }))
         };
 
-        sys.init_workflow_as(&child, at("parent-a", 1), reject, "first")
+        sys.init_workflow(&presenting(&child, "first"), at("parent-a", 1), reject)
             .await
             .expect("a fresh id is not in use");
         assert!(
             in_use(
-                sys.init_workflow_as(&child, at("parent-a", 3), reject, "again")
+                sys.init_workflow(&presenting(&child, "again"), at("parent-a", 3), reject)
                     .await
             ),
             "the parent still records the child, so another start of the id is a reuse"
         );
         assert!(
             in_use(
-                sys.init_workflow_as(&child, at("parent-b", 1), reject, "other")
+                sys.init_workflow(&presenting(&child, "other"), at("parent-b", 1), reject)
                     .await
             ),
             "another parent's start is a reuse"
@@ -11729,21 +11758,21 @@ mod tests {
             .await
             .unwrap();
         let adopted = sys
-            .init_workflow_as(&child, at("parent-a", 1), reject, "replay")
+            .init_workflow(&presenting(&child, "replay"), at("parent-a", 1), reject)
             .await
             .expect("the replayed parent adopts its own child");
         assert!(!adopted.should_execute, "adopted, not run again");
         // The same call again, as a retry after the adoption's commit acknowledgement was lost
         // sends: its own record at its own step, which is not a reuse.
         let retried = sys
-            .init_workflow_as(&child, at("parent-a", 1), reject, "replay")
+            .init_workflow(&presenting(&child, "replay"), at("parent-a", 1), reject)
             .await
             .expect("a retried adoption adopts again");
         assert!(!retried.should_execute);
         // At a step of its own: the refusal above is recorded at `parent-b`'s step 1.
         assert!(
             in_use(
-                sys.init_workflow_as(&child, at("parent-b", 2), reject, "other")
+                sys.init_workflow(&presenting(&child, "other"), at("parent-b", 2), reject)
                     .await
             ),
             "the adoption is the parent's alone"

@@ -167,6 +167,17 @@ pub enum Error<E = EngineOnly> {
         operation: Cow<'static, str>,
     },
 
+    /// A [`Client`](crate::Client) call that a workflow body may not make was made from one.
+    ///
+    /// [`Client::trigger_schedule`](crate::Client::trigger_schedule) and
+    /// [`Client::backfill_schedule`](crate::Client::backfill_schedule) are refused there, before
+    /// they take a step id. Inside a step they are plain calls.
+    #[error("{operation} cannot be called from a workflow; call it from a step")]
+    InWorkflowBody {
+        /// The client call, as its step would be named: `DBOSClient.triggerSchedule`.
+        operation: Cow<'static, str>,
+    },
+
     /// An instance method was called from inside a workflow another instance is running.
     ///
     /// An instance method takes its executor from the handle it was called on, and its step ids
@@ -422,16 +433,16 @@ pub enum Error<E = EngineOnly> {
     /// A step was polled somewhere its step id cannot be honoured.
     ///
     /// A step takes its id from the workflow's counter **where it is built**, which is a claim on
-    /// one position in one workflow. So there are only four places a built step may be polled,
+    /// one position in one workflow. So there are only three places a built step may be polled,
     /// and **everything else is refused** rather than run under an id nothing there can honour:
     ///
     /// - at a step boundary of the workflow it was built in, which is the ordinary case and the
     ///   only one that records anything;
     /// - inside the very step body it was built in, where the leaf rule makes it a plain call;
     /// - outside a workflow, if that is also where it was built, which is what makes a function
-    ///   built from steps ordinarily testable;
-    /// - anywhere at all, if it was reached through a [`Client`](crate::Client)'s connection: a
-    ///   client has no step counter anywhere to disagree with, so its calls are pinned to nothing.
+    ///   built from steps ordinarily testable.
+    ///
+    /// A [`Client`](crate::Client)'s calls are placed by the same rules.
     ///
     /// The refusals worth naming, because they are the ones code reaches by accident:
     ///
@@ -675,6 +686,7 @@ impl<E> Error<E> {
             Error::NotInWorkflow { operation } => Error::NotInWorkflow { operation },
             Error::InsideStep { operation } => Error::InsideStep { operation },
             Error::InsideWorkflow { operation } => Error::InsideWorkflow { operation },
+            Error::InWorkflowBody { operation } => Error::InWorkflowBody { operation },
             Error::WrongInstance { operation } => Error::WrongInstance { operation },
             Error::Config(message) => Error::Config(message),
             Error::Entitlement(message) => Error::Entitlement(message),
