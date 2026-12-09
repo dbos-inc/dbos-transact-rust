@@ -465,6 +465,7 @@ async fn the_engine_backfills_and_triggers_a_schedule() {
             "portable-ticked",
             WorkflowOptions {
                 serialization: SerializationFormat::Portable,
+                ..Default::default()
             },
             |input: ScheduledWorkflowInput<String>| async move { Ok::<_, Error>(input.context) },
         )

@@ -191,7 +191,8 @@ pub(crate) enum Role {
     Producer,
     /// Runs a workflow, or a child's start on its parent's behalf. What shutdown drains.
     Workflow,
-    /// Works for the whole application rather than for this process: the background jobs.
+    /// Works for the whole application rather than for this process: the background jobs and the
+    /// auto-upgrade loop.
     /// Stopped after the drain, because a workflow still running may be waiting on the timeout
     /// sweep to record its timeout.
     Monitor,

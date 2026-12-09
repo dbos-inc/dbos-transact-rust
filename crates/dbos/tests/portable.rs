@@ -57,6 +57,7 @@ async fn client(db: &TestDatabase) -> Client {
 fn portable() -> WorkflowOptions {
     WorkflowOptions {
         serialization: SerializationFormat::Portable,
+        ..Default::default()
     }
 }
 

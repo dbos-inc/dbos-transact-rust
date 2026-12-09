@@ -9,9 +9,11 @@ use crate::alert::AlertHandler;
 use crate::background_jobs::BackgroundLease;
 use crate::config::Config;
 use crate::db_connection::{ApplicationConnection, DbConnection};
-use crate::enterprise::{ConductorConnection, EnterpriseEngine};
+use crate::enterprise::{
+    AutoUpgradeOptions, AutoUpgradePass, ConductorConnection, EnterpriseEngine,
+};
 use crate::identity::{Environment, Identity};
-use crate::registry::{Registry, RegistrySnapshot};
+use crate::registry::{QualifiedWorkflowName, Registry, RegistrySnapshot};
 use crate::serialization::Serializer;
 use crate::sysdb::SystemDatabase;
 use crate::workflow::{Role, Tasks};
@@ -44,7 +46,9 @@ pub struct Executor {
     /// Cancelled when shutdown begins, which is what the producers' loops watch to stop.
     stopping: CancellationToken,
     /// Whether this process holds its version's background-jobs lock.
-    background_lease: BackgroundLease,
+    background_lease: Arc<BackgroundLease>,
+    auto_upgrade: Option<Arc<dyn AutoUpgradePass>>, // built at launch when a workflow is enrolled
+    auto_upgrade_task: std::sync::Mutex<Option<crate::rt::JoinHandle<()>>>, // stopped by `close`
     /// The Conductor client, if configured: built by [`start`](Self::start), stopped by
     /// [`close`](Self::close).
     conductor: std::sync::Mutex<Option<Box<dyn ConductorConnection>>>,
@@ -62,8 +66,9 @@ impl Executor {
     /// a workflow started the instant launch returns is `PENDING` under this executor's id too,
     /// and a sweep running any later would tear it off its runner and offer it to the fleet. It is
     /// one write rather than a list of workflows to run, so nothing about it is backgrounded.
-    async fn start(
+    pub(crate) async fn start(
         config: &Config,
+        env: &Environment,
         workflows: RegistrySnapshot,
         alert_handler: Option<AlertHandler>,
     ) -> Result<(Self, Vec<String>)> {
@@ -76,7 +81,6 @@ impl Executor {
             );
         }
 
-        let env = Environment::read();
         // The name, the version and the executor id are the deployment's business as much as the
         // configuration's, and one place reconciles them.
         let Identity {
@@ -87,13 +91,22 @@ impl Executor {
             conductor_target,
             self_recovery,
             discarded_executor_id,
-        } = crate::identity::resolve(config, &env)?;
+        } = crate::identity::resolve(config, env)?;
         // Before connecting, so a missing enterprise crate fails fast.
         let conductor = crate::enterprise::resolve_conductor(config, conductor_target)?;
+        let auto_upgrade_workflows: Arc<[QualifiedWorkflowName]> =
+            crate::auto_upgrade::enrolled(&workflows, config.auto_upgrade).into();
+        let mut features = crate::entitlements::enabled_features(config);
+        if !auto_upgrade_workflows.is_empty()
+            && !features.contains(&crate::entitlements::AUTO_UPGRADE)
+        {
+            features.push(crate::entitlements::AUTO_UPGRADE);
+        }
         // Every enterprise feature needs Conductor to report the organization entitled to it.
         // Checked before anything is connected, so a refusal fails launch cleanly.
-        crate::entitlements::require(&crate::entitlements::enabled_features(config), config, &env)
-            .await?;
+        crate::entitlements::require(&features, config, env).await?;
+        let auto_upgrade = crate::auto_upgrade::enterprise(config, &auto_upgrade_workflows)?;
+        let background_lease = Arc::new(BackgroundLease::default());
 
         let ApplicationConnection { db_conn, postgres } =
             DbConnection::for_application(config, &executor_id, &app_name).await?;
@@ -108,24 +121,37 @@ impl Executor {
         let prepared = async {
             let recovered =
                 prepare(db_conn.sysdb(), &executor_id, &app_version, self_recovery).await?;
-            let conductor = match conductor {
-                Some((enterprise, options)) => Some(enterprise.provider().conductor(
-                    EnterpriseEngine::new(
-                        &db_conn,
-                        postgres,
-                        &workflows,
-                        &executor_id,
-                        &app_name,
-                        &app_version,
-                        alert_handler,
-                    ),
-                    options,
-                )?),
+            let engine = |postgres| {
+                EnterpriseEngine::new(
+                    &db_conn,
+                    postgres,
+                    &workflows,
+                    &auto_upgrade_workflows,
+                    &background_lease,
+                    &executor_id,
+                    &app_name,
+                    &app_version,
+                    alert_handler.clone(),
+                )
+            };
+            let auto_upgrade = match auto_upgrade {
+                Some(enterprise) => Some(Arc::from(enterprise.provider().auto_upgrade(
+                    engine(postgres.clone()),
+                    AutoUpgradeOptions {
+                        grace_period: config.auto_upgrade_grace_period,
+                    },
+                )?)),
                 None => None,
             };
-            Ok::<_, Error>((recovered, conductor))
+            let conductor = match conductor {
+                Some((enterprise, options)) => {
+                    Some(enterprise.provider().conductor(engine(postgres), options)?)
+                }
+                None => None,
+            };
+            Ok::<_, Error>((recovered, auto_upgrade, conductor))
         };
-        let (recovered, conductor) = match prepared.await {
+        let (recovered, auto_upgrade, conductor) = match prepared.await {
             Ok(prepared) => prepared,
             Err(error) => {
                 db_conn.close().await;
@@ -159,7 +185,9 @@ impl Executor {
             workflow_tasks: Tasks::default(),
             monitor_tasks: Tasks::default(),
             stopping: CancellationToken::new(),
-            background_lease: BackgroundLease::default(),
+            background_lease,
+            auto_upgrade,
+            auto_upgrade_task: std::sync::Mutex::default(),
             conductor: std::sync::Mutex::new(conductor),
         };
         Ok((executor, recovered))
@@ -242,6 +270,19 @@ impl Executor {
     /// background-jobs loop.
     pub(crate) fn background_lease(&self) -> &BackgroundLease {
         &self.background_lease
+    }
+
+    /// The auto-upgrade pass, if a workflow is enrolled.
+    pub(crate) fn auto_upgrade(&self) -> Option<&Arc<dyn AutoUpgradePass>> {
+        self.auto_upgrade.as_ref()
+    }
+
+    /// Keeps the auto-upgrade loop's task, for [`close`](Self::close) to stop first.
+    pub(crate) fn hold_auto_upgrade_task(&self, task: crate::rt::JoinHandle<()>) {
+        *self
+            .auto_upgrade_task
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(task);
     }
 
     /// Whether shutdown has begun, for a producer about to start a pass.
@@ -405,12 +446,22 @@ impl Executor {
     /// **The monitors outlive the drain** because a workflow still running may be waiting on the
     /// timeout sweep to record that its deadline has passed, and because a draining holder of the
     /// background-jobs lock is still the process its peers wait on to sweep. Aborting them drops
-    /// the lock, so a peer takes over. **The system database closes last**, so everything before it
-    /// could still checkpoint.
+    /// the lock, so a peer takes over. Auto upgrade stops first, so no pass runs once the lock it
+    /// runs under is gone. **The system database closes last**, so everything before it could
+    /// still checkpoint.
     ///
     /// The Conductor client stops between the two: after the drain, so Conductor sees the executor
     /// alive while it runs workflows, and before the pool it reads through.
     pub(crate) async fn close(&self) {
+        let auto_upgrade = self
+            .auto_upgrade_task
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(task) = auto_upgrade {
+            task.abort();
+            let _ = task.await;
+        }
         self.monitor_tasks.abort_all().await;
         let conductor = self.conductor().take();
         if let Some(mut conductor) = conductor
@@ -569,6 +620,11 @@ impl DBOS {
     /// the Conductor client from [`Config::enterprise`], failing with [`Error::Config`] if none is
     /// registered.
     ///
+    /// With [`Config::auto_upgrade`] on, or a workflow registered with
+    /// [`WorkflowOptions::auto_upgrade`](crate::WorkflowOptions::auto_upgrade), launch also starts
+    /// auto upgrade from [`Config::enterprise`], failing with [`Error::Config`] if none is
+    /// registered.
+    ///
     /// With a Transact Enterprise feature turned on, launch first asks DBOS Conductor whether the
     /// [`transact_enterprise_key`](Config::transact_enterprise_key)'s organization is entitled to
     /// it, before connecting to anything, and fails with [`Error::Entitlement`] if Conductor
@@ -588,16 +644,22 @@ impl DBOS {
         // the two and be handed back a `WorkflowRef` for a workflow this executor will not have.
         let workflows = self.0.registry.snapshot();
         let alert_handler = self.0.registry.alert_handler();
-        let (executor, recovered) =
-            match Executor::start(&self.0.config, workflows, alert_handler).await {
-                Ok(started) => started,
-                Err(error) => {
-                    // Nothing was installed, so nothing holds the snapshot and registration is open
-                    // again. Leaving it frozen would make one failed launch permanent.
-                    self.0.registry.thaw();
-                    return Err(error);
-                }
-            };
+        let (executor, recovered) = match Executor::start(
+            &self.0.config,
+            &Environment::read(),
+            workflows,
+            alert_handler,
+        )
+        .await
+        {
+            Ok(started) => started,
+            Err(error) => {
+                // Nothing was installed, so nothing holds the snapshot and registration is open
+                // again. Leaving it frozen would make one failed launch permanent.
+                self.0.registry.thaw();
+                return Err(error);
+            }
+        };
         let executor = Arc::new(executor);
         *self.write_executor() = Some(Arc::clone(&executor));
         // Recovery already happened, inside `Executor::start`: it is one write, and doing it before
@@ -630,6 +692,7 @@ impl DBOS {
         // version holds their lock, so a workflow nobody is running still times out.
         crate::background_jobs::spawn(Arc::clone(&executor));
         crate::dequeue::spawn(Arc::clone(&executor));
+        crate::auto_upgrade::spawn(&executor, self.0.config.auto_upgrade_interval());
         // Last, so Conductor meets a fully running executor.
         executor.start_conductor();
         Ok(())
@@ -666,8 +729,8 @@ impl DBOS {
     ///    meanwhile. Which ones are still running is logged once a second.
     /// 3. **Whatever is still running at the deadline is cancelled**, and logged by id. Its row is
     ///    left `PENDING`, so it is recovered from its last checkpoint rather than marked failed.
-    /// 4. The background jobs stop, after the wait: a workflow still running may be waiting on the
-    ///    timeout sweep.
+    /// 4. Auto upgrade stops, then the background jobs, after the wait: a workflow still running
+    ///    may be waiting on the timeout sweep.
     /// 5. The Conductor client stops, if there is one.
     /// 6. The system database closes last, so a workflow finishing during the wait can still
     ///    checkpoint.

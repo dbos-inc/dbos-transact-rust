@@ -28,6 +28,12 @@ pub(crate) struct Feature {
     pub description: &'static str,
 }
 
+/// Auto upgrade, turned on by [`Config::auto_upgrade`] or by a workflow that enrolls.
+pub(crate) const AUTO_UPGRADE: Feature = Feature {
+    entitlement: "autoUpgrade",
+    description: "Auto-upgrading workflows",
+};
+
 /// The entitlement route, beside the Conductor's websocket route.
 const ENTITLEMENTS_PATH: &str = "/v2/entitlements";
 /// How long the whole exchange may take, body included.
@@ -47,8 +53,11 @@ const KEY_HINT: &str = "Set `transact_enterprise_key` or `conductor_key` in the 
 /// The enterprise features `config` turns on. Each entitled feature adds its switch here when it
 /// lands, so the check runs for it at launch.
 pub(crate) fn enabled_features(config: &Config) -> Vec<Feature> {
-    let _ = config;
-    Vec::new()
+    let mut features = Vec::new();
+    if config.auto_upgrade {
+        features.push(AUTO_UPGRADE);
+    }
+    features
 }
 
 /// Refuses to go on unless Conductor reports the organization entitled to every feature in
@@ -1294,6 +1303,17 @@ mod tests {
             enabled_features(&Config::new("app", "postgres://localhost/app")),
             Vec::<Feature>::new()
         );
+    }
+
+    #[test]
+    fn the_auto_upgrade_flag_turns_on_auto_upgrade() {
+        let config = Config {
+            auto_upgrade: true,
+            ..Config::new("app", "postgres://localhost/app")
+        };
+        assert_eq!(enabled_features(&config), [AUTO_UPGRADE]);
+        assert_eq!(AUTO_UPGRADE.entitlement, "autoUpgrade");
+        assert_eq!(AUTO_UPGRADE.description, "Auto-upgrading workflows");
     }
 
     #[tokio::test]

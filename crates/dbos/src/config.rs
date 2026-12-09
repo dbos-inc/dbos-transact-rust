@@ -177,6 +177,18 @@ pub struct Config {
     /// The enterprise crate, as `Some(dbos_enterprise::enterprise())`. Launch fails without it
     /// when Conductor is configured.
     pub enterprise: Option<crate::Enterprise>,
+
+    /// Whether every workflow is auto-upgraded unless it opts out with
+    /// [`WorkflowOptions::auto_upgrade`](crate::WorkflowOptions::auto_upgrade). A Transact
+    /// Enterprise feature.
+    pub auto_upgrade: bool,
+
+    /// How often auto upgrade runs. `None` is thirty seconds; zero is refused.
+    pub auto_upgrade_interval: Option<Duration>,
+
+    /// How long the latest version must have been the latest before auto upgrade re-enqueues
+    /// `PENDING` workflows of older versions. Zero, the default, waits for nothing.
+    pub auto_upgrade_grace_period: Duration,
 }
 
 /// Hand-written so that no password, Conductor key, Transact Enterprise key, or credentials in
@@ -205,6 +217,9 @@ impl std::fmt::Debug for Config {
             conductor_executor_metadata,
             conductor_metadata_only_mode,
             enterprise,
+            auto_upgrade,
+            auto_upgrade_interval,
+            auto_upgrade_grace_period,
         } = self;
         f.debug_struct("Config")
             .field("app_name", app_name)
@@ -239,6 +254,9 @@ impl std::fmt::Debug for Config {
             .field("conductor_executor_metadata", conductor_executor_metadata)
             .field("conductor_metadata_only_mode", conductor_metadata_only_mode)
             .field("enterprise", enterprise)
+            .field("auto_upgrade", auto_upgrade)
+            .field("auto_upgrade_interval", auto_upgrade_interval)
+            .field("auto_upgrade_grace_period", auto_upgrade_grace_period)
             .finish()
     }
 }
@@ -272,6 +290,9 @@ impl Config {
             conductor_executor_metadata: None,
             conductor_metadata_only_mode: false,
             enterprise: None,
+            auto_upgrade: false,
+            auto_upgrade_interval: None,
+            auto_upgrade_grace_period: Duration::ZERO,
         }
     }
 
@@ -326,6 +347,11 @@ impl Config {
                 "`scheduler_polling_interval` cannot be zero".to_owned(),
             ));
         }
+        if self.auto_upgrade_interval == Some(Duration::ZERO) {
+            return Err(crate::Error::Config(
+                "`auto_upgrade_interval` cannot be zero".to_owned(),
+            ));
+        }
         self.idle_transaction_timeout
             .validate()
             .map_err(|error| crate::Error::Config(error.to_string()))?;
@@ -343,7 +369,16 @@ impl Config {
         self.scheduler_polling_interval
             .unwrap_or(DEFAULT_SCHEDULER_POLLING_INTERVAL)
     }
+
+    /// How often auto upgrade runs, resolved.
+    pub(crate) fn auto_upgrade_interval(&self) -> Duration {
+        self.auto_upgrade_interval
+            .unwrap_or(DEFAULT_AUTO_UPGRADE_INTERVAL)
+    }
 }
+
+/// How often auto upgrade runs when nothing else is configured.
+pub(crate) const DEFAULT_AUTO_UPGRADE_INTERVAL: Duration = Duration::from_secs(30);
 
 /// How often the scheduler re-reads the schedules table when nothing else is configured.
 pub(crate) const DEFAULT_SCHEDULER_POLLING_INTERVAL: Duration = Duration::from_secs(30);
@@ -517,6 +552,44 @@ mod tests {
             text.contains(r#"conductor_url: Some("ws://localhost:8090")"#),
             "{text}"
         );
+    }
+
+    /// Auto upgrade is off by default, runs every thirty seconds, and waits out no grace period.
+    #[test]
+    fn auto_upgrade_defaults_to_off_every_thirty_seconds_with_no_grace_period() {
+        for config in [Config::new("app", "postgres://x"), Config::from_env("app")] {
+            assert!(!config.auto_upgrade);
+            assert_eq!(config.auto_upgrade_interval, None);
+            assert_eq!(config.auto_upgrade_interval(), Duration::from_secs(30));
+            assert_eq!(config.auto_upgrade_grace_period, Duration::ZERO);
+        }
+    }
+
+    /// A zero interval is a busy loop and is refused; any other interval and any grace period,
+    /// zero included, are taken as given.
+    #[test]
+    fn a_zero_auto_upgrade_interval_is_refused() {
+        let config = |auto_upgrade_interval, auto_upgrade_grace_period| Config {
+            auto_upgrade: true,
+            auto_upgrade_interval,
+            auto_upgrade_grace_period,
+            ..Config::new("app", "postgres://x")
+        };
+        let err = config(Some(Duration::ZERO), Duration::ZERO)
+            .validate()
+            .unwrap_err();
+        assert!(matches!(err, crate::Error::Config(_)), "{err}");
+        assert!(err.to_string().contains("auto_upgrade_interval"), "{err}");
+
+        for grace in [
+            Duration::ZERO,
+            Duration::from_millis(1),
+            Duration::from_secs(3600),
+        ] {
+            let accepted = config(Some(Duration::from_millis(1)), grace);
+            accepted.validate().unwrap();
+            assert_eq!(accepted.auto_upgrade_interval(), Duration::from_millis(1));
+        }
     }
 
     #[test]

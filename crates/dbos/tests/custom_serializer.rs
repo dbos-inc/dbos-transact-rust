@@ -324,6 +324,7 @@ async fn native_and_portable_still_write_the_built_ins() {
             "native",
             WorkflowOptions {
                 serialization: SerializationFormat::Native,
+                ..Default::default()
             },
             |(): ()| async {
                 dbos::set_event("inherited", &1).await?;
@@ -520,6 +521,7 @@ async fn a_recovered_workflow_replays_what_it_recorded() {
             "portable_child",
             WorkflowOptions {
                 serialization: SerializationFormat::Portable,
+                ..Default::default()
             },
             move |(): ()| {
                 runs.fetch_add(1, Ordering::SeqCst);

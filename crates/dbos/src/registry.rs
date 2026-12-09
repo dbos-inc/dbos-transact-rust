@@ -53,6 +53,8 @@ pub(crate) struct RegisteredWorkflow {
     /// [`WorkflowOptions::serialization`] said. Kept here for the starts that hold no
     /// [`WorkflowRef`] — a schedule's runs — so they encode as one that did would.
     pub(crate) serialization: SerializationFormat,
+    /// As [`WorkflowOptions::auto_upgrade`] said.
+    pub(crate) auto_upgrade: Option<bool>,
 }
 
 /// How a workflow is registered, beyond its name and its body.
@@ -77,6 +79,10 @@ pub struct WorkflowOptions {
     /// a start another language enqueued portably runs portably: the row's tag decides how its
     /// input is read.
     pub serialization: SerializationFormat,
+
+    /// Whether this registration is auto-upgraded: `Some(true)` enrolls it, `Some(false)` keeps
+    /// it out, and `None` follows [`Config::auto_upgrade`](crate::Config::auto_upgrade).
+    pub auto_upgrade: Option<bool>,
 }
 
 /// Every workflow this instance knows about, and its alert handler.
@@ -427,6 +433,7 @@ impl DBOS {
             RegisteredWorkflow {
                 body: erased,
                 serialization: options.serialization,
+                auto_upgrade: options.auto_upgrade,
             },
         )?;
         tracing::debug!(workflow = %name, "registered a workflow");
