@@ -531,7 +531,7 @@ pub trait SystemDatabase: Send + Sync {
     /// claimed, a `SUSPENDED` one another executor suspended, or a `PENDING` one whose executor
     /// died. Scoped to this application's rows and unclaimed ones, like the other sweeps.
     ///
-    /// - **Clears what a cancel clears**, plus `owner_xid`, so no execution still holds the row.
+    /// - **Writes what a cancel writes**, so no execution still holds the row.
     /// - **Children are not cascaded.** A child that inherited its parent's deadline holds the same
     ///   instant and is swept with it; one with its own budget or none is left alone.
     /// - **Rows another transaction has locked are skipped**, such as one a dequeue is claiming or

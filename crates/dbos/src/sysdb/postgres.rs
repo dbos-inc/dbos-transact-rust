@@ -27,8 +27,7 @@
 //!
 //! # Application scoping
 //!
-//! Statements that search or sweep are scoped to the rows this handle may act on, written the
-//! same way each time so the shape is recognisable:
+//! Statements that search or sweep are scoped to the rows this handle may act on, by one clause:
 //!
 //! ```sql
 //! ($3::text IS NULL OR application_name = $3 OR application_name IS NULL)
@@ -46,13 +45,16 @@
 //! Written as one clause with the name bound rather than as conditional SQL text, so a statement
 //! is the same string whether or not the handle has an application — the parameter numbering
 //! cannot drift out of step with the binds, and the backend sees one prepared statement instead
-//! of two. It is spelled out at each site rather than built by a helper, so the numbering is
+//! of two. `application_scope_sql` builds it from the parameter's number, so the numbering is
 //! visible beside the binds it has to match.
 //!
-//! **The latest-version lookup is the exception.** `latest_version_sql` sends one statement for a
-//! handle with an application and another for one without, and runs the own and unclaimed parts
-//! as separate probes, so each reads one index entry rather than walking the version history past
-//! a peer's newer versions.
+//! A listing that takes an [`AppScope`] is scoped by `push_app_scope` instead, which leaves the
+//! condition out when the scope asks for none.
+//!
+//! **The latest-version lookup is another exception.** `latest_version_sql` sends one statement
+//! for a handle with an application and another for one without, and runs the own and unclaimed
+//! parts as separate probes, so each reads one index entry rather than walking the version history
+//! past a peer's newer versions.
 //!
 //! **Only searches and sweeps carry it.** Anything addressed by workflow id — cancel, resume,
 //! delete, fork, the messaging verbs — does not: an id is a global address, so asking for one by
@@ -996,6 +998,44 @@ impl Drop for PostgresSystemDatabase {
     }
 }
 
+/// The clause scoping a search or a sweep to the rows this handle may act on: its application's
+/// and the unclaimed ones, or every row for a handle with no application. `param` is the number of
+/// the parameter the application name is bound to. The module docs say which statements carry it.
+fn application_scope_sql(param: usize) -> String {
+    format!("(${param}::text IS NULL OR application_name = ${param} OR application_name IS NULL)")
+}
+
+/// Adds the condition `scope` puts on a search's rows to `q`, or nothing when it puts none.
+///
+/// `clause` adds the start of the condition, after whatever has to come before one in the caller's
+/// statement: `WHERE` or `AND`.
+fn push_app_scope(
+    q: &mut sqlx::QueryBuilder<sqlx::Postgres>,
+    scope: &AppScope<'_>,
+    application_name: Option<&str>,
+    clause: impl FnOnce(&mut sqlx::QueryBuilder<sqlx::Postgres>, &str),
+) {
+    match scope {
+        AppScope::Any => {}
+        AppScope::Named(names) if names.is_empty() => {}
+        AppScope::Named(names) => {
+            clause(q, "(application_name = ANY(");
+            q.push_bind(&names[..])
+                .push(") OR application_name IS NULL)");
+        }
+        // A search, so an unset scope means this application's own rows plus the unclaimed. A
+        // handle with no application of its own has nothing to scope to, so it sees every
+        // application's rows rather than only the unclaimed ones — which is what
+        // `application_name = NULL` would have matched.
+        AppScope::Unset => {
+            if let Some(name) = application_name {
+                clause(q, "(application_name = ");
+                q.push_bind(name).push(" OR application_name IS NULL)");
+            }
+        }
+    }
+}
+
 /// The `WHERE` selecting the rows a rename moves.
 ///
 /// Unclaimed rows are matched only when the source asks for them — the one place in this feature
@@ -1414,10 +1454,9 @@ impl PostgresSystemDatabase {
     /// Records that a step started a child workflow, against a caller's connection.
     ///
     /// Shared by [`record_child_workflow`](SystemDatabase::record_child_workflow), which runs it
-    /// on a pooled connection of its own, and [`init_workflow`](SystemDatabase::init_workflow),
-    /// which runs it on the transaction that creates the child — so the row and the record of it
-    /// commit together. What the two share is the whole of the statement; what differs is only
-    /// what it runs on.
+    /// in a transaction that checks the parent's owner, and
+    /// [`init_workflow`](SystemDatabase::init_workflow), which runs it in the transaction that
+    /// creates the child — so the row and the record of it commit together.
     async fn record_child_workflow_on(
         &self,
         conn: &mut sqlx::PgConnection,
@@ -2541,8 +2580,16 @@ impl<'a> BatchColumns<'a> {
     }
 }
 
-/// What a timeout writes: a cancel's columns plus `owner_xid`, so no execution holds the row.
-fn timed_out_set_sql() -> String {
+/// The columns a cancel and a timeout write.
+///
+/// - `queue_name` is kept, so a later resume puts the workflow back on the queue it was on.
+/// - `started_at_epoch_ms` is cleared to take the row out of a queue's rate limit: the limiter
+///   counts a queue's rows by that column, so a cancelled row that kept it would go on using up
+///   the window. A workflow that was running when it was cancelled *did* start, so clearing the
+///   column discards true information and hides the row from `started_after`/`started_before`.
+/// - `owner_xid` is cleared so the execution running the workflow, should it still be writing, is
+///   refused at its next write.
+fn cancelled_set_sql() -> String {
     format!(
         "status = 'CANCELLED', owner_xid = NULL, deduplication_id = NULL, \
          started_at_epoch_ms = NULL, updated_at = {NOW_MS_SQL}, completed_at = {NOW_MS_SQL}, \
@@ -2573,13 +2620,14 @@ fn timed_out_sweep_sql(workflow_table: &str) -> String {
          WHERE workflow_uuid IN ( \
            SELECT workflow_uuid FROM {workflow_table} \
            WHERE {timed_out} \
-             AND ($1::text IS NULL OR application_name = $1 OR application_name IS NULL) \
+             AND {application_scope} \
            ORDER BY workflow_deadline_epoch_ms \
            LIMIT $2 \
            FOR UPDATE SKIP LOCKED) \
          RETURNING workflow_uuid",
-        set = timed_out_set_sql(),
+        set = cancelled_set_sql(),
         timed_out = timed_out_where_sql(),
+        application_scope = application_scope_sql(1),
     )
 }
 
@@ -2642,8 +2690,12 @@ const QUEUE_COLUMNS: &str = "name, concurrency, worker_concurrency, rate_limit_m
 /// One definition for the claim's own count and for
 /// [`count_pending_queue_workflows`](SystemDatabase::count_pending_queue_workflows), so the room a
 /// partition walk budgets for is the room each claim will find.
-const QUEUE_PENDING_PREDICATE: &str = "queue_name = $2 AND status = 'PENDING' \
-     AND ($1::text IS NULL OR application_name = $1 OR application_name IS NULL)";
+fn queue_pending_predicate() -> String {
+    format!(
+        "queue_name = $2 AND status = 'PENDING' AND {}",
+        application_scope_sql(1)
+    )
+}
 
 /// Binds a queue registration to `$1`–`$13`, in the order both of
 /// [`upsert_queue`](SystemDatabase::upsert_queue)'s statements name its columns: the name, the
@@ -3171,12 +3223,9 @@ impl PostgresSystemDatabase {
 
     /// The one statement behind every recorded step, against a caller's connection.
     ///
-    /// Two trait methods reach it and its parameter list is their union, which is why it runs two
-    /// over clippy's threshold: [`record_step`](SystemDatabase::record_step) passes no child id,
-    /// and [`record_child_result`](SystemDatabase::record_child_result) passes the child whose
-    /// outcome the parent is adopting. Both public signatures stay a parameter shorter than this
-    /// one, which is the trade — the alternative is a struct that would exist for one call each and
-    /// would have to be built by callers chosen so they do not allocate.
+    /// Its parameter list is the union of what its callers record, which is why it runs over
+    /// clippy's threshold: only [`record_child_result`](SystemDatabase::record_child_result)
+    /// passes a child id, the child whose outcome the parent is adopting.
     #[allow(clippy::too_many_arguments)]
     async fn record_step_on(
         &self,
@@ -3312,22 +3361,12 @@ impl PostgresSystemDatabase {
     {
         let workflow_table = &self.tables.workflow_status;
         let ids: Vec<&str> = workflow_ids.iter().map(AsRef::as_ref).collect();
-        // `queue_name` is kept, so a later resume puts the workflow back on the queue it was on.
-        // `started_at_epoch_ms` is cleared because that is the cancelled row other SDKs on the same
-        // database write. It is also what takes the row out of a queue's rate limit: the limiter
-        // counts a queue's rows by that column, so a cancelled row that kept it would go on using
-        // up the window. A workflow that was running when it was cancelled *did* start, so
-        // clearing the column discards true information and hides the row from
-        // `started_after`/`started_before`.
-        // `owner_xid` is cleared so the execution running a cancelled workflow, should it still
-        // be writing, is refused at its next write.
         let cancelled: Vec<String> = sqlx::query_scalar(AssertSqlSafe(format!(
-            "UPDATE {workflow_table} SET status = 'CANCELLED', \
-             deduplication_id = NULL, started_at_epoch_ms = NULL, owner_xid = NULL, \
-             updated_at = {NOW_MS_SQL}, completed_at = {NOW_MS_SQL}, suspend_key = NULL \
+            "UPDATE {workflow_table} SET {set} \
              WHERE workflow_uuid = ANY($1) \
                AND status NOT IN ('SUCCESS', 'ERROR', 'CANCELLED') \
-             RETURNING workflow_uuid"
+             RETURNING workflow_uuid",
+            set = cancelled_set_sql(),
         )))
         .bind(ids)
         .fetch_all(&mut *conn)
@@ -4946,23 +4985,8 @@ impl SystemDatabase for PostgresSystemDatabase {
                     // whose workflows it wants means its own. Prefixes are searches, so they do not
                     // count as id-keyed.
                     match &filter.app_scope {
-                        AppScope::Any => {}
-                        AppScope::Named(names) if names.is_empty() => {}
-                        AppScope::Named(names) => {
-                            clause(&mut q, "(application_name = ANY(");
-                            q.push_bind(&names[..])
-                                .push(") OR application_name IS NULL)");
-                        }
                         AppScope::Unset if !filter.workflow_ids.is_empty() => {}
-                        // A handle with no application of its own has nothing to scope to, so it
-                        // sees every application's rows rather than only the unclaimed ones — which
-                        // is what `application_name = NULL` would have matched.
-                        AppScope::Unset => {
-                            if let Some(name) = application_name {
-                                clause(&mut q, "(application_name = ");
-                                q.push_bind(name).push(" OR application_name IS NULL)");
-                            }
-                        }
+                        scope => push_app_scope(&mut q, scope, application_name, &mut clause),
                     }
 
                     any_of!(&filter.names[..], "name");
@@ -5530,10 +5554,9 @@ impl SystemDatabase for PostgresSystemDatabase {
                  WHERE status = 'PENDING' \
                    AND executor_id = ANY($2) \
                    AND ($3::text IS NULL OR application_version = $3) \
-                   AND ($4::text IS NULL \
-                        OR application_name = $4 \
-                        OR application_name IS NULL) \
-                 RETURNING workflow_uuid"
+                   AND {application_scope} \
+                 RETURNING workflow_uuid",
+                application_scope = application_scope_sql(4),
             )))
             .bind(recovery_queue)
             .bind(executor_ids)
@@ -5582,7 +5605,7 @@ impl SystemDatabase for PostgresSystemDatabase {
             let moved = sqlx::query(AssertSqlSafe(format!(
                 "UPDATE {workflow_table} SET {set} \
                  WHERE workflow_uuid = $1 AND owner_xid = $2 AND {timed_out}",
-                set = timed_out_set_sql(),
+                set = cancelled_set_sql(),
                 timed_out = timed_out_where_sql(),
             )))
             .bind(workflow_id)
@@ -5644,9 +5667,8 @@ impl SystemDatabase for PostgresSystemDatabase {
                      deduplication_id = CASE WHEN is_debounced THEN NULL \
                                              ELSE deduplication_id END \
                      WHERE status = 'DELAYED' AND delay_until_epoch_ms <= {NOW_MS_SQL} \
-                       AND ($1::text IS NULL \
-                            OR application_name = $1 \
-                            OR application_name IS NULL)"
+                       AND {application_scope}",
+                    application_scope = application_scope_sql(1),
                 )))
                 .bind(application_name)
                 .execute(pool)
@@ -6948,10 +6970,9 @@ impl SystemDatabase for PostgresSystemDatabase {
             move || async move {
                 let rows = sqlx::query(AssertSqlSafe(format!(
                     "SELECT {VERSION_COLUMNS} FROM {versions_table} \
-                     WHERE ($1::text IS NULL \
-                            OR application_name = $1 \
-                            OR application_name IS NULL) \
-                     ORDER BY version_timestamp DESC"
+                     WHERE {application_scope} \
+                     ORDER BY version_timestamp DESC",
+                    application_scope = application_scope_sql(1),
                 )))
                 .bind(application_name)
                 .fetch_all(pool)
@@ -7224,8 +7245,8 @@ impl SystemDatabase for PostgresSystemDatabase {
 
         // Every count below has to match what the selection would take, or a limit is enforced
         // against a population this executor cannot dequeue from.
-        let owner_predicate =
-            "($1::text IS NULL OR application_name = $1 OR application_name IS NULL)";
+        let owner_predicate = application_scope_sql(1);
+        let owner_predicate = owner_predicate.as_str();
         // No partition asked for means every partition, so a null parameter drops the clause
         // rather than matching rows whose key is null. Only the *per-partition* limits and the
         // selection wear it: a queue-wide limit counts the whole queue whichever partition this
@@ -7426,7 +7447,8 @@ impl SystemDatabase for PostgresSystemDatabase {
                 // Unscoped whichever partition is being swept: a queue-wide limit governs the
                 // queue, and counting only this key would let every other key spend it again.
                 let running: i64 = sqlx::query_scalar(AssertSqlSafe(format!(
-                    "SELECT count(*) FROM {workflow_table} WHERE {QUEUE_PENDING_PREDICATE}"
+                    "SELECT count(*) FROM {workflow_table} WHERE {}",
+                    queue_pending_predicate()
                 )))
                 .bind(application_name)
                 .bind(&queue.name)
@@ -7597,7 +7619,8 @@ impl SystemDatabase for PostgresSystemDatabase {
             "count_pending_queue_workflows",
             move || async move {
                 let pending: i64 = sqlx::query_scalar(AssertSqlSafe(format!(
-                    "SELECT count(*) FROM {workflow_table} WHERE {QUEUE_PENDING_PREDICATE}"
+                    "SELECT count(*) FROM {workflow_table} WHERE {}",
+                    queue_pending_predicate()
                 )))
                 .bind(application_name)
                 .bind(queue_name)
@@ -7616,9 +7639,11 @@ impl SystemDatabase for PostgresSystemDatabase {
         // The rows this application could dequeue from this queue. Shared by both halves of the
         // recursion below, which have to agree: an anchor that started from a different
         // population than the step continued through would skip or repeat partitions silently.
-        let eligible_predicate = "queue_name = $1 AND status = 'ENQUEUED' \
-                                  AND ($2::text IS NULL OR application_name = $2 \
-                                       OR application_name IS NULL)";
+        let eligible_predicate = format!(
+            "queue_name = $1 AND status = 'ENQUEUED' AND {}",
+            application_scope_sql(2)
+        );
+        let eligible_predicate = eligible_predicate.as_str();
 
         with_retry(&self.retry, "get_queue_partitions", move || async move {
             // A loose index scan, not `SELECT DISTINCT`. Neither backend can skip to the next
@@ -7705,9 +7730,11 @@ impl SystemDatabase for PostgresSystemDatabase {
         // The rows this application could dequeue from this queue, at $1 queue and $2
         // application. Shared by the walk and by each batch's head lookup, which have to agree —
         // see `get_queue_partitions`.
-        let eligible_predicate = "queue_name = $1 AND status = 'ENQUEUED' \
-                                  AND ($2::text IS NULL OR application_name = $2 \
-                                       OR application_name IS NULL)";
+        let eligible_predicate = format!(
+            "queue_name = $1 AND status = 'ENQUEUED' AND {}",
+            application_scope_sql(2)
+        );
+        let eligible_predicate = eligible_predicate.as_str();
         // The head of the partition `{pk}` names: its first row this executor's version may
         // run. `workflow_uuid` totalizes the order, so every worker ranks a partition
         // identically, and the index's trailing `workflow_uuid` keeps the probe a pure top-1 —
@@ -7935,8 +7962,8 @@ impl SystemDatabase for PostgresSystemDatabase {
                                (SELECT * FROM unnest($1::text[], ${keys}::text[])) \
                                AND status = 'ENQUEUED' AND queue_name = $2 \
                                AND {version_predicate} \
-                               AND ($4::text IS NULL OR application_name = $4 \
-                                    OR application_name IS NULL)"
+                               AND {application_scope}",
+                            application_scope = application_scope_sql(4),
                         )
                     };
                     let (candidate_ids, candidate_keys): (Vec<&str>, Vec<&str>) = candidates
@@ -8162,23 +8189,9 @@ impl SystemDatabase for PostgresSystemDatabase {
         with_retry(&self.retry, "list_queues", move || async move {
             let mut q = sqlx::QueryBuilder::<sqlx::Postgres>::new("SELECT ");
             q.push(QUEUE_COLUMNS).push(" FROM ").push(queues_table);
-            // A search, so an unset scope means this application's own plus the unclaimed.
-            match applications {
-                AppScope::Any => {}
-                AppScope::Named(names) if names.is_empty() => {}
-                AppScope::Named(names) => {
-                    q.push(" WHERE (application_name = ANY(")
-                        .push_bind(&names[..])
-                        .push(") OR application_name IS NULL)");
-                }
-                AppScope::Unset => {
-                    if let Some(name) = application_name {
-                        q.push(" WHERE (application_name = ")
-                            .push_bind(name)
-                            .push(" OR application_name IS NULL)");
-                    }
-                }
-            }
+            push_app_scope(&mut q, applications, application_name, |q, sql| {
+                q.push(" WHERE ").push(sql);
+            });
             q.push(" ORDER BY name");
             let rows = q.build().fetch_all(pool).await?;
             rows.iter().map(queue_from_row).collect()
@@ -8380,9 +8393,9 @@ impl SystemDatabase for PostgresSystemDatabase {
                                AND NULLIF(class_name, '') IS NOT DISTINCT FROM $7 \
                                AND NULLIF(config_name, '') IS NOT DISTINCT FROM $8 \
                                AND status = 'DELAYED' AND is_debounced = TRUE \
-                               AND ($6::text IS NULL OR application_name = $6 \
-                                    OR application_name IS NULL) \
-                             RETURNING workflow_uuid"
+                               AND {application_scope} \
+                             RETURNING workflow_uuid",
+                            application_scope = application_scope_sql(6),
                         )))
                         .bind(request.workflow.name())
                         .bind(request.queue_name)
@@ -8615,19 +8628,19 @@ impl SystemDatabase for PostgresSystemDatabase {
         with_retry(&self.retry, "get_schedule", move || async move {
             // A read is a step too: a workflow that branches on a schedule has to see the same
             // schedule on replay, whatever an operator changed in between.
-            self.run_transactional_step(
+            self.run_single_statement_step(
                 caller,
                 step_names::GET_SCHEDULE,
                 started_at,
-                |mut tx| async move {
+                |mut conn| async move {
                     let row = sqlx::query(AssertSqlSafe(format!(
                         "SELECT {SCHEDULE_COLUMNS} FROM {schedules_table} WHERE schedule_name = $1"
                     )))
                     .bind(name)
-                    .fetch_optional(&mut *tx)
+                    .fetch_optional(&mut *conn)
                     .await?;
                     let schedule = row.as_ref().map(schedule_from_row).transpose()?;
-                    Ok((tx, schedule))
+                    Ok((conn, schedule))
                 },
             )
             .await
@@ -8673,11 +8686,11 @@ impl SystemDatabase for PostgresSystemDatabase {
         let started_at = Timestamp::now();
 
         with_retry(&self.retry, "list_schedules", move || async move {
-            self.run_transactional_step(
+            self.run_single_statement_step(
                 caller,
                 step_names::LIST_SCHEDULES,
                 started_at,
-                |mut tx| async move {
+                |mut conn| async move {
                     let mut q = sqlx::QueryBuilder::<sqlx::Postgres>::new("SELECT ");
                     q.push(SCHEDULE_COLUMNS)
                         .push(" FROM ")
@@ -8704,30 +8717,16 @@ impl SystemDatabase for PostgresSystemDatabase {
                         }
                         q.push(")");
                     }
-                    // A search, so an unset scope means this application's own plus the unclaimed.
-                    match &filter.app_scope {
-                        AppScope::Any => {}
-                        AppScope::Named(names) if names.is_empty() => {}
-                        AppScope::Named(names) => {
-                            q.push(" AND (application_name = ANY(")
-                                .push_bind(&names[..])
-                                .push(") OR application_name IS NULL)");
-                        }
-                        AppScope::Unset => {
-                            if let Some(name) = application_name {
-                                q.push(" AND (application_name = ")
-                                    .push_bind(name)
-                                    .push(" OR application_name IS NULL)");
-                            }
-                        }
-                    }
+                    push_app_scope(&mut q, &filter.app_scope, application_name, |q, sql| {
+                        q.push(" AND ").push(sql);
+                    });
                     q.push(" ORDER BY schedule_name");
-                    let rows = q.build().fetch_all(&mut *tx).await?;
+                    let rows = q.build().fetch_all(&mut *conn).await?;
                     let schedules: Vec<ScheduleRecord> = rows
                         .iter()
                         .map(schedule_from_row)
                         .collect::<Result<_, _>>()?;
-                    Ok((tx, schedules))
+                    Ok((conn, schedules))
                 },
             )
             .await
@@ -8745,11 +8744,11 @@ impl SystemDatabase for PostgresSystemDatabase {
         let started_at = Timestamp::now();
 
         with_retry(&self.retry, "update_schedule", move || async move {
-            self.run_transactional_step(
+            self.run_single_statement_step(
                 caller,
                 step_names::UPDATE_SCHEDULE,
                 started_at,
-                |mut tx| async move {
+                |mut conn| async move {
                     // An empty update still has to say whether the schedule exists, so it becomes
                     // a read rather than an early return: silence would report a typo as success.
                     let changed = if update.is_empty() {
@@ -8759,7 +8758,7 @@ impl SystemDatabase for PostgresSystemDatabase {
                             "SELECT 1::int4 FROM {schedules_table} WHERE schedule_name = $1"
                         )))
                         .bind(name)
-                        .fetch_optional(&mut *tx)
+                        .fetch_optional(&mut *conn)
                         .await?
                         .is_some()
                     } else {
@@ -8790,7 +8789,7 @@ impl SystemDatabase for PostgresSystemDatabase {
                                 .push_bind_unseparated(empty_to_none(queue_name));
                         }
                         q.push(" WHERE schedule_name = ").push_bind(name);
-                        q.build().execute(&mut *tx).await?.rows_affected() > 0
+                        q.build().execute(&mut *conn).await?.rows_affected() > 0
                     };
                     if !changed {
                         return Err(Error::NotRegistered {
@@ -8798,7 +8797,7 @@ impl SystemDatabase for PostgresSystemDatabase {
                             name: name.to_owned(),
                         });
                     }
-                    Ok((tx, ()))
+                    Ok((conn, ()))
                 },
             )
             .await
@@ -8822,13 +8821,13 @@ impl SystemDatabase for PostgresSystemDatabase {
         let started_at = Timestamp::now();
 
         with_retry(&self.retry, "set_schedule_status", move || async move {
-            self.run_transactional_step(caller, step_name, started_at, |mut tx| async move {
+            self.run_single_statement_step(caller, step_name, started_at, |mut conn| async move {
                 let updated = sqlx::query(AssertSqlSafe(format!(
                     "UPDATE {schedules_table} SET status = $2 WHERE schedule_name = $1"
                 )))
                 .bind(name)
                 .bind(status.as_str())
-                .execute(&mut *tx)
+                .execute(&mut *conn)
                 .await?
                 .rows_affected();
                 if updated == 0 {
@@ -8842,7 +8841,7 @@ impl SystemDatabase for PostgresSystemDatabase {
                     status = status.as_str(),
                     "set a schedule's status"
                 );
-                Ok((tx, ()))
+                Ok((conn, ()))
             })
             .await
         })
@@ -8928,18 +8927,18 @@ impl SystemDatabase for PostgresSystemDatabase {
         let started_at = Timestamp::now();
 
         with_retry(&self.retry, "delete_schedule", move || async move {
-            self.run_transactional_step(
+            self.run_single_statement_step(
                 caller,
                 step_names::DELETE_SCHEDULE,
                 started_at,
-                |mut tx| async move {
+                |mut conn| async move {
                     sqlx::query(AssertSqlSafe(format!(
                         "DELETE FROM {schedules_table} WHERE schedule_name = $1"
                     )))
                     .bind(name)
-                    .execute(&mut *tx)
+                    .execute(&mut *conn)
                     .await?;
-                    Ok((tx, ()))
+                    Ok((conn, ()))
                 },
             )
             .await
