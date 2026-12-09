@@ -6,15 +6,13 @@
 //! correctly.
 //!
 //! **A supervisor, and a worker per queue**, since a task is cheap enough to give each queue its
-//! own cadence and backoff. The supervisor sweeps once a second: transition
-//! `DELAYED` rows, rebuild the queue set, spawn a worker for anything missing one. A worker reads
-//! its queue's configuration from the published set on every pass, which is what lets a limit
-//! change at runtime — the whole point of the starter app's Queues tab — and stops itself when its
-//! queue leaves the set.
+//! own cadence and backoff. The supervisor sweeps once a second: rebuild the queue set, spawn a
+//! worker for anything missing one. A worker reads its queue's configuration from the published
+//! set on every pass, which is what lets a limit change at runtime — the whole point of the
+//! starter app's Queues tab — and stops itself when its queue leaves the set.
 //!
-//! `DELAYED` is transitioned by the supervisor rather than by each worker because the statement
-//! names no queue: running it per worker would multiply one identical write by the number of
-//! queues.
+//! `DELAYED` rows are released by the [background jobs](crate::background_jobs), which one
+//! process of each application version runs for all of them.
 //!
 //! Every task here is a [`Role::Producer`], so shutdown stops it before draining the workflows. A
 //! loop stops between passes, when [`Executor::sleep_unless_stopping`] says shutdown has begun,
@@ -39,7 +37,7 @@ use crate::sysdb::types::{
 };
 use crate::workflow::{MAX_RECOVERY_ATTEMPTS, Role, spawn_execution, spawn_tracked};
 
-/// How often the supervisor rebuilds the queue set and transitions delayed workflows.
+/// How often the supervisor rebuilds the queue set.
 ///
 /// Distinct from a queue's own polling interval, which is how often a *worker* asks for work:
 /// this is how often the set of workers is brought back in line with the table.
@@ -181,16 +179,6 @@ async fn supervise(executor: Arc<Executor>) {
     let mut warned_internal = false;
 
     loop {
-        // Centrally, and before the set is rebuilt: a row whose delay expired this tick should be
-        // visible to the dequeue that follows it rather than a tick later.
-        match executor.sysdb().transition_delayed_workflows().await {
-            Ok(0) => {}
-            Ok(moved) => tracing::debug!(workflows = moved, "delayed workflows are now enqueued"),
-            Err(error) => {
-                tracing::warn!(error = %error, "could not transition delayed workflows");
-            }
-        }
-
         let names = refresh_queue_set(&executor, &queues, &mut warned_internal).await;
 
         // A worker that returned — its queue was deleted, or stopped being listened to — is
@@ -881,7 +869,7 @@ fn jitter(interval: Duration) -> Duration {
 /// A uniformly random number in `[0, 1)`, for jitter.
 ///
 /// From a v4 UUID, which this crate already depends on, rather than from `rand` added for jitter
-/// alone. Shared with the scheduler's jitter.
+/// alone. Shared with the scheduler's and the background jobs' jitter.
 pub(crate) fn random_unit() -> f64 {
     let bits = uuid::Uuid::new_v4().as_u128() as u32;
     f64::from(bits) / f64::from(u32::MAX).next_up()

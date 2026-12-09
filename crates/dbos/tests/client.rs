@@ -309,7 +309,7 @@ async fn a_nameless_client_writes_unclaimed_rows() {
 
 /// A delay leaves the workflow `DELAYED`, not `ENQUEUED`.
 ///
-/// The supervisor moves it across when the delay expires, so this is the one status a fresh
+/// The background jobs move it across when the delay expires, so this is the one status a fresh
 /// enqueue can have that is not `ENQUEUED`.
 #[tokio::test]
 async fn a_delayed_enqueue_is_held_back() {
