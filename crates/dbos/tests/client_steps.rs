@@ -10,7 +10,8 @@ use dbos::{
     EnqueueOptions, Error, Fork, ForkOptions, Payload, PayloadSlot, PortableWorkflowArgs,
     QueueChange, QueueConflict, QueueOptions, QueueRequest, ResumeOptions, RewindOptions,
     RunOptions, ScheduleChange, ScheduleFilter, ScheduleSpec, ScheduledWorkflowInput, SendMessage,
-    Serializer, StartOptions, WorkflowDelay, WorkflowHandle, WorkflowIdReusePolicy, WorkflowRef,
+    SendOptions, Serializer, StartOptions, WorkflowDelay, WorkflowHandle, WorkflowIdReusePolicy,
+    WorkflowRef,
 };
 use dbos_test_support::{Backend, TestDatabase, raw_database, test_database};
 
@@ -718,8 +719,8 @@ async fn an_enqueue_step_run_again_recognizes_its_child() {
 }
 
 /// **A call that carries no key of its own is repeated by a rerun.** With every step run again, as
-/// after a crash between a call and its record, a send with no idempotency key sends again, a fork
-/// with no fork id forks again, and a schedule creation fails on the name.
+/// after a crash between a call and its record, a fork with no fork id forks again, and a schedule
+/// creation fails on the name.
 #[tokio::test]
 async fn a_rerun_repeats_the_calls_that_carry_no_key() {
     bounded(async {
@@ -735,7 +736,6 @@ async fn a_rerun_repeats_the_calls_that_carry_no_key() {
                 move |source: String| {
                     let client = client.clone();
                     async move {
-                        client.send(&source, &1u32).await?;
                         client.fork::<String, EngineOnly>(&source, 0).await?;
                         let spec =
                             ScheduleSpec::for_workflow("cs-once", "cs-scheduled", YEARLY, &0u32)?;
@@ -756,14 +756,6 @@ async fn a_rerun_repeats_the_calls_that_carry_no_key() {
         let again: Option<String> = replay(&dbos, "cs-unkeyed-1", 0).await.unwrap();
         assert!(again.is_some(), "the rerun created the schedule again");
 
-        let sent = sqlx::query_scalar::<_, i64>(
-            r#"SELECT count(*) FROM "dbos"."notifications" WHERE destination_uuid = $1"#,
-        )
-        .bind("cs-unkeyed-source")
-        .fetch_one(&db.pool().await)
-        .await
-        .unwrap();
-        assert_eq!(sent, 2);
         let forks = client
             .list_workflows(&WorkflowFilter {
                 forked_from: vec!["cs-unkeyed-source"],
@@ -772,6 +764,240 @@ async fn a_rerun_repeats_the_calls_that_carry_no_key() {
             .await
             .unwrap();
         assert_eq!(forks.len(), 2);
+
+        client.close().await;
+        dbos.shutdown().await;
+    })
+    .await;
+}
+
+/// The stored ids of the messages sent to `destination`, in order.
+async fn message_ids(db: &TestDatabase, destination: &str) -> Vec<String> {
+    sqlx::query_scalar::<_, String>(
+        r#"SELECT message_uuid FROM "dbos"."notifications" WHERE destination_uuid = $1
+           ORDER BY message_uuid"#,
+    )
+    .bind(destination)
+    .fetch_all(&db.pool().await)
+    .await
+    .unwrap()
+}
+
+/// **A client's keyless send from a workflow body is keyed after its step**, under the calling
+/// application's name rather than the client's; a key the caller gives wins.
+#[tokio::test]
+async fn a_client_send_from_a_workflow_is_keyed_after_its_step() {
+    bounded(async {
+        let db = test_database().await;
+        let app = "client-steps-send-key";
+        let dbos = DBOS::new(config(app, &db));
+        let client = client("client-steps-send-key-client", &db).await;
+        let target = register_target(&dbos);
+        let sender = dbos
+            .register_workflow("cs-keyed-sender", {
+                let client = client.clone();
+                move |destination: String| {
+                    let client = client.clone();
+                    async move {
+                        a_step().await?;
+                        client.send(&destination, &1u32).await?;
+                        client
+                            .send_with(
+                                SendMessage {
+                                    idempotency_key: Some("mine"),
+                                    ..SendMessage::new(&destination, &2u32)
+                                },
+                                SendOptions::default(),
+                            )
+                            .await?;
+                        Ok::<_, Error>(())
+                    }
+                }
+            })
+            .unwrap();
+        dbos.launch().await.expect("launch failed");
+
+        let destination = "cs-keyed-destination";
+        target.run_with((), run(destination)).await.unwrap();
+        let parent = "cs-keyed-sender-1";
+        sender
+            .run_with(destination.to_owned(), run(parent))
+            .await
+            .unwrap();
+        assert_eq!(
+            message_ids(&db, destination).await,
+            [
+                format!("{app}:{parent}::1::0::{destination}"),
+                format!("mine::{destination}"),
+            ]
+        );
+
+        client.close().await;
+        dbos.shutdown().await;
+    })
+    .await;
+}
+
+/// **A client send that runs again after a crash delivers once.** The send's step row is lost, as
+/// in a crash between the send and its record, and recovery sends again under the same key.
+#[tokio::test]
+async fn a_client_send_run_again_after_a_crash_delivers_once() {
+    bounded(async {
+        let db = test_database().await;
+        let app = "client-steps-send-crash";
+        let dbos = DBOS::new(config(app, &db));
+        let client = client(app, &db).await;
+        let target = register_target(&dbos);
+        let sender = dbos
+            .register_workflow("cs-crash-sender", {
+                let client = client.clone();
+                move |destination: String| {
+                    let client = client.clone();
+                    async move {
+                        client.send(&destination, &1u32).await?;
+                        Ok::<_, Error>(())
+                    }
+                }
+            })
+            .unwrap();
+        dbos.launch().await.expect("launch failed");
+
+        let destination = "cs-crash-destination";
+        target.run_with((), run(destination)).await.unwrap();
+        let parent = "cs-crash-sender-1";
+        sender
+            .run_with(destination.to_owned(), run(parent))
+            .await
+            .unwrap();
+        assert_eq!(message_ids(&db, destination).await.len(), 1);
+
+        let pool = db.pool().await;
+        sqlx::query(
+            r#"DELETE FROM "dbos"."operation_outputs" WHERE workflow_uuid = $1 AND function_id = 0"#,
+        )
+        .bind(parent)
+        .execute(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            r#"UPDATE "dbos"."workflow_status" SET status = 'PENDING' WHERE workflow_uuid = $1"#,
+        )
+        .bind(parent)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let executor = dbos.executor_id().unwrap();
+        let recovered = dbos.recover_workflows(&[executor.as_str()]).await.unwrap();
+        assert_eq!(recovered, [parent]);
+        let recovery = dbos
+            .retrieve_workflow::<(), EngineOnly>(parent)
+            .unwrap()
+            .result();
+        tokio::time::timeout(DEADLINE, recovery)
+            .await
+            .expect("the recovery did not finish")
+            .unwrap();
+        assert_eq!(
+            names(&steps_of(&db, parent).await),
+            [(0, "DBOSClient.send")]
+        );
+        assert_eq!(
+            message_ids(&db, destination).await,
+            [format!("{app}:{parent}::0::0::{destination}")],
+            "the recovery delivered again"
+        );
+
+        client.close().await;
+        dbos.shutdown().await;
+    })
+    .await;
+}
+
+/// **Each keyless message of a client's bulk send is keyed by its place in the batch**, and a
+/// message with a key of its own keeps it.
+#[tokio::test]
+async fn a_client_bulk_send_from_a_workflow_keys_each_message_by_its_index() {
+    bounded(async {
+        let db = test_database().await;
+        let app = "client-steps-bulk-key";
+        let dbos = DBOS::new(config(app, &db));
+        let client = client(app, &db).await;
+        let target = register_target(&dbos);
+        let sender = dbos
+            .register_workflow("cs-bulk-sender", {
+                let client = client.clone();
+                move |destination: String| {
+                    let client = client.clone();
+                    async move {
+                        client
+                            .send_bulk(&[
+                                SendMessage::new(&destination, &1u32),
+                                SendMessage {
+                                    idempotency_key: Some("mine"),
+                                    ..SendMessage::new(&destination, &2u32)
+                                },
+                                SendMessage::new(&destination, &3u32),
+                            ])
+                            .await?;
+                        Ok::<_, Error>(())
+                    }
+                }
+            })
+            .unwrap();
+        dbos.launch().await.expect("launch failed");
+
+        let destination = "cs-bulk-destination";
+        target.run_with((), run(destination)).await.unwrap();
+        let parent = "cs-bulk-sender-1";
+        sender
+            .run_with(destination.to_owned(), run(parent))
+            .await
+            .unwrap();
+        assert_eq!(
+            message_ids(&db, destination).await,
+            [
+                format!("{app}:{parent}::0::0::{destination}"),
+                format!("{app}:{parent}::0::2::{destination}"),
+                format!("mine::{destination}"),
+            ]
+        );
+
+        client.close().await;
+        dbos.shutdown().await;
+    })
+    .await;
+}
+
+/// **Outside a workflow a client's keyless send is not keyed**: each send is a new message.
+#[tokio::test]
+async fn a_client_send_outside_a_workflow_is_not_keyed() {
+    bounded(async {
+        let db = test_database().await;
+        let app = "client-steps-send-outside";
+        let dbos = DBOS::new(config(app, &db));
+        let client = client(app, &db).await;
+        let target = register_target(&dbos);
+        dbos.launch().await.expect("launch failed");
+
+        let destination = "cs-outside-destination";
+        target.run_with((), run(destination)).await.unwrap();
+        client.send(destination, &1u32).await.unwrap();
+        client.send(destination, &1u32).await.unwrap();
+        client
+            .send_bulk(&[SendMessage::new(destination, &2u32)])
+            .await
+            .unwrap();
+        let ids = message_ids(&db, destination).await;
+        assert_eq!(ids.len(), 3, "{ids:?}");
+        for id in &ids {
+            let generated = id
+                .strip_suffix(&format!("::{destination}"))
+                .unwrap_or_else(|| panic!("{id} is not addressed to {destination}"));
+            assert!(
+                uuid::Uuid::parse_str(generated).is_ok(),
+                "{id} is not a generated id"
+            );
+        }
 
         client.close().await;
         dbos.shutdown().await;
