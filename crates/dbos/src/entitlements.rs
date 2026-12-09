@@ -333,9 +333,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use super::*;
-    use crate::enterprise::{
-        ConductorConnection, ConductorOptions, EnterpriseEngine, EntitlementAnswer,
-    };
+    use crate::enterprise::EntitlementAnswer;
     use crate::log_capture::Capture;
 
     const SOME_FEATURE: Feature = Feature {
@@ -426,14 +424,6 @@ mod tests {
 
     #[async_trait::async_trait]
     impl EnterpriseProvider for Fake {
-        fn conductor(
-            &self,
-            _: EnterpriseEngine,
-            _: ConductorOptions,
-        ) -> Result<Box<dyn ConductorConnection>> {
-            Err(Error::Config("no Conductor here".to_owned()))
-        }
-
         async fn request_entitlements(&self, request: EntitlementRequest) -> Reply {
             self.asked.lock().unwrap().push(request);
             self.reply.clone()
@@ -787,15 +777,7 @@ mod tests {
     #[tokio::test]
     async fn a_provider_without_a_transport_fails_closed() {
         struct NoTransport;
-        impl EnterpriseProvider for NoTransport {
-            fn conductor(
-                &self,
-                _: EnterpriseEngine,
-                _: ConductorOptions,
-            ) -> Result<Box<dyn ConductorConnection>> {
-                Err(Error::Config("no Conductor here".to_owned()))
-            }
-        }
+        impl EnterpriseProvider for NoTransport {}
         let config = config(Some("enterprise-key"), None, None);
         refused(
             check(

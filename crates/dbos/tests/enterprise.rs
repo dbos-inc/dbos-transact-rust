@@ -219,6 +219,31 @@ async fn the_conductor_client_lives_inside_the_executor_s_lifetime() {
     );
 }
 
+/// A Conductor key fails the launch when the registered crate has no Conductor connection.
+#[dbos_test_support::test]
+async fn a_crate_with_no_conductor_connection_refuses_a_conductor_key() {
+    struct Nothing;
+    impl EnterpriseProvider for Nothing {}
+
+    let db = test_database().await;
+    let dbos = DBOS::new(Config {
+        enterprise: Some(Enterprise::new(Nothing)),
+        ..with_conductor(
+            config("enterprise-no-conductor-app", &db),
+            &Arc::new(Seen::default()),
+        )
+    });
+
+    let error = dbos
+        .launch()
+        .await
+        .expect_err("launched with no connection");
+    assert!(
+        matches!(&error, Error::Config(reason) if reason.contains("no Conductor connection")),
+        "{error}"
+    );
+}
+
 /// Conductor's recovery request: another executor's abandoned workflow goes back to a queue, and
 /// this executor runs it.
 #[dbos_test_support::test]
