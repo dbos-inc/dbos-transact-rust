@@ -8,7 +8,7 @@ use std::marker::PhantomData;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
-use crate::checkpoint::{AnswerCodec, PendingStep, RecordedOutput, StepPlacement};
+use crate::checkpoint::{AnswerCodec, Built, PendingStep, RecordedOutput, StepPlacement};
 use crate::client::Transport;
 use crate::context::Ctx;
 use crate::error::{Error, Result};
@@ -353,7 +353,28 @@ where
     C: ClientRecord<T> + 'a,
     C::Out: 'a,
 {
-    let built = built.map(|built| (built, StepPlacement::here()));
+    placed_client_step(
+        name,
+        built.map(|built| (built, StepPlacement::here())),
+        call,
+        record,
+    )
+}
+
+/// [`client_step`] for a call that has already taken its placement.
+pub(crate) fn placed_client_step<'a, B, T, F, C>(
+    name: &'static str,
+    built: Built<B>,
+    call: impl FnOnce(B) -> F + Send + 'a,
+    record: C,
+) -> PendingStep<'a, C::Out>
+where
+    B: Send + 'a,
+    T: Send + 'a,
+    F: Future<Output = Result<T>> + Send + 'a,
+    C: ClientRecord<T> + 'a,
+    C::Out: 'a,
+{
     PendingStep::placed(name, built, move |built, placement| async move {
         if let Some(replayed) = placement.replay::<T, _, _>(name, &record).await? {
             return Ok(replayed);
