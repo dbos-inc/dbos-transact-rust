@@ -37,7 +37,9 @@ use crate::db_connection::{DbConnection, Owner};
 use crate::error::{DurableError, EngineOnly, Error, Result};
 use crate::serialization::SerializationFormat;
 use crate::serialization::{PORTABLE_JSON, PayloadEncoding, Serializer, decode_tagged, encode};
-use crate::sysdb::types::{AwaitedStream, EncodedValue, Timestamp, WrittenBy, step_names};
+use crate::sysdb::types::{
+    AwaitedStream, EncodedValue, StepCaller, Timestamp, WrittenBy, step_names,
+};
 use crate::sysdb::{STREAM_CLOSED, is_stream_closed};
 
 /// How long a reader waits before looking again when nothing wakes it, unless
@@ -210,25 +212,19 @@ where
                 }
             };
             let sysdb = db_conn.sysdb();
+            let caller = StepCaller {
+                workflow_id,
+                step_id,
+                codec: db_conn.serializer(),
+                owner_xid,
+            };
             match &encoded {
                 Some((value, encoding)) => {
                     sysdb
-                        .write_stream(
-                            workflow_id,
-                            step_id,
-                            key,
-                            value,
-                            Some(encoding.name()),
-                            written_by,
-                            owner_xid,
-                        )
+                        .write_stream(caller, key, value, Some(encoding.name()), written_by)
                         .await
                 }
-                None => {
-                    sysdb
-                        .close_stream(workflow_id, step_id, key, written_by, owner_xid)
-                        .await
-                }
+                None => sysdb.close_stream(caller, key, written_by).await,
             }
             .map_err(Error::from_sysdb)
             .map_err(Error::lift)

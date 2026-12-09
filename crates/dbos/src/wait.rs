@@ -745,9 +745,9 @@ impl DbConnection {
         }) = placement.step_position()
             && let Some(recorded) = placement.check(self, step_names::SELECT_WORKFLOW).await?
         {
-            // A recorded failure replays as that failure. The only one this call records is the
-            // empty set below, and a replay of it must refuse again rather than look at the set it
-            // has now — the same rule that makes a recorded winner stand even when the set changed.
+            // A recorded failure replays as that failure: the empty set's refusal or a failed poll,
+            // below. A replay of either must fail again rather than look at the set it has now —
+            // the same rule that makes a recorded winner stand even when the set changed.
             if let Some(error) = &recorded.error {
                 return Err(revive(
                     error,
@@ -819,21 +819,24 @@ impl DbConnection {
                 .await?;
             return Err(refused);
         }
-        // **A failed poll is not recorded**, so where this call is recorded it comes back as
-        // [`Unrecorded`](crate::sysdb::Error::Unrecorded), a signal: a workflow that returns it is
-        // left for recovery rather than ended with a failure its replay may not meet.
-        let checkpointed = placement.step_writer().is_some();
-        let winner = self
+        // **A failed poll is the call's answer**, recorded so a replay returns it rather than
+        // polling again and perhaps finding a winner. A signal or a transient failure is not.
+        let winner = match self
             .sysdb()
             .await_first_workflow_id(workflow_ids, self.outcome_poll_interval())
             .await
-            .map_err(|error| {
-                Error::from_sysdb(if checkpointed {
-                    error.unrecorded()
-                } else {
-                    error
-                })
-            })?;
+        {
+            Ok(winner) => winner,
+            Err(failed) => {
+                return Err(placement
+                    .fail(
+                        step_names::SELECT_WORKFLOW,
+                        started_at,
+                        Error::from_sysdb(failed),
+                    )
+                    .await);
+            }
+        };
 
         let encoded = encode(
             &winner,

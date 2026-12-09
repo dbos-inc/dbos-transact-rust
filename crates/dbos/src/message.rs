@@ -78,7 +78,7 @@ use crate::error::{DurableError, Error, Result};
 use crate::remote::Remote;
 use crate::serialization::{PayloadEncoding, SerializationFormat, decode_tagged, encode};
 use crate::sysdb::types::Message as SysdbMessage;
-use crate::sysdb::types::step_names;
+use crate::sysdb::types::{StepCaller, step_names};
 
 /// Sends a message to a workflow, for it to [`recv`] when it is ready.
 ///
@@ -298,12 +298,15 @@ where
             let found = executor
                 .sysdb()
                 .recv(
-                    workflow_id,
-                    step_id,
+                    StepCaller {
+                        workflow_id,
+                        step_id,
+                        codec: executor.serializer(),
+                        owner_xid,
+                    },
                     timeout_step_id,
                     topic,
                     timeout,
-                    owner_xid,
                 )
                 .await
                 .map_err(Error::from_sysdb)?;

@@ -3039,10 +3039,10 @@ impl<'a> StepCaller<'a> {
 /// wrong name.
 ///
 /// `None` at the call site is a caller outside a workflow: it has no steps to record and nothing
-/// to replay, so it waits on the wall clock and returns whatever it found. That optionality is why
-/// this is a type at all — `recv` blocks and checkpoints the same two steps, but requires its
-/// caller, so it takes them as plain parameters with nothing to wrap.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// to replay, so it waits on the wall clock and returns whatever it found. `recv` blocks and
+/// checkpoints the same two steps, but requires its caller, so it takes a [`StepCaller`] and the
+/// deadline's step beside it.
+#[derive(Debug, Clone, Copy)]
 pub struct GetEventCaller<'a> {
     /// The workflow doing the reading — the caller, never the workflow being read from.
     pub workflow_id: &'a str,
@@ -3056,8 +3056,22 @@ pub struct GetEventCaller<'a> {
     /// start the timeout again — a read that waited fifty of its sixty seconds and crashed has ten
     /// left.
     pub timeout_step_id: i32,
+    /// How a failure of the read is recorded, and decoded again on a replay.
+    pub codec: &'a dyn StepCodec,
     /// The token the reading execution owns its workflow by, which both records present.
     pub owner_xid: &'a str,
+}
+
+impl<'a> GetEventCaller<'a> {
+    /// The read's own step, which is where its answer is recorded.
+    pub fn step_caller(&self) -> StepCaller<'a> {
+        StepCaller {
+            workflow_id: self.workflow_id,
+            step_id: self.step_id,
+            codec: self.codec,
+            owner_xid: self.owner_xid,
+        }
+    }
 }
 
 /// The workflow an [`init_workflow`](crate::sysdb::SystemDatabase::init_workflow) creates a child
