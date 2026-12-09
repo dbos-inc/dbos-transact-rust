@@ -77,8 +77,9 @@ use crate::{Queue, QueueChange, QueueConflict, QueueOptions};
 
 /// Everything a [`Client`] needs.
 ///
-/// Constructed with [`ClientConfig::new`] or [`ClientConfig::from_env`] and adjusted by functional
-/// update, exactly as [`Config`](crate::Config) is:
+/// Constructed with [`ClientConfig::new`], [`ClientConfig::from_env`] or
+/// [`ClientConfig::conductor`] and adjusted by functional update, exactly as
+/// [`Config`](crate::Config) is:
 ///
 /// ```no_run
 /// # use dbos::ClientConfig;
@@ -94,7 +95,7 @@ use crate::{Queue, QueueChange, QueueConflict, QueueOptions};
 /// dequeues nothing) and no `migrate` (it is a guest in the database). Four fields that must not be
 /// set is four fields that should not exist, and an application name that may be absent is a fifth
 /// difference in the opposite direction.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ClientConfig {
     /// The application this client acts for, or `None` to act for every application.
     ///
@@ -115,24 +116,56 @@ pub struct ClientConfig {
     ///
     /// Held to the same rule a launched application's name is: three to 256 characters of
     /// lowercase letters, digits, dashes and underscores.
+    ///
+    /// A client connected through Conductor must name its application.
     pub app_name: Option<String>,
 
-    /// Connection URL for the system database, or `None` for a client connected through DBOS
-    /// Conductor.
-    pub database_url: Option<String>,
+    /// How payloads are encoded, by default.
+    ///
+    /// **Must match the application's** where it is [custom](Serializer::Custom): a workflow this
+    /// client enqueues in a serializer its executor is not configured with cannot be read, and
+    /// neither can that executor's results here. The built-in encodings are readable by both
+    /// sides whatever each is configured with.
+    pub serializer: Serializer,
 
-    /// A key for DBOS Conductor. Set, the client reaches the application through Conductor rather
-    /// than its system database: it needs [`app_name`](Self::app_name) and
-    /// [`enterprise`](Self::enterprise), and no [`database_url`](Self::database_url). A blank key
-    /// is unset.
-    pub conductor_key: Option<String>,
+    /// How often a caller waiting on a workflow asks whether it has finished.
+    ///
+    /// `None` is one second. Every wait a client makes on an outcome is this kind — it owns none of
+    /// the workflows it watches — so this is the interval that decides how promptly it learns of
+    /// one, and, an outcome having no channel to be announced on,
+    /// [`use_listen_notify`](ClientDatabase::use_listen_notify) does not shorten it.
+    pub outcome_poll_interval: Option<Duration>,
 
-    /// Conductor's websocket URL, for a self-hosted Conductor. `None`, or a blank URL, is DBOS's
-    /// hosted one, on `DBOS_DOMAIN` if set. Needs a [`conductor_key`](Self::conductor_key).
-    pub conductor_url: Option<String>,
+    /// What the client reaches the application through.
+    pub connection: ClientConnection,
+}
 
-    /// The enterprise crate, which a client connected through Conductor needs.
-    pub enterprise: Option<crate::Enterprise>,
+/// What a [`Client`] reaches the application through.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ClientConnection {
+    /// The application's system database.
+    Database(ClientDatabase),
+    /// DBOS Conductor, which relays each request to an executor of the application.
+    Conductor(ClientConductor),
+}
+
+/// A client's connection to the system database.
+///
+/// ```no_run
+/// # use dbos::{ClientConfig, ClientConnection, ClientDatabase};
+/// let url = "postgres://localhost/app";
+/// let config = ClientConfig {
+///     connection: ClientConnection::Database(ClientDatabase {
+///         max_connections: 10,
+///         ..ClientDatabase::new(url)
+///     }),
+///     ..ClientConfig::new(url)
+/// };
+/// ```
+#[derive(Clone, PartialEq, Eq)]
+pub struct ClientDatabase {
+    /// Connection URL for the system database.
+    pub url: String,
 
     /// Maximum pooled connections.
     ///
@@ -145,14 +178,6 @@ pub struct ClientConfig {
     /// Must match the application's — a client that looks in the wrong schema finds an empty
     /// database rather than an error.
     pub schema: String,
-
-    /// How payloads are encoded, by default.
-    ///
-    /// **Must match the application's** where it is [custom](Serializer::Custom): a workflow this
-    /// client enqueues in a serializer its executor is not configured with cannot be read, and
-    /// neither can that executor's results here. The built-in encodings are readable by both
-    /// sides whatever each is configured with.
-    pub serializer: Serializer,
 
     /// Whether to listen for notifications rather than poll.
     ///
@@ -175,21 +200,13 @@ pub struct ClientConfig {
     ///
     /// It makes no difference to a wait on a workflow's outcome. An outcome is announced on no
     /// channel, so a result wait looks again every
-    /// [`outcome_poll_interval`](field@Self::outcome_poll_interval) whatever this is set to.
+    /// [`outcome_poll_interval`](field@ClientConfig::outcome_poll_interval) whatever this is set to.
     /// CockroachDB has no LISTEN/NOTIFY, so there the client polls whatever this says.
     pub use_listen_notify: bool,
 
     /// How many polling reads may run at once: half the pool by default; see
     /// [`PollingConcurrency`](crate::PollingConcurrency).
     pub polling_concurrency: crate::PollingConcurrency,
-
-    /// How often a caller waiting on a workflow asks whether it has finished.
-    ///
-    /// `None` is one second. Every wait a client makes on an outcome is this kind — it owns none of
-    /// the workflows it watches — so this is the interval that decides how promptly it learns of
-    /// one, and, an outcome having no channel to be announced on,
-    /// [`use_listen_notify`](Self::use_listen_notify) does not shorten it.
-    pub outcome_poll_interval: Option<Duration>,
 
     /// How long a written key waits for company before a wakeup is pushed for it.
     ///
@@ -204,51 +221,90 @@ pub struct ClientConfig {
 }
 
 /// Hand-written rather than derived, so that the database URL's passwords are never printed.
-impl std::fmt::Debug for ClientConfig {
+impl std::fmt::Debug for ClientDatabase {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let Self {
-            app_name,
-            database_url,
-            conductor_key,
-            conductor_url,
-            enterprise,
+            url,
             max_connections,
             schema,
-            serializer,
             use_listen_notify,
             polling_concurrency,
-            outcome_poll_interval,
             notification_coalesce,
             idle_transaction_timeout,
         } = self;
-        f.debug_struct("ClientConfig")
-            .field("app_name", app_name)
-            .field(
-                "database_url",
-                &database_url.as_deref().map(crate::sysdb::masked_url),
-            )
-            .field(
-                "conductor_key",
-                &conductor_key
-                    .as_deref()
-                    .map(|key| crate::identity::redacted(Some(key))),
-            )
-            .field(
-                "conductor_url",
-                &conductor_url
-                    .as_deref()
-                    .map(crate::identity::without_credentials),
-            )
-            .field("enterprise", enterprise)
+        f.debug_struct("ClientDatabase")
+            .field("url", &crate::sysdb::masked_url(url))
             .field("max_connections", max_connections)
             .field("schema", schema)
-            .field("serializer", serializer)
             .field("use_listen_notify", use_listen_notify)
             .field("polling_concurrency", polling_concurrency)
-            .field("outcome_poll_interval", outcome_poll_interval)
             .field("notification_coalesce", notification_coalesce)
             .field("idle_transaction_timeout", idle_transaction_timeout)
             .finish()
+    }
+}
+
+impl ClientDatabase {
+    /// The database at `url`, with every other setting at its default.
+    pub fn new(url: impl Into<String>) -> Self {
+        Self {
+            url: url.into(),
+            max_connections: 5,
+            schema: DEFAULT_SCHEMA.to_owned(),
+            use_listen_notify: false,
+            polling_concurrency: crate::PollingConcurrency::Default,
+            notification_coalesce: None,
+            idle_transaction_timeout: crate::IdleTransactionTimeout::Default,
+        }
+    }
+}
+
+/// A client's connection through DBOS Conductor.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ClientConductor {
+    /// The key the client authenticates with.
+    pub key: String,
+
+    /// Conductor's websocket URL, for a self-hosted Conductor. `None`, or a blank URL, is DBOS's
+    /// hosted one, on `DBOS_DOMAIN` if set.
+    pub url: Option<String>,
+
+    /// The enterprise crate, which makes the connection.
+    pub enterprise: crate::Enterprise,
+}
+
+/// Hand-written so that the key, and credentials in the URL, are never printed.
+impl std::fmt::Debug for ClientConductor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Self {
+            key,
+            url,
+            enterprise,
+        } = self;
+        f.debug_struct("ClientConductor")
+            .field("key", &crate::identity::redacted(Some(key)))
+            .field(
+                "url",
+                &url.as_deref().map(crate::identity::without_credentials),
+            )
+            .field("enterprise", enterprise)
+            .finish()
+    }
+}
+
+impl ClientConductor {
+    /// DBOS's hosted Conductor, authenticated with `key`.
+    pub fn new(key: impl Into<String>, enterprise: crate::Enterprise) -> Self {
+        Self {
+            key: key.into(),
+            url: None,
+            enterprise,
+        }
+    }
+
+    /// The URL the client dials: the configured one, or the hosted one on `env`'s `DBOS_DOMAIN`.
+    fn dial_url(&self, env: &Environment) -> String {
+        non_blank(self.url.as_deref()).map_or_else(|| default_conductor_url(env), str::to_owned)
     }
 }
 
@@ -261,27 +317,17 @@ impl ClientConfig {
     pub fn new(database_url: impl Into<String>) -> Self {
         Self {
             app_name: None,
-            database_url: Some(database_url.into()),
-            conductor_key: None,
-            conductor_url: None,
-            enterprise: None,
-            max_connections: 5,
-            schema: DEFAULT_SCHEMA.to_owned(),
             serializer: Serializer::default(),
-            use_listen_notify: false,
-            polling_concurrency: crate::PollingConcurrency::Default,
             outcome_poll_interval: None,
-            notification_coalesce: None,
-            idle_transaction_timeout: crate::IdleTransactionTimeout::Default,
+            connection: ClientConnection::Database(ClientDatabase::new(database_url)),
         }
     }
 
     /// [`ClientConfig::new`], taking the database URL from [`SYSTEM_DATABASE_URL_ENV`].
     ///
-    /// A missing or empty variable leaves [`database_url`](Self::database_url) empty rather than
-    /// failing here, so a caller who sets it afterwards is not forced through an error path;
+    /// A missing or empty variable leaves the database's [`url`](ClientDatabase::url) empty rather
+    /// than failing here, so a caller who sets it afterwards is not forced through an error path;
     /// [`Client::connect`] is where an empty URL is reported.
-    ///
     /// **The URL is the only thing it reads, and [`app_name`](Self::app_name) stays `None`.** That
     /// is the deliberate half. An application resolves its whole identity against the environment
     /// at launch — on DBOS Cloud the deployment's `DBOS_APP_NAME` outranks the configuration
@@ -300,96 +346,80 @@ impl ClientConfig {
     /// };
     /// ```
     pub fn from_env() -> Self {
+        Self::new(std::env::var(SYSTEM_DATABASE_URL_ENV).unwrap_or_default())
+    }
+
+    /// A client of the application `app_name`, reaching it through DBOS's hosted Conductor with
+    /// `key`. Set the connection's [`url`](ClientConductor::url) for a self-hosted Conductor.
+    pub fn conductor(
+        key: impl Into<String>,
+        app_name: impl Into<String>,
+        enterprise: crate::Enterprise,
+    ) -> Self {
         Self {
-            database_url: std::env::var(SYSTEM_DATABASE_URL_ENV)
-                .ok()
-                .filter(|url| !url.is_empty()),
-            ..Self::new("")
+            app_name: Some(app_name.into()),
+            serializer: Serializer::default(),
+            outcome_poll_interval: None,
+            connection: ClientConnection::Conductor(ClientConductor::new(key, enterprise)),
         }
     }
 
-    /// Whether this client reaches the application through Conductor. A blank key or URL is unset.
-    pub(crate) fn through_conductor(&self) -> bool {
-        self.key().is_some() || non_blank(self.conductor_url.as_deref()).is_some()
-    }
-
-    /// The Conductor key, unless blank.
-    fn key(&self) -> Option<&str> {
-        non_blank(self.conductor_key.as_deref())
-    }
-
-    /// The Conductor URL a client connected through Conductor dials: the configured one, or the
-    /// hosted one on `env`'s `DBOS_DOMAIN`.
-    fn conductor_url(&self, env: &Environment) -> String {
-        non_blank(self.conductor_url.as_deref())
-            .map_or_else(|| default_conductor_url(env), str::to_owned)
+    /// The key and the application name a client connects through Conductor with. A blank key is
+    /// no key.
+    fn conductor_identity<'a>(
+        &'a self,
+        conductor: &'a ClientConductor,
+    ) -> Result<(&'a str, &'a str)> {
+        match (non_blank(Some(&conductor.key)), self.app_name.as_deref()) {
+            (Some(key), Some(app_name)) => Ok((key, app_name)),
+            _ => Err(Error::Config(
+                "A DBOS client connecting through Conductor requires a conductor_key and an \
+                 app_name."
+                    .to_owned(),
+            )),
+        }
     }
 
     /// Checks what can be checked before anything is connected.
     pub(crate) fn validate(&self) -> Result<()> {
-        if self.through_conductor() {
-            return self.validate_conductor();
+        match &self.connection {
+            ClientConnection::Database(database) => {
+                if database.url.is_empty() {
+                    return Err(Error::Config(format!(
+                        "no database URL: set the database's `url`, or the \
+                         {SYSTEM_DATABASE_URL_ENV} environment variable if the configuration came \
+                         from `ClientConfig::from_env`"
+                    )));
+                }
+                if let Some(app_name) = &self.app_name {
+                    validate_app_name(app_name)?;
+                }
+                if database.schema.is_empty() {
+                    return Err(Error::Config("`schema` cannot be empty".to_owned()));
+                }
+                if database.max_connections == 0 {
+                    return Err(Error::Config("`max_connections` cannot be zero".to_owned()));
+                }
+                self.validate_shared()?;
+                database
+                    .idle_transaction_timeout
+                    .validate()
+                    .map_err(|error| crate::Error::Config(error.to_string()))
+            }
+            ClientConnection::Conductor(conductor) => {
+                let (_, app_name) = self.conductor_identity(conductor)?;
+                validate_app_name(app_name)?;
+                self.validate_shared()
+            }
         }
-        if self.database_url.as_deref().unwrap_or_default().is_empty() {
-            return Err(Error::Config(format!(
-                "no database URL: set `database_url`, or the {SYSTEM_DATABASE_URL_ENV} environment \
-                 variable if the configuration came from `ClientConfig::from_env`"
-            )));
-        }
-        if let Some(app_name) = &self.app_name {
-            validate_app_name(app_name)?;
-        }
-        if self.schema.is_empty() {
-            return Err(Error::Config("`schema` cannot be empty".to_owned()));
-        }
-        if self.max_connections == 0 {
-            return Err(Error::Config("`max_connections` cannot be zero".to_owned()));
-        }
-        self.serializer.validate()?;
-        if self.outcome_poll_interval == Some(Duration::ZERO) {
-            return Err(Error::Config(
-                "`outcome_poll_interval` cannot be zero".to_owned(),
-            ));
-        }
-        self.idle_transaction_timeout
-            .validate()
-            .map_err(|error| crate::Error::Config(error.to_string()))?;
-        Ok(())
     }
 
-    /// Checks a client connected through Conductor, which takes a key and an application name and
-    /// none of the database's settings.
-    fn validate_conductor(&self) -> Result<()> {
-        if self.database_url.is_some() {
-            return Err(Error::Config(
-                "A DBOS client takes either a conductor_key or a system database, not both."
-                    .to_owned(),
-            ));
-        }
-        if self.key().is_none() || self.app_name.is_none() {
-            return Err(Error::Config(
-                "A DBOS client connecting through Conductor requires a conductor_key and an \
-                 app_name."
-                    .to_owned(),
-            ));
-        }
-        if self.use_listen_notify {
-            return Err(Error::Config(
-                "use_listen_notify is not supported with a conductor_key.".to_owned(),
-            ));
-        }
-        if let Some(app_name) = &self.app_name {
-            validate_app_name(app_name)?;
-        }
+    /// Checks the settings both connections take.
+    fn validate_shared(&self) -> Result<()> {
         self.serializer.validate()?;
         if self.outcome_poll_interval == Some(Duration::ZERO) {
             return Err(Error::Config(
                 "`outcome_poll_interval` cannot be zero".to_owned(),
-            ));
-        }
-        if self.enterprise.is_none() {
-            return Err(crate::enterprise::missing_crate(
-                "connecting a client to DBOS Conductor",
             ));
         }
         Ok(())
@@ -473,17 +503,20 @@ impl Client {
     /// rewrite the schema it is inspecting is a tool that can break the application it was pointed
     /// at.
     ///
-    /// **With a [`conductor_key`](ClientConfig::conductor_key)** it connects to DBOS Conductor
-    /// instead, and waits up to ten seconds for the connection: a key Conductor refuses fails at
-    /// once, with Conductor's message and code.
+    /// **With a [`ClientConnection::Conductor`]** it connects to DBOS Conductor instead, and
+    /// waits up to ten seconds for the connection: a key Conductor refuses fails at once, with
+    /// Conductor's message and code.
     pub async fn connect(config: ClientConfig) -> Result<Self> {
-        if config.through_conductor() {
-            let remote = connect_conductor(&config, &Environment::read()).await?;
-            return Ok(Self(Transport::Conductor(Arc::new(remote))));
-        }
-        Ok(Self(Transport::Database(Arc::new(
-            DbConnection::for_client(&config).await?,
-        ))))
+        let transport = match &config.connection {
+            ClientConnection::Database(database) => {
+                Transport::Database(Arc::new(DbConnection::for_client(&config, database).await?))
+            }
+            ClientConnection::Conductor(conductor) => {
+                let remote = connect_conductor(&config, conductor, &Environment::read()).await?;
+                Transport::Conductor(Arc::new(remote))
+            }
+        };
+        Ok(Self(transport))
     }
 
     /// Closes the connection.
@@ -712,23 +745,20 @@ impl Client {
 }
 
 /// Connects to Conductor as `config` says, and waits for the connection.
-async fn connect_conductor(config: &ClientConfig, env: &Environment) -> Result<Remote> {
+async fn connect_conductor(
+    config: &ClientConfig,
+    through: &ClientConductor,
+    env: &Environment,
+) -> Result<Remote> {
     config.validate()?;
-    let (Some(key), Some(app_name), Some(enterprise)) =
-        (config.key(), &config.app_name, &config.enterprise)
-    else {
-        return Err(Error::Config(
-            "a client connected through Conductor needs a key, an application name and the \
-             enterprise crate"
-                .to_owned(),
-        ));
-    };
-    let conductor = enterprise
+    let (key, app_name) = config.conductor_identity(through)?;
+    let conductor = through
+        .enterprise
         .provider()
         .conductor_client(ConductorClientOptions {
-            url: config.conductor_url(env),
+            url: through.dial_url(env),
             key: key.to_owned(),
-            app_name: app_name.clone(),
+            app_name: app_name.to_owned(),
         })?;
     if let Err(error) = conductor.check_connection().await {
         conductor.stop().await;
@@ -738,7 +768,7 @@ async fn connect_conductor(config: &ClientConfig, env: &Environment) -> Result<R
     Ok(Remote::new(
         conductor,
         config.serializer.clone(),
-        app_name.clone(),
+        app_name.to_owned(),
         config.outcome_poll_interval(),
     ))
 }
@@ -746,6 +776,17 @@ async fn connect_conductor(config: &ClientConfig, env: &Environment) -> Result<R
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A nameless client of the database at `url` that listens for notifications.
+    fn listening(url: impl Into<String>) -> ClientConfig {
+        ClientConfig {
+            connection: ClientConnection::Database(ClientDatabase {
+                use_listen_notify: true,
+                ..ClientDatabase::new(url)
+            }),
+            ..ClientConfig::new("")
+        }
+    }
 
     #[test]
     fn debug_masks_the_database_password() {
@@ -767,9 +808,12 @@ mod tests {
             config.app_name, None,
             "a name is a claim, and a bare constructor should not make one"
         );
-        assert_eq!(config.schema, DEFAULT_SCHEMA);
+        let ClientConnection::Database(database) = &config.connection else {
+            panic!("a bare configuration reaches the database: {config:?}");
+        };
+        assert_eq!(database.schema, DEFAULT_SCHEMA);
         assert!(
-            !config.use_listen_notify,
+            !database.use_listen_notify,
             "a client polls unless told the application pushes notifications"
         );
         assert_eq!(config.outcome_poll_interval(), Duration::from_secs(1));
@@ -784,12 +828,9 @@ mod tests {
         let default = Client::connect(ClientConfig::new(db.url()))
             .await
             .expect("connect failed");
-        let opted_in = Client::connect(ClientConfig {
-            use_listen_notify: true,
-            ..ClientConfig::new(db.url())
-        })
-        .await
-        .expect("connect failed");
+        let opted_in = Client::connect(listening(db.url()))
+            .await
+            .expect("connect failed");
 
         let started = (
             default.db_connection().sysdb().is_pushing(),
@@ -837,12 +878,9 @@ mod tests {
             .unwrap();
         dbos.launch().await.expect("launch failed");
 
-        let client = Client::connect(ClientConfig {
-            use_listen_notify: true,
-            ..ClientConfig::new(db.url())
-        })
-        .await
-        .expect("connect failed");
+        let client = Client::connect(listening(db.url()))
+            .await
+            .expect("connect failed");
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
         while !client.db_connection().sysdb().is_delivering()
             && std::time::Instant::now() < deadline
@@ -904,21 +942,52 @@ mod tests {
         assert!(err.to_string().contains(SYSTEM_DATABASE_URL_ENV), "{err}");
     }
 
-    /// A client of an application through Conductor, with everything it needs but the crate.
-    fn through_conductor() -> ClientConfig {
-        ClientConfig {
-            app_name: Some("my-app".to_owned()),
-            database_url: None,
-            conductor_key: Some("s3cret-key".to_owned()),
-            ..ClientConfig::new("")
+    /// An enterprise crate that is never asked for anything.
+    struct Unused;
+
+    impl crate::enterprise::EnterpriseProvider for Unused {
+        fn conductor(
+            &self,
+            _: crate::enterprise::EnterpriseEngine,
+            _: crate::enterprise::ConductorOptions,
+        ) -> Result<Box<dyn crate::enterprise::ConductorConnection>> {
+            Err(Error::Config("not asked for in these tests".to_owned()))
         }
+    }
+
+    /// A client of `my-app` through the hosted Conductor.
+    fn through_conductor() -> ClientConfig {
+        ClientConfig::conductor("s3cret-key", "my-app", crate::Enterprise::new(Unused))
+    }
+
+    /// `config`'s connection through Conductor, with `change` applied.
+    fn with_conductor(
+        config: ClientConfig,
+        change: impl FnOnce(&mut ClientConductor),
+    ) -> ClientConfig {
+        let ClientConnection::Conductor(mut conductor) = config.connection else {
+            panic!("not a client through Conductor: {config:?}");
+        };
+        change(&mut conductor);
+        ClientConfig {
+            connection: ClientConnection::Conductor(conductor),
+            ..config
+        }
+    }
+
+    /// The URL `config` dials Conductor at.
+    fn dialed(config: &ClientConfig, env: &Environment) -> String {
+        let ClientConnection::Conductor(conductor) = &config.connection else {
+            panic!("not a client through Conductor: {config:?}");
+        };
+        conductor.dial_url(env)
     }
 
     #[test]
     fn a_key_alone_reaches_the_hosted_conductor_on_dbos_domain_and_an_explicit_url_wins() {
         let config = through_conductor();
         assert_eq!(
-            config.conductor_url(&Environment::default()),
+            dialed(&config, &Environment::default()),
             "wss://cloud.dbos.dev/conductor/v1alpha1"
         );
         let staging = Environment {
@@ -926,38 +995,36 @@ mod tests {
             ..Environment::default()
         };
         assert_eq!(
-            config.conductor_url(&staging),
+            dialed(&config, &staging),
             "wss://staging.dbos.dev/conductor/v1alpha1"
         );
-        let explicit = ClientConfig {
-            conductor_url: Some("ws://localhost:8090/conductor/v1alpha1".to_owned()),
-            ..through_conductor()
-        };
+        let explicit = with_conductor(through_conductor(), |conductor| {
+            conductor.url = Some("ws://localhost:8090/conductor/v1alpha1".to_owned());
+        });
         assert_eq!(
-            explicit.conductor_url(&staging),
+            dialed(&explicit, &staging),
             "ws://localhost:8090/conductor/v1alpha1"
+        );
+        let blank_url = with_conductor(through_conductor(), |conductor| {
+            conductor.url = Some("  ".to_owned());
+        });
+        assert_eq!(
+            dialed(&blank_url, &Environment::default()),
+            "wss://cloud.dbos.dev/conductor/v1alpha1"
         );
     }
 
     #[test]
-    fn a_conductor_client_is_refused_each_setting_it_cannot_take() {
+    fn a_conductor_client_needs_a_key_and_a_valid_application_name() {
+        through_conductor().validate().unwrap();
         let refused = |config: ClientConfig| config.validate().unwrap_err().to_string();
-        let with_database = ClientConfig {
-            database_url: Some("postgres://localhost/app".to_owned()),
-            ..through_conductor()
-        };
+        let blank_key = with_conductor(through_conductor(), |conductor| {
+            conductor.key = " ".to_owned();
+            conductor.url = Some("ws://localhost:8090".to_owned());
+        });
         assert!(
-            refused(with_database).contains("either a conductor_key or a system database"),
-            "a key with a database"
-        );
-        let url_without_key = ClientConfig {
-            conductor_key: None,
-            conductor_url: Some("ws://localhost:8090".to_owned()),
-            ..through_conductor()
-        };
-        assert!(
-            refused(url_without_key).contains("requires a conductor_key and an app_name"),
-            "a URL without a key"
+            refused(blank_key).contains("requires a conductor_key and an app_name"),
+            "a blank key"
         );
         let nameless = ClientConfig {
             app_name: None,
@@ -967,62 +1034,27 @@ mod tests {
             refused(nameless).contains("requires a conductor_key and an app_name"),
             "a key without an application name"
         );
-        let notified = ClientConfig {
-            use_listen_notify: true,
+        let misnamed = ClientConfig {
+            app_name: Some("My App".to_owned()),
+            ..through_conductor()
+        };
+        assert!(refused(misnamed).contains("app_name"), "a bad name");
+        let no_interval = ClientConfig {
+            outcome_poll_interval: Some(Duration::ZERO),
             ..through_conductor()
         };
         assert!(
-            refused(notified).contains("use_listen_notify is not supported with a conductor_key"),
-            "listen/notify with a key"
-        );
-        let missing = refused(through_conductor());
-        assert!(missing.contains("dbos-enterprise"), "{missing}");
-    }
-
-    #[test]
-    fn a_blank_key_or_url_is_unset() {
-        let blank = ClientConfig {
-            database_url: Some("postgres://localhost/app".to_owned()),
-            conductor_key: Some(String::new()),
-            conductor_url: Some("  ".to_owned()),
-            ..ClientConfig::new("")
-        };
-        assert!(!blank.through_conductor());
-        blank.validate().unwrap();
-        let without_database = ClientConfig {
-            database_url: None,
-            ..blank
-        };
-        let refused = without_database.validate().unwrap_err().to_string();
-        assert!(refused.contains("no database URL"), "{refused}");
-        let blank_key = ClientConfig {
-            conductor_key: Some(" ".to_owned()),
-            conductor_url: Some("ws://localhost:8090".to_owned()),
-            ..through_conductor()
-        };
-        let refused = blank_key.validate().unwrap_err().to_string();
-        assert!(
-            refused.contains("requires a conductor_key and an app_name"),
-            "{refused}"
-        );
-        let blank_url = ClientConfig {
-            conductor_url: Some(String::new()),
-            ..through_conductor()
-        };
-        assert_eq!(
-            blank_url.conductor_url(&Environment::default()),
-            "wss://cloud.dbos.dev/conductor/v1alpha1"
+            refused(no_interval).contains("outcome_poll_interval"),
+            "a zero interval"
         );
     }
 
     #[test]
     fn debug_prints_neither_the_key_nor_the_url_s_credentials() {
-        let config = ClientConfig {
-            conductor_url: Some(
-                "wss://user:pa55word@conductor.example/conductor/v1alpha1".to_owned(),
-            ),
-            ..through_conductor()
-        };
+        let config = with_conductor(through_conductor(), |conductor| {
+            conductor.url =
+                Some("wss://user:pa55word@conductor.example/conductor/v1alpha1".to_owned());
+        });
         let printed = format!("{config:?}");
         assert!(!printed.contains("s3cret-key"), "{printed}");
         assert!(!printed.contains("pa55word"), "{printed}");

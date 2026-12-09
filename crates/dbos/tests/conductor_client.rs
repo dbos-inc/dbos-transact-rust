@@ -15,11 +15,12 @@ use dbos::sysdb::types::{
     WorkflowStatus,
 };
 use dbos::{
-    Children, Client, ClientConfig, Config, DBOS, DebouncerClient, DuplicationPolicy, EngineOnly,
-    EnqueueOptions, Enterprise, Error, Fork, ForkOptions, Forks, ListWorkflowStepsOptions,
-    PortableWorkflowArgs, QueueChange, QueueConflict, QueueOptions, ReadStreamOptions,
-    ResumeOptions, RewindOptions, RunOptions, ScheduleChange, ScheduleSpec, SendMessage,
-    SendOptions, Timeout, WorkflowDelay, WorkflowHandle, WorkflowIdReusePolicy,
+    Children, Client, ClientConductor, ClientConfig, ClientConnection, Config, DBOS,
+    DebouncerClient, DuplicationPolicy, EngineOnly, EnqueueOptions, Enterprise, Error, Fork,
+    ForkOptions, Forks, ListWorkflowStepsOptions, PortableWorkflowArgs, QueueChange, QueueConflict,
+    QueueOptions, ReadStreamOptions, ResumeOptions, RewindOptions, RunOptions, ScheduleChange,
+    ScheduleSpec, SendMessage, SendOptions, Timeout, WorkflowDelay, WorkflowHandle,
+    WorkflowIdReusePolicy,
 };
 use dbos_test_support::{TestDatabase, test_database};
 use serde_json::{Value, json};
@@ -271,17 +272,27 @@ impl EnterpriseProvider for Provider {
 }
 
 fn conductor_config(script: &Arc<Script>) -> ClientConfig {
+    let provider = Provider {
+        script: Arc::clone(script),
+        options: Arc::default(),
+    };
+    conductor_config_of(
+        provider,
+        "test-key",
+        "ws://conductor.test/conductor/v1alpha1",
+    )
+}
+
+/// A client of [`APP`] through the Conductor at `url`, with `key`, served by `provider`.
+fn conductor_config_of(provider: Provider, key: &str, url: &str) -> ClientConfig {
+    let enterprise = Enterprise::new(provider);
     ClientConfig {
-        app_name: Some(APP.to_owned()),
-        database_url: None,
-        conductor_key: Some("test-key".to_owned()),
-        conductor_url: Some("ws://conductor.test/conductor/v1alpha1".to_owned()),
-        enterprise: Some(Enterprise::new(Provider {
-            script: Arc::clone(script),
-            options: Arc::default(),
-        })),
+        connection: ClientConnection::Conductor(ClientConductor {
+            url: Some(url.to_owned()),
+            ..ClientConductor::new(key, enterprise.clone())
+        }),
         outcome_poll_interval: Some(Duration::from_millis(20)),
-        ..ClientConfig::new("")
+        ..ClientConfig::conductor(key, APP, enterprise)
     }
 }
 
@@ -354,15 +365,15 @@ fn refused_as(result: dbos::Result<impl std::fmt::Debug>) -> String {
 async fn connect_hands_the_crate_the_trimmed_key_url_and_application_and_close_stops_it() {
     let script = Arc::new(Script::default());
     let options = Arc::new(Mutex::new(None));
-    let client = Client::connect(ClientConfig {
-        conductor_key: Some(" \ttest-key \n".to_owned()),
-        conductor_url: Some(" ws://conductor.test/conductor/v1alpha1\n".to_owned()),
-        enterprise: Some(Enterprise::new(Provider {
-            script: Arc::clone(&script),
-            options: Arc::clone(&options),
-        })),
-        ..conductor_config(&script)
-    })
+    let provider = Provider {
+        script: Arc::clone(&script),
+        options: Arc::clone(&options),
+    };
+    let client = Client::connect(conductor_config_of(
+        provider,
+        " \ttest-key \n",
+        " ws://conductor.test/conductor/v1alpha1\n",
+    ))
     .await
     .unwrap();
     let given = options.lock().unwrap().clone().expect("never built");

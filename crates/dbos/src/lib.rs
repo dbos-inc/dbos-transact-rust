@@ -363,7 +363,7 @@ pub use alert::Alert;
 #[cfg(feature = "engine")]
 pub use checkpoint::PendingStep;
 #[cfg(feature = "engine")]
-pub use client::{Client, ClientConfig};
+pub use client::{Client, ClientConductor, ClientConfig, ClientConnection, ClientDatabase};
 #[cfg(feature = "engine")]
 pub use config::{Config, SYSTEM_DATABASE_URL_ENV};
 #[cfg(feature = "engine")]

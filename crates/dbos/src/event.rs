@@ -262,7 +262,7 @@ impl crate::Client {
     /// an error, and `Duration::ZERO` makes this a poll: look once, do not wait.
     ///
     /// The wait looks again every second, unless the client was connected with
-    /// [`ClientConfig::use_listen_notify`](crate::ClientConfig::use_listen_notify) turned on. Then
+    /// [`ClientDatabase::use_listen_notify`](crate::ClientDatabase::use_listen_notify) turned on. Then
     /// it is woken by the application's notification, and looks again only once a minute, so
     /// against executors that don't push notifications each wait can take up to a minute. On
     /// CockroachDB it looks every second whatever the setting.
