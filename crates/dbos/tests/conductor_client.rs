@@ -1318,6 +1318,57 @@ async fn an_enqueue_from_a_workflow_names_its_parent_and_a_replay_sends_nothing(
 }
 
 #[tokio::test]
+async fn a_send_from_a_workflow_carries_a_key_named_after_its_step() {
+    bounded(async {
+        let db = test_database().await;
+        let (client, script) = connected().await;
+        let app = "conductor-send-key";
+        let dbos = DBOS::new(config(app, &db));
+        let sender = dbos
+            .register_workflow("cc-sender", {
+                let client = client.clone();
+                move |()| {
+                    let client = client.clone();
+                    async move {
+                        client.send("w1", &1).await?;
+                        client
+                            .send_bulk(&[
+                                SendMessage::new("w2", &2),
+                                SendMessage {
+                                    idempotency_key: Some("mine"),
+                                    ..SendMessage::new("w3", &3)
+                                },
+                            ])
+                            .await?;
+                        Ok::<_, Error>(())
+                    }
+                }
+            })
+            .unwrap();
+        dbos.launch().await.expect("launch failed");
+
+        let parent = "cc-sender-1";
+        sender.run_with((), run(parent)).await.unwrap();
+        let keys: Vec<Value> = script
+            .calls()
+            .iter()
+            .flat_map(|call| call["send"].as_array().unwrap().clone())
+            .map(|message| message["idempotency_key"].clone())
+            .collect();
+        assert_eq!(
+            keys,
+            [
+                json!(format!("{app}:{parent}::0::0")),
+                json!(format!("{app}:{parent}::1::0")),
+                json!("mine"),
+            ]
+        );
+        dbos.shutdown().await;
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn a_result_awaited_in_a_workflow_body_is_its_step_and_a_replay_polls_nothing() {
     bounded(async {
         let db = test_database().await;

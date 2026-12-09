@@ -71,7 +71,7 @@ use serde::de::DeserializeOwned;
 use crate::DBOS;
 use crate::checkpoint::{Built, PendingStep, StepPlacement, StepWriter};
 use crate::client::Transport;
-use crate::client_step::{AsValue, client_step, names as client_names};
+use crate::client_step::{AsValue, names as client_names, placed_client_step};
 use crate::context::Ctx;
 use crate::db_connection::DbConnection;
 use crate::error::{DurableError, Error, Result};
@@ -657,9 +657,9 @@ impl crate::Client {
     ///
     /// **From a workflow body the send is a step of that workflow**, recorded as
     /// `DBOSClient.send`, so a replay does not send again. The send and its record are two commits,
-    /// so a workflow recovered between them sends again: [`SendMessage::idempotency_key`] is what
-    /// makes that second send deliver nothing, as it does for a retried request outside a
-    /// workflow. Inside a step, and outside a workflow, the send is plain.
+    /// so a workflow recovered between them sends again: a message with no
+    /// [`SendMessage::idempotency_key`] is given one named after the step, so that second send
+    /// delivers nothing. Inside a step, and outside a workflow, the send is plain.
     pub fn send<'a, T: Serialize>(&self, destination_id: &str, message: &T) -> PendingStep<'a, ()> {
         self.send_with(
             SendMessage::new(destination_id, message),
@@ -680,9 +680,14 @@ impl crate::Client {
         let encoding =
             PayloadEncoding::resolve(options.serialization, self.serializer().encoding());
         let transport = self.transport().clone();
-        client_step(
+        let built = encode_one(&message, encoding).map(|mut encoded| {
+            let placement = StepPlacement::here();
+            key_by_step(std::slice::from_mut(&mut encoded), &placement);
+            (encoded, placement)
+        });
+        placed_client_step(
             client_names::SEND,
-            encode_one(&message, encoding),
+            built,
             move |encoded| async move {
                 match transport {
                     Transport::Database(db_conn) => {
@@ -739,10 +744,14 @@ impl crate::Client {
         let encoding =
             PayloadEncoding::resolve(options.serialization, self.serializer().encoding());
         let transport = self.transport().clone();
-        let encoded = encode_all(messages, &encoding);
-        client_step(
+        let built = encode_all(messages, &encoding).map(|mut encoded| {
+            let placement = StepPlacement::here();
+            key_by_step(&mut encoded, &placement);
+            (encoded, placement)
+        });
+        placed_client_step(
             client_names::SEND_BULK,
-            encoded,
+            built,
             move |encoded| async move {
                 let db_conn = match transport {
                     Transport::Database(db_conn) => db_conn,
@@ -761,6 +770,21 @@ impl crate::Client {
             },
             AsValue,
         )
+    }
+}
+
+/// Gives each keyless message of a client send from a workflow body a key named after the send's
+/// step, so a step that runs again sends under the same keys.
+fn key_by_step(messages: &mut [EncodedSendMessage], placement: &StepPlacement) {
+    let StepPlacement::Recorded { ctx, step_id } = placement else {
+        return;
+    };
+    let app_name = ctx.executor().app_name();
+    let workflow_id = ctx.workflow_id();
+    for (index, message) in messages.iter_mut().enumerate() {
+        if message.idempotency_key.is_none() {
+            message.idempotency_key = Some(format!("{app_name}:{workflow_id}::{step_id}::{index}"));
+        }
     }
 }
 
@@ -828,10 +852,11 @@ pub struct SendMessage<'a, T> {
     /// It becomes the row's identity, so a second send under the same key is discarded by the
     /// database rather than delivered twice.
     ///
-    /// **Chiefly for a sender with no step to protect it** — a [`Client`](crate::Client), or a
-    /// [`send_with`] from inside a step, both of which may run twice with nothing recording that
-    /// they did. A workflow body rarely needs one: its send is a checkpointed step, which already
-    /// makes it exactly-once.
+    /// **Chiefly for a sender with no step to protect it** — a [`Client`](crate::Client) outside a
+    /// workflow body, or a [`send_with`] from inside a step, both of which may run twice with
+    /// nothing recording that they did. A workflow body rarely needs one: its send is a
+    /// checkpointed step, which already makes it exactly-once, and a client's send there is given
+    /// a key named after its step.
     ///
     /// **Per message rather than per call, and that is why it lives here and not on
     /// [`SendOptions`].** The key *is* the row's primary key, so a batch whose messages shared one
