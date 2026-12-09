@@ -46,7 +46,10 @@
 //! [`send`](Client::send) without a
 //! [`SendMessage::idempotency_key`](crate::SendMessage::idempotency_key) delivers twice, and a
 //! [`fork`](Client::fork) without a [`Fork::forked_id`](crate::Fork::forked_id) forks twice: give
-//! them one when a duplicate matters.
+//! them one when a duplicate matters. A second [`create_schedule`](Client::create_schedule) fails
+//! with [`AlreadyRegistered`](crate::sysdb::Error::AlreadyRegistered), which is recorded as the
+//! step's answer: use [`apply_schedules`](Client::apply_schedules), which creates or replaces,
+//! when a duplicate matters.
 //!
 //! What this module holds is the part that is a client's alone: connecting without an executor.
 //! The surfaces a client shares with an application live with their types — enqueueing a workflow
