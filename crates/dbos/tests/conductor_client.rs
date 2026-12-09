@@ -897,6 +897,35 @@ async fn a_fork_sends_the_id_it_will_run_under() {
 }
 
 #[tokio::test]
+async fn an_enqueue_s_handle_reports_a_workflow_no_longer_listed_and_a_retrieved_one_waits() {
+    bounded(async {
+        let (client, script) = connected().await;
+        // Nothing is listed: the workflow was deleted after its enqueue.
+        let enqueued: WorkflowHandle<String> = client.enqueue("w", "q", ("a", 1)).await.unwrap();
+        let enqueued_id = enqueued.workflow_id().to_owned();
+        let error = enqueued.result().await.unwrap_err();
+        assert!(
+            matches!(&error, Error::WorkflowNotFound { workflow_id } if *workflow_id == enqueued_id),
+            "{error:?}"
+        );
+
+        // An id taken on faith may name a workflow not enqueued yet, so its handle waits.
+        let succeeded = WorkflowRecord {
+            output: Some(serde_json::to_string("done").unwrap()),
+            ..row("later", WorkflowStatus::Success)
+        };
+        script
+            .listings
+            .lock()
+            .unwrap()
+            .extend([vec![], vec![succeeded]]);
+        let retrieved: WorkflowHandle<String> = client.retrieve_workflow("later");
+        assert_eq!(retrieved.result().await.unwrap(), "done");
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn an_enqueue_sends_its_encoded_input_under_an_id_chosen_before_sending() {
     let (client, script) = connected().await;
     let enqueued: WorkflowHandle<String> = client.enqueue("w", "q", ("a", 1)).await.unwrap();

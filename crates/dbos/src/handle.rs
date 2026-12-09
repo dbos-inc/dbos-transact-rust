@@ -107,12 +107,20 @@ impl<R, E> WorkflowHandle<R, E> {
 
     /// A client's handle over an id it was given or recorded, polling through its transport.
     pub(crate) fn retrieved(transport: Transport, workflow_id: String) -> Self {
+        Self::polling_through(transport, workflow_id, false)
+    }
+
+    /// A client's handle polling through its transport, with [`polling`](Self::polling)'s
+    /// `fail_if_missing`.
+    pub(crate) fn polling_through(
+        transport: Transport,
+        workflow_id: String,
+        fail_if_missing: bool,
+    ) -> Self {
         Self {
             transport,
             workflow_id,
-            provenance: Provenance::Polling {
-                fail_if_missing: false,
-            },
+            provenance: Provenance::Polling { fail_if_missing },
             types: PhantomData,
         }
     }
@@ -308,7 +316,11 @@ where
                 Transport::Database(db_conn) => {
                     db_conn.adopt(&self.workflow_id, fail_if_missing).await
                 }
-                Transport::Conductor(remote) => remote.await_result(&self.workflow_id).await,
+                Transport::Conductor(remote) => {
+                    remote
+                        .await_result(&self.workflow_id, fail_if_missing)
+                        .await
+                }
             },
         };
         // A child's task hands back an answer that is not its outcome when it read its own row

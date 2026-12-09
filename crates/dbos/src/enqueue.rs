@@ -396,7 +396,7 @@ impl Client {
             else {
                 let enqueue = client_enqueue(&workflow, &input.input, &input.encoding, options);
                 let workflow_id = insert_on(&client, enqueue).await?;
-                return Ok(handle_on(client, workflow_id, true));
+                return Ok(WorkflowHandle::polling_through(client, workflow_id, true));
             };
             if let Some(recorded) = placement.check(db_conn, name).await? {
                 if let Some(error) = recorded.error {
@@ -409,7 +409,7 @@ impl Client {
                         ctx.workflow_id()
                     )))
                 })?;
-                return Ok(handle_on(client, child, false));
+                return Ok(WorkflowHandle::polling_through(client, child, false));
             }
             let app_name = ctx.executor().app_name();
             let parent_id = ctx.workflow_id();
@@ -447,7 +447,7 @@ impl Client {
                 )
                 .await
                 .map_err(Error::from_sysdb)?;
-            Ok(handle_on(client, child, true))
+            Ok(WorkflowHandle::polling_through(client, child, true))
         })
     }
 }
@@ -472,21 +472,6 @@ pub(crate) async fn enqueue_encoded<R, E>(
         workflow_id,
         true,
     ))
-}
-
-/// A client's handle over a workflow it enqueued, polling through `transport`. `fail_if_missing`
-/// holds for a database client, whose enqueue committed the row.
-fn handle_on<R, E>(
-    transport: Transport,
-    workflow_id: String,
-    fail_if_missing: bool,
-) -> WorkflowHandle<R, E> {
-    match transport {
-        Transport::Database(db_conn) => {
-            WorkflowHandle::polling(db_conn, workflow_id, fail_if_missing)
-        }
-        transport => WorkflowHandle::retrieved(transport, workflow_id),
-    }
 }
 
 /// Enqueues through `transport`: the insert for a database client, Conductor's request otherwise.

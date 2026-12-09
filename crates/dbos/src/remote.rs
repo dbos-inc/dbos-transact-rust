@@ -172,20 +172,30 @@ impl Remote {
         Ok(self.list_workflows(&filter).await?.into_iter().next())
     }
 
-    /// Polls until the workflow has an outcome, and returns it as its row holds it.
+    /// Polls until the workflow has an outcome, and returns it as its row holds it. With
+    /// `fail_if_missing`, a workflow no longer listed is [`Error::WorkflowNotFound`].
     pub(crate) async fn await_result(
         &self,
         workflow_id: &str,
+        fail_if_missing: bool,
     ) -> std::result::Result<EncodedOutput, Failure> {
         loop {
             let listed = self
                 .workflow(workflow_id, true)
                 .await
                 .map_err(Failure::Control)?;
-            if let Some(workflow) = listed
-                && let Some(outcome) = self.outcome(workflow)
-            {
-                return outcome;
+            match listed {
+                Some(workflow) => {
+                    if let Some(outcome) = self.outcome(workflow) {
+                        return outcome;
+                    }
+                }
+                None if fail_if_missing => {
+                    return Err(Failure::Control(Error::WorkflowNotFound {
+                        workflow_id: workflow_id.to_owned(),
+                    }));
+                }
+                None => {}
             }
             crate::rt::sleep(self.poll_interval).await;
         }
