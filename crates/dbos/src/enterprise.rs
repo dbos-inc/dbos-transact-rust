@@ -74,12 +74,18 @@ impl std::fmt::Debug for Enterprise {
 pub trait EnterpriseProvider: Send + Sync + 'static {
     /// Builds the Conductor client without connecting or spawning, which is
     /// [`ConductorConnection::start`]'s job. Called during launch, after the system database is
-    /// migrated. An error fails the launch.
+    /// migrated, if Conductor is configured. An error fails the launch. The default has no
+    /// connection, and refuses.
     fn conductor(
         &self,
         engine: EnterpriseEngine,
         options: ConductorOptions,
-    ) -> Result<Box<dyn ConductorConnection>>;
+    ) -> Result<Box<dyn ConductorConnection>> {
+        let _ = (engine, options);
+        Err(Error::Config(format!(
+            "this {ENTERPRISE_CRATE} crate has no Conductor connection"
+        )))
+    }
 
     /// Builds the connection a [`Client`](crate::Client) created with a Conductor key makes its
     /// requests on, without waiting for it to open. The default has none.
@@ -565,15 +571,7 @@ mod tests {
 
     struct Nothing;
 
-    impl EnterpriseProvider for Nothing {
-        fn conductor(
-            &self,
-            _: EnterpriseEngine,
-            _: ConductorOptions,
-        ) -> Result<Box<dyn ConductorConnection>> {
-            Err(crate::Error::Config("no Conductor here".to_owned()))
-        }
-    }
+    impl EnterpriseProvider for Nothing {}
 
     /// The access reads the system database handle's own answer, and an answer it learns first
     /// is the handle's too.

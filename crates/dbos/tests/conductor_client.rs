@@ -7,8 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use dbos::__enterprise::{
-    ConductorClient, ConductorClientOptions, ConductorConnection, ConductorOptions, EncodedEnqueue,
-    EnterpriseEngine, EnterpriseProvider, async_trait,
+    ConductorClient, ConductorClientOptions, EncodedEnqueue, EnterpriseProvider, async_trait,
 };
 use dbos::sysdb::types::{
     EncodedValue, Message, ScheduleFilter, StepRecord, Timestamp, WorkflowFilter, WorkflowRecord,
@@ -254,14 +253,6 @@ struct Provider {
 }
 
 impl EnterpriseProvider for Provider {
-    fn conductor(
-        &self,
-        _: EnterpriseEngine,
-        _: ConductorOptions,
-    ) -> dbos::Result<Box<dyn ConductorConnection>> {
-        Err(Error::Config("no executor connection here".to_owned()))
-    }
-
     fn conductor_client(
         &self,
         options: ConductorClientOptions,

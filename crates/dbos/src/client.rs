@@ -945,15 +945,7 @@ mod tests {
     /// An enterprise crate that is never asked for anything.
     struct Unused;
 
-    impl crate::enterprise::EnterpriseProvider for Unused {
-        fn conductor(
-            &self,
-            _: crate::enterprise::EnterpriseEngine,
-            _: crate::enterprise::ConductorOptions,
-        ) -> Result<Box<dyn crate::enterprise::ConductorConnection>> {
-            Err(Error::Config("not asked for in these tests".to_owned()))
-        }
-    }
+    impl crate::enterprise::EnterpriseProvider for Unused {}
 
     /// A client of `my-app` through the hosted Conductor.
     fn through_conductor() -> ClientConfig {
