@@ -1757,14 +1757,24 @@ impl PostgresSystemDatabase {
         // fork of an old workflow still gets its arguments, and lands them where readers now look.
         //
         // An upsert for the reason `init_workflow`'s is: a `workflow_input` row can outlive its
-        // status row, and a fork named with a reused id must not inherit what it left.
+        // status row, and a fork named with a reused id must not inherit what it left. That
+        // includes the leftover's `retention_timestamp`, which can predate the fork's
+        // `created_at`, and a payload stamped before its workflow was created is one the retention
+        // sweep deletes while the workflow is live.
+        //
+        // The stamp is the fork's own `created_at`, read from the row inserted above, rather than
+        // the column default. Both defaults read the same `now()`, but `created_at`'s converts it
+        // through `numeric` and `retention_timestamp`'s does not, and on CockroachDB, where the
+        // epoch is a float, the two can round a millisecond apart, either one the earlier.
         sqlx::query(AssertSqlSafe(format!(
-            "INSERT INTO {input_table} (workflow_uuid, inputs) \
-             SELECT m.fork_id, COALESCE(i.inputs, w.inputs) \
+            "INSERT INTO {input_table} (workflow_uuid, inputs, retention_timestamp) \
+             SELECT m.fork_id, COALESCE(i.inputs, w.inputs), f.created_at \
              FROM unnest($1::text[], $2::text[]) AS m(original_id, fork_id) \
              JOIN {workflow_table} w ON w.workflow_uuid = m.original_id \
+             JOIN {workflow_table} f ON f.workflow_uuid = m.fork_id \
              LEFT JOIN {input_table} i ON i.workflow_uuid = m.original_id \
-             ON CONFLICT (workflow_uuid) DO UPDATE SET inputs = EXCLUDED.inputs"
+             ON CONFLICT (workflow_uuid) DO UPDATE SET inputs = EXCLUDED.inputs, \
+               retention_timestamp = EXCLUDED.retention_timestamp"
         )))
         .bind(original_ids)
         .bind(forked_ids)
@@ -4295,11 +4305,16 @@ impl PostgresSystemDatabase {
             //
             // An upsert for a `workflow_input` row whose status row is gone, deleted by a writer
             // that relied on the cascade migration 112 removed, or outlived by the retention
-            // sweep, which would otherwise hand this fresh workflow a stale input.
+            // sweep, which would otherwise hand this fresh workflow a stale input. The stamp is
+            // replaced with the input: the leftover's `retention_timestamp` can predate this
+            // workflow's `created_at`, and the retention sweep deletes a payload stamped before
+            // its workflow was created while that workflow is live. `EXCLUDED` carries the column
+            // default, read from `now()` in this transaction, the reading `created_at` took above.
             if should_execute && inserted {
                 sqlx::query(AssertSqlSafe(format!(
                     "INSERT INTO {input_table} (workflow_uuid, inputs) VALUES ($1, $2) \
-                     ON CONFLICT (workflow_uuid) DO UPDATE SET inputs = EXCLUDED.inputs"
+                     ON CONFLICT (workflow_uuid) DO UPDATE SET inputs = EXCLUDED.inputs, \
+                       retention_timestamp = EXCLUDED.retention_timestamp"
                 )))
                 .bind(workflow.workflow_id)
                 .bind(workflow.input)
@@ -4984,11 +4999,19 @@ impl SystemDatabase for PostgresSystemDatabase {
 
             // The payload, in its own table and the same transaction, and only behind a status
             // change that landed: an outcome that was refused leaves no orphan row behind. An
-            // upsert because a resumed or rewound workflow finishes more than once.
+            // upsert because a resumed or rewound workflow finishes more than once, and because a
+            // `workflow_output` row can outlive its status row and sit under an id a new workflow
+            // has since taken. The stamp is replaced with the outcome: a leftover's
+            // `retention_timestamp` can predate this workflow's `created_at`, and the retention
+            // sweep deletes a payload stamped before its workflow was created. `EXCLUDED` carries
+            // the column default, read from this transaction's `now()`, the reading the status
+            // update above takes `completed_at` from: the output is never stamped before the
+            // completion that makes its workflow collectable.
             sqlx::query(AssertSqlSafe(format!(
                 "INSERT INTO {output_table} (workflow_uuid, output, error) VALUES ($1, $2, $3) \
                  ON CONFLICT (workflow_uuid) DO UPDATE \
-                 SET output = EXCLUDED.output, error = EXCLUDED.error"
+                 SET output = EXCLUDED.output, error = EXCLUDED.error, \
+                   retention_timestamp = EXCLUDED.retention_timestamp"
             )))
             .bind(workflow_id)
             .bind(output)
@@ -12502,5 +12525,146 @@ mod tests {
         );
         let legacy = sys.get_workflow("legacy").await.unwrap().unwrap();
         assert_eq!(legacy.input.as_deref(), Some("recorded"));
+    }
+
+    /// A payload row with no status row over it, stamped long before any workflow that could
+    /// take its id: what an interrupted retention round, or a delete that relied on the removed
+    /// cascade, leaves behind.
+    async fn leave_payload(pool: &sqlx::PgPool, table: &str, columns: &str, workflow_id: &str) {
+        sqlx::query(AssertSqlSafe(format!(
+            "INSERT INTO dbos.{table} (workflow_uuid, {columns}, retention_timestamp) \
+             VALUES ($1, 'stale', 1)"
+        )))
+        .bind(workflow_id)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    /// The payload in `column` of `table` under `workflow_id`, its `retention_timestamp`, and its
+    /// workflow's `created_at`.
+    async fn payload_and_stamps(
+        pool: &sqlx::PgPool,
+        table: &str,
+        column: &str,
+        workflow_id: &str,
+    ) -> (Option<String>, i64, i64) {
+        sqlx::query_as(AssertSqlSafe(format!(
+            "SELECT p.{column}, p.retention_timestamp, s.created_at \
+             FROM dbos.{table} p JOIN dbos.workflow_status s USING (workflow_uuid) \
+             WHERE workflow_uuid = $1"
+        )))
+        .bind(workflow_id)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+    }
+
+    /// **A start replaces an input row a deleted workflow left behind**, its `retention_timestamp`
+    /// included, so the retention sweep cannot take the new workflow's input as an orphan.
+    #[tokio::test]
+    async fn a_start_replaces_a_leftover_input_and_its_stamp() {
+        let db = dbos_test_support::test_database().await;
+        let pool = db.pool().await;
+        let sys = PostgresSystemDatabase::from_pool(pool.clone(), &Settings::default());
+        leave_payload(&pool, "workflow_input", "inputs", "wf-reused").await;
+
+        let started = sys
+            .init_workflow(
+                &NewWorkflow {
+                    input: Some("\"fresh\""),
+                    ..NewWorkflow::new("wf-reused")
+                },
+                None,
+                WorkflowIdReusePolicy::ReturnExisting,
+            )
+            .await
+            .unwrap();
+        assert!(started.should_execute);
+
+        let (input, retention, created_at) =
+            payload_and_stamps(&pool, "workflow_input", "inputs", "wf-reused").await;
+        assert_eq!(input.as_deref(), Some("\"fresh\""));
+        assert_eq!(
+            retention, created_at,
+            "the input is stamped at its workflow's creation"
+        );
+    }
+
+    /// **A fork named with a reused id replaces the input row left under it**, its
+    /// `retention_timestamp` included.
+    #[tokio::test]
+    async fn a_fork_replaces_a_leftover_input_and_its_stamp() {
+        use crate::sysdb::types::{Fork, ForkOptions};
+
+        let db = dbos_test_support::test_database().await;
+        let pool = db.pool().await;
+        let sys = PostgresSystemDatabase::from_pool(pool.clone(), &Settings::default());
+        sys.init_workflow(
+            &NewWorkflow {
+                input: Some("\"source\""),
+                ..NewWorkflow::new("wf-source")
+            },
+            None,
+            WorkflowIdReusePolicy::ReturnExisting,
+        )
+        .await
+        .unwrap();
+        leave_payload(&pool, "workflow_input", "inputs", "wf-fork").await;
+
+        let forked = sys
+            .fork_workflows(
+                &[Fork {
+                    forked_id: Some("wf-fork"),
+                    ..Fork::new("wf-source")
+                }],
+                &ForkOptions::default(),
+                None,
+            )
+            .await
+            .unwrap();
+        assert_eq!(forked, ["wf-fork"]);
+
+        let (input, retention, created_at) =
+            payload_and_stamps(&pool, "workflow_input", "inputs", "wf-fork").await;
+        assert_eq!(input.as_deref(), Some("\"source\""));
+        assert_eq!(
+            retention, created_at,
+            "the input is stamped at its workflow's creation"
+        );
+    }
+
+    /// **An outcome replaces an output row a deleted workflow left behind**, its
+    /// `retention_timestamp` included.
+    #[tokio::test]
+    async fn an_outcome_replaces_a_leftover_output_and_its_stamp() {
+        use crate::sysdb::types::OutcomeWrite;
+
+        let db = dbos_test_support::test_database().await;
+        let pool = db.pool().await;
+        let sys = PostgresSystemDatabase::from_pool(pool.clone(), &Settings::default());
+        leave_payload(&pool, "workflow_output", "output", "wf-done").await;
+        sys.init_workflow_as(
+            &NewWorkflow::new("wf-done"),
+            None,
+            WorkflowIdReusePolicy::ReturnExisting,
+            "creator",
+        )
+        .await
+        .unwrap();
+
+        let recorded = sys
+            .record_workflow_outcome("wf-done", Outcome::Output(Some("\"done\"")), "creator")
+            .await
+            .unwrap();
+        assert_eq!(recorded, OutcomeWrite::Recorded);
+
+        let (output, retention, created_at) =
+            payload_and_stamps(&pool, "workflow_output", "output", "wf-done").await;
+        assert_eq!(output.as_deref(), Some("\"done\""));
+        assert!(
+            retention >= created_at,
+            "stamped {retention}, before its workflow's {created_at}"
+        );
     }
 }
