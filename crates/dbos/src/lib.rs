@@ -641,7 +641,7 @@ pub mod __enterprise {
         EnterpriseProvider, EntitlementAnswer, EntitlementFailure, EntitlementRequest,
         PostgresAccess, RequestHeader,
     };
-    pub use crate::remote::{ConductorClient, ConductorClientOptions, ConductorFork};
+    pub use crate::remote::{ConductorClient, ConductorClientOptions};
     // The key the enterprise crate's advisory locks take, derived as the queue claims' keys are.
     pub use crate::sysdb::lock_keys::advisory_lock_key;
     // What `PostgresAccess::dialect` answers.

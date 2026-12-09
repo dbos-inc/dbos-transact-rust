@@ -4,7 +4,9 @@ use std::time::{Duration, Instant};
 
 use crate::enterprise::EncodedEnqueue;
 use crate::error::{EncodedError, Error, Failure, Result};
-use crate::management::{Children, ListWorkflowStepsOptions, ResumeOptions, RewindOptions};
+use crate::management::{
+    Children, Fork, ForkOptions, ListWorkflowStepsOptions, ResumeOptions, RewindOptions,
+};
 use crate::serialization::{EncodedOutput, PayloadEncoding, Serializer};
 use crate::sysdb::types::{
     EncodedValue, Message, StepRecord, WorkflowDelay, WorkflowFilter, WorkflowRecord,
@@ -45,8 +47,9 @@ pub trait ConductorClient: Send + Sync + 'static {
     /// `resume`, for one or more workflows.
     async fn resume(&self, workflow_ids: &[&str], options: &ResumeOptions<'_>) -> Result<()>;
 
-    /// `fork_workflow`, returning the fork's id.
-    async fn fork(&self, fork: &ConductorFork<'_>) -> Result<String>;
+    /// `fork_workflow`, returning the fork's id. `fork.forked_id` is always `Some`, chosen by
+    /// the client; `options.timeout` is `None` and `options.replacement_children` is empty.
+    async fn fork(&self, fork: Fork<'_>, options: &ForkOptions<'_>) -> Result<String>;
 
     /// `rewind_workflow`.
     async fn rewind(&self, workflow_id: &str, options: &RewindOptions<'_>) -> Result<()>;
@@ -75,23 +78,6 @@ pub trait ConductorClient: Send + Sync + 'static {
 
     /// `set_workflow_delay`.
     async fn set_workflow_delay(&self, workflow_id: &str, delay: WorkflowDelay) -> Result<()>;
-}
-
-/// A fork, as a client connected through Conductor asks for it.
-#[derive(Debug, Clone)]
-pub struct ConductorFork<'a> {
-    /// The workflow to fork.
-    pub workflow_id: &'a str,
-    /// The step the fork starts from.
-    pub start_step: i32,
-    /// The fork's id, chosen by the client.
-    pub forked_id: &'a str,
-    /// The application version the fork runs on.
-    pub app_version: Option<&'a str>,
-    /// The queue the fork is enqueued on.
-    pub queue_name: Option<&'a str>,
-    /// The partition of that queue.
-    pub queue_partition_key: Option<&'a str>,
 }
 
 /// What a client connects to Conductor with.

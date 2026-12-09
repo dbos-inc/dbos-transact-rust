@@ -7,8 +7,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use dbos::__enterprise::{
-    ConductorClient, ConductorClientOptions, ConductorConnection, ConductorFork, ConductorOptions,
-    EncodedEnqueue, EnterpriseEngine, EnterpriseProvider, async_trait,
+    ConductorClient, ConductorClientOptions, ConductorConnection, ConductorOptions, EncodedEnqueue,
+    EnterpriseEngine, EnterpriseProvider, async_trait,
 };
 use dbos::sysdb::types::{
     EncodedValue, Message, ScheduleFilter, StepRecord, Timestamp, WorkflowFilter, WorkflowRecord,
@@ -143,14 +143,15 @@ impl ConductorClient for Fake {
             .request(json!({ "resume": workflow_ids, "queue": options.queue_name }))
     }
 
-    async fn fork(&self, fork: &ConductorFork<'_>) -> dbos::Result<String> {
+    async fn fork(&self, fork: Fork<'_>, options: &ForkOptions<'_>) -> dbos::Result<String> {
+        let forked_id = fork.forked_id.expect("the client chooses the fork's id");
         self.0.request(json!({
-            "fork": fork.workflow_id,
+            "fork": fork.original_id,
             "start_step": fork.start_step,
-            "forked_id": fork.forked_id,
-            "app_version": fork.app_version,
+            "forked_id": forked_id,
+            "app_version": options.app_version,
         }))?;
-        Ok(fork.forked_id.to_owned())
+        Ok(forked_id.to_owned())
     }
 
     async fn rewind(&self, workflow_id: &str, options: &RewindOptions<'_>) -> dbos::Result<()> {

@@ -171,7 +171,7 @@ use crate::db_connection::DbConnection;
 use crate::error::{DurableError, Error, Result};
 use crate::handle::WorkflowHandle;
 use crate::instance::{DBOS, Executor};
-use crate::remote::{ConductorFork, Remote};
+use crate::remote::Remote;
 use crate::sysdb::types::{
     AttributeUpdate, Fork as SysFork, ForkOptions as SysForkOptions, Rewind,
     RewindOptions as SysRewindOptions, StepRecord, WorkflowDelay, WorkflowFilter, WorkflowRecord,
@@ -2266,17 +2266,11 @@ async fn fork_through<R, E>(
             &generated
         }
     };
-    let forked = remote
-        .conductor()
-        .fork(&ConductorFork {
-            workflow_id: fork.original_id,
-            start_step: fork.start_step,
-            forked_id,
-            app_version: options.app_version,
-            queue_name: options.queue_name,
-            queue_partition_key: options.queue_partition_key,
-        })
-        .await?;
+    let fork = Fork {
+        forked_id: Some(forked_id),
+        ..fork
+    };
+    let forked = remote.conductor().fork(fork, options).await?;
     Ok(WorkflowHandle::remote(remote, forked))
 }
 
