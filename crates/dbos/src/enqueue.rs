@@ -278,9 +278,10 @@ impl Client {
     ///
     /// **Called from a workflow body, the enqueue is a step of that workflow**, recorded as
     /// `DBOSClient.enqueue`, and the enqueued workflow is its child: its id is
-    /// `{parent_id}-{step_id}` unless [`workflow_id`](EnqueueOptions::workflow_id) names one, its
-    /// row names the parent, and a replay hands back a handle to the same workflow without
-    /// enqueueing again. Inside a step, and outside a workflow, it is a plain enqueue.
+    /// `{application}:{parent_id}-{step_id}`, after the application running the calling workflow,
+    /// unless [`workflow_id`](EnqueueOptions::workflow_id) names one, its row names the parent, and
+    /// a replay hands back a handle to the same workflow without enqueueing again. Inside a step,
+    /// and outside a workflow, it is a plain enqueue.
     pub fn enqueue<'a, P, R, E>(
         &self,
         workflow: impl Into<QualifiedWorkflowName>,
@@ -413,7 +414,11 @@ impl Client {
             }
             let app_name = ctx.executor().app_name();
             let parent_id = ctx.workflow_id();
-            let workflow_id = placed_workflow_id(options.workflow_id, &placement);
+            // Prefixed with the calling application: the child may land in another one's database.
+            let workflow_id = match options.workflow_id {
+                Some(id) => id.to_owned(),
+                None => format!("{app_name}:{parent_id}-{step_id}"),
+            };
             // Named after the parent's step, so an enqueue that runs again recognises its own row.
             let creator_xid = format!("{app_name}::{parent_id}:{step_id}");
             let started_at = Timestamp::now();

@@ -1289,7 +1289,7 @@ async fn an_enqueue_from_a_workflow_names_its_parent_and_a_replay_sends_nothing(
 
         let parent = "cc-parent";
         let child = enqueuer.run_with((), run(parent)).await.unwrap();
-        assert_eq!(child, format!("{parent}-0"));
+        assert_eq!(child, format!("{app}:{parent}-0"));
         let calls = script.calls();
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0]["workflow_id"], child);
