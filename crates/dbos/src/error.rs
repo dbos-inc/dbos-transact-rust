@@ -576,7 +576,9 @@ pub enum Error<E = EngineOnly> {
         /// Conductor's error code, or `None` for an error Conductor did not report with one, as
         /// an executor's.
         code: Option<i64>,
-        /// Whether the same request may succeed later.
+        /// Whether the same request may succeed later. The failed one may still have taken
+        /// effect, as when only its reply was lost: a call to be made again should name its
+        /// `workflow_id`, `idempotency_key` or `forked_id` up front, or it acts a second time.
         retriable: bool,
     },
 
