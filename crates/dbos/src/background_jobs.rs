@@ -165,7 +165,7 @@ pub(crate) struct BackgroundJobs {
 /// Starts this executor's background-jobs loop: the delayed release and the timeout sweep, under
 /// its version's lock, setting the executor's lease. Called once, by `launch`.
 pub(crate) fn spawn(executor: Arc<Executor>) {
-    let jobs = BackgroundJobs {
+    let background_jobs = BackgroundJobs {
         lock_name: lock_name(executor.app_version()),
         interval: interval(),
         hold: HOLD,
@@ -179,7 +179,8 @@ pub(crate) fn spawn(executor: Arc<Executor>) {
         {
             let executor = Arc::clone(&executor);
             async move {
-                jobs.run(executor.sysdb(), executor.background_lease())
+                background_jobs
+                    .run(executor.sysdb(), executor.background_lease())
                     .await;
             }
         }
@@ -521,7 +522,7 @@ mod tests {
             let lease = Arc::clone(&leases[index]);
             let (runs, unheld) = (Arc::clone(&runs), Arc::clone(&unheld));
             let job_lease = Arc::clone(&lease);
-            let jobs = BackgroundJobs {
+            let background_jobs = BackgroundJobs {
                 lock_name: "test_jobs".to_owned(),
                 interval,
                 hold: HOLD,
@@ -540,7 +541,7 @@ mod tests {
                 ],
             };
             tasks.push(crate::rt::spawn(async move {
-                jobs.run(&*sysdb, &lease).await;
+                background_jobs.run(&*sysdb, &lease).await;
             }));
         }
 
@@ -595,7 +596,7 @@ mod tests {
         let (panicked, after) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
         let unheld = Arc::new(AtomicBool::new(false));
         let lease = Arc::new(BackgroundLease::default());
-        let jobs = BackgroundJobs {
+        let background_jobs = BackgroundJobs {
             lock_name: "panicking_jobs".to_owned(),
             interval: Duration::from_millis(100),
             hold: HOLD,
@@ -624,7 +625,7 @@ mod tests {
         let holder = handle(db.pool().await);
         let task = crate::rt::spawn({
             let lease = Arc::clone(&lease);
-            async move { jobs.run(&*holder, &lease).await }
+            async move { background_jobs.run(&*holder, &lease).await }
         });
 
         eventually("three passes", || after.load(Ordering::SeqCst) >= 3).await;
@@ -676,7 +677,7 @@ mod tests {
         let runs = Arc::new(AtomicU64::new(0));
         let lease = Arc::new(BackgroundLease::default());
         lease.take();
-        let jobs = BackgroundJobs {
+        let background_jobs = BackgroundJobs {
             lock_name: "contended_jobs".to_owned(),
             interval: Duration::from_millis(100),
             hold: HOLD,
@@ -692,7 +693,7 @@ mod tests {
         let loser = handle(db.pool().await);
         let task = crate::rt::spawn({
             let lease = Arc::clone(&lease);
-            async move { jobs.run(&*loser, &lease).await }
+            async move { background_jobs.run(&*loser, &lease).await }
         });
 
         eventually("the refused take to clear the lease", || !lease.held()).await;
@@ -721,7 +722,7 @@ mod tests {
         let idle_timeout = Duration::from_millis(1500);
         let passes = Arc::new(AtomicU64::new(0));
         let lease = Arc::new(BackgroundLease::default());
-        let jobs = BackgroundJobs {
+        let background_jobs = BackgroundJobs {
             lock_name: "renewal_jobs".to_owned(),
             interval: Duration::from_millis(500),
             hold: HOLD,
@@ -742,7 +743,7 @@ mod tests {
         let holder = handle(db.pool().await);
         let task = crate::rt::spawn({
             let lease = Arc::clone(&lease);
-            async move { jobs.run(&*holder, &lease).await }
+            async move { background_jobs.run(&*holder, &lease).await }
         });
 
         eventually("the lease to be taken", || lease.held()).await;
@@ -774,7 +775,7 @@ mod tests {
         let idle_timeout = Duration::from_secs(2);
         let runs = Arc::new(AtomicU64::new(0));
         let lease = Arc::new(BackgroundLease::default());
-        let jobs = BackgroundJobs {
+        let background_jobs = BackgroundJobs {
             lock_name: "hold_jobs".to_owned(),
             interval: Duration::from_millis(100),
             hold: Duration::from_secs(5),
@@ -790,7 +791,7 @@ mod tests {
         let holder = handle(db.pool().await);
         let task = crate::rt::spawn({
             let lease = Arc::clone(&lease);
-            async move { jobs.run(&*holder, &lease).await }
+            async move { background_jobs.run(&*holder, &lease).await }
         });
         eventually("the lease to be taken", || lease.held()).await;
 
