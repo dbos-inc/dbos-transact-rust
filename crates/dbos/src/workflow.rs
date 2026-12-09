@@ -21,9 +21,9 @@ use crate::registry::{QualifiedWorkflowName, WorkflowRef};
 use crate::rt::AbortHandle;
 use crate::serialization::{EncodedOutput, PayloadEncoding, SerializationFormat, encode_input};
 use crate::sysdb::types::{
-    AwaitedOutcome, ChildStartFailed, DatabaseTime, InitWorkflowCaller, NewWorkflow, Outcome,
-    OutcomeWrite, StepCaller, Timestamp, WorkflowIdReusePolicy, WorkflowInitResult,
-    decode_step_value, validate_positive_duration,
+    AwaitedOutcome, ChildStartFailed, DatabaseTime, InitWorkflowCaller, InitWorkflowParent,
+    NewWorkflow, Outcome, OutcomeWrite, StepCaller, Timestamp, WorkflowIdReusePolicy,
+    WorkflowInitResult, decode_step_value, validate_positive_duration,
 };
 
 /// Attempts before a workflow is parked as `MAX_RECOVERY_ATTEMPTS_EXCEEDED`.
@@ -875,21 +875,25 @@ pub(crate) async fn init_or_join(
     new: &NewWorkflow<'_>,
     policy: DuplicationPolicy,
     reuse_policy: WorkflowIdReusePolicy,
-    caller: Option<InitWorkflowCaller<'_>>,
+    parent: Option<InitWorkflowParent<'_>>,
 ) -> Result<Submitted> {
     // **Set here, from the policy, whatever the caller passed**, because this loop is what
     // answers a deduplication refusal by joining the key's holder. Under `ReturnExisting` the
     // refusal is not the start's answer, so `init_workflow` must not record it at the parent's
     // step: the caller records the holder it joined there instead, and a second outcome at one
     // step would be nondeterminism.
-    let caller = caller.map(|caller| InitWorkflowCaller {
-        deduplication_joins: policy == DuplicationPolicy::ReturnExisting,
-        ..caller
+    let parent = parent.map(|parent| match parent {
+        InitWorkflowParent::Caller(caller) => InitWorkflowParent::Caller(InitWorkflowCaller {
+            deduplication_joins: policy == DuplicationPolicy::ReturnExisting,
+            ..caller
+        }),
+        id @ InitWorkflowParent::Id(_) => id,
     });
+    let caller = parent.and_then(|parent| parent.caller());
     loop {
         match db_conn
             .sysdb()
-            .init_workflow(new, caller, reuse_policy)
+            .init_workflow(new, parent, reuse_policy)
             .await
         {
             Ok(initialized) => return Ok(Submitted::Created(initialized)),
@@ -928,13 +932,18 @@ pub(crate) async fn init_or_join(
 }
 
 /// Inserts a client's enqueued row, and returns the id of the workflow it holds.
+///
+/// `parent_workflow_id` is stored on the row and nothing else: a client's enqueue from a workflow
+/// body records the parent's step afterwards, through the workflow's own connection.
 pub(crate) async fn insert_enqueued(
     db_conn: &DbConnection,
     new: &NewWorkflow<'_>,
+    parent_workflow_id: Option<&str>,
     policy: DuplicationPolicy,
     reuse_policy: WorkflowIdReusePolicy,
 ) -> Result<String> {
-    match init_or_join(db_conn, new, policy, reuse_policy, None).await? {
+    let parent = parent_workflow_id.map(InitWorkflowParent::Id);
+    match init_or_join(db_conn, new, policy, reuse_policy, parent).await? {
         Submitted::Created(_) => Ok(new.workflow_id.to_owned()),
         Submitted::Joined(holder) => Ok(holder),
     }
@@ -1564,17 +1573,19 @@ pub(crate) async fn create<R, E>(
         // and not only a crash window, since a start is a future and a combinator that races
         // one may drop it part-way — in which a child existed that nothing in its parent
         // pointed at. `None` is a root start, which has no parent and no step to record.
-        parent.as_ref().map(|parent| InitWorkflowCaller {
-            parent_workflow_id: parent.workflow_id(),
-            step_id: parent.step_id,
-            // The step name is the child workflow's bare name; see `Parent::record_child`,
-            // which records the joined case under the same one.
-            step_name: key.name(),
-            started_at,
-            owner_xid: parent.owner_xid(),
-            codec: executor.serializer(),
-            // `init_or_join` sets it from `duplication_policy`: it is what joins.
-            deduplication_joins: Default::default(),
+        parent.as_ref().map(|parent| {
+            InitWorkflowParent::Caller(InitWorkflowCaller {
+                parent_workflow_id: parent.workflow_id(),
+                step_id: parent.step_id,
+                // The step name is the child workflow's bare name; see `Parent::record_child`,
+                // which records the joined case under the same one.
+                step_name: key.name(),
+                started_at,
+                owner_xid: parent.owner_xid(),
+                codec: executor.serializer(),
+                // `init_or_join` sets it from `duplication_policy`: it is what joins.
+                deduplication_joins: Default::default(),
+            })
         }),
     )
     .await
@@ -2466,7 +2477,6 @@ mod tests {
         let queue = QueueRequest::new("retried-enqueue");
         let new = NewWorkflow {
             name: Some("retried"),
-            parent_workflow_id: Some("some-parent"),
             ..new_workflow("retried-child", Some(&queue))
         };
         let insert = |creator_xid: &'static str| {
@@ -2478,6 +2488,7 @@ mod tests {
                 insert_enqueued(
                     db_conn,
                     &new,
+                    Some("some-parent"),
                     DuplicationPolicy::Reject,
                     WorkflowIdReusePolicy::Reject,
                 )

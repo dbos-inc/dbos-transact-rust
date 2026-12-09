@@ -553,7 +553,6 @@ impl ClientEnqueue<'_> {
             attributes: self.attributes,
             is_debounced: self.debounce.is_some(),
             debounce_timeout: self.debounce.and_then(|debounce| debounce.timeout),
-            parent_workflow_id,
             creator_xid: Some(creator_xid),
             // Always `Some`: a client cannot run a workflow, so every enqueue it makes names a
             // queue — which is the difference from `start_with`, where the same base takes `None`.
@@ -562,6 +561,7 @@ impl ClientEnqueue<'_> {
         let holder = insert_enqueued(
             db_conn,
             &new,
+            parent_workflow_id,
             options.duplication_policy,
             options.workflow_id_reuse_policy,
         )

@@ -93,9 +93,9 @@ use types::step_names;
 use types::{
     AppScope, ApplicationRowCounts, AttributeUpdate, AwaitedOutcome, AwaitedStream, DatabaseTime,
     Debounce, DebounceRequest, Dequeued, EncodedValue, EventRecord, Fork, ForkOptions, ForkPoint,
-    GetEventCaller, InitWorkflowCaller, Message, NewQueue, NewSchedule, NewWorkflow,
-    NotificationRecord, OnExistingQueue, Outcome, OutcomeWrite, QueueRecord, QueueUpdate,
-    RenameBatching, RenameFrom, Rewind, RewindOptions, ScheduleFilter, ScheduleRecord,
+    GetEventCaller, InitWorkflowCaller, InitWorkflowParent, Message, NewQueue, NewSchedule,
+    NewWorkflow, NotificationRecord, OnExistingQueue, Outcome, OutcomeWrite, QueueRecord,
+    QueueUpdate, RenameBatching, RenameFrom, Rewind, RewindOptions, ScheduleFilter, ScheduleRecord,
     ScheduleStatus, ScheduleUpdate, StepCaller, StepRecord, StepTiming, StreamRead, StreamRecord,
     Timestamp, UpdatedQueue, UpsertedQueue, VersionInfo, WakeTime, WorkflowDelay, WorkflowFilter,
     WorkflowIdReusePolicy, WorkflowInitResult, WorkflowOwner, WorkflowRecord, WrittenBy,
@@ -146,7 +146,8 @@ pub trait SystemDatabase: Send + Sync {
     /// running execution presents on every write); a queued or delayed one is owned by nobody
     /// until a dequeue claims it.
     ///
-    /// **`caller` makes the child's row and the parent's record of it one write.** A start from
+    /// **A [`Caller`](InitWorkflowParent::Caller) parent makes the child's row and the parent's
+    /// record of it one write.** A start from
     /// inside a workflow is a step of that workflow, and as two statements the pair has a gap: a
     /// crash between them — or a dropped future, since a start is a future and any combinator that
     /// races one may drop it — leaves a child workflow that exists, carries a
@@ -162,7 +163,9 @@ pub trait SystemDatabase: Send + Sync {
     /// leaves that child unreferenced by anything but its own parent column.
     ///
     /// Passing the caller closes both: the two rows commit together or neither does. `None` is a
-    /// root start, which has no parent to record against.
+    /// root start, which has no parent to record against. An [`Id`](InitWorkflowParent::Id)
+    /// parent is only stored on the child's row: its step is recorded on another connection, so
+    /// nothing of the parent's is checked or written here.
     ///
     /// **A failed start is recorded at the caller's step too**, in a write of its own after the
     /// failed transaction rolls back, and returned: a replay reads it back rather than trying the
@@ -183,7 +186,7 @@ pub trait SystemDatabase: Send + Sync {
     async fn init_workflow(
         &self,
         workflow: &NewWorkflow,
-        caller: Option<InitWorkflowCaller<'_>>,
+        parent: Option<InitWorkflowParent<'_>>,
         reuse_policy: WorkflowIdReusePolicy,
     ) -> Result<WorkflowInitResult, Error>;
 

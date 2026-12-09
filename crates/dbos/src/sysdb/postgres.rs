@@ -89,9 +89,9 @@ use super::types::{
     AppScope, ApplicationRowCounts, AttributeUpdate, AwaitedOutcome, AwaitedStream, Change,
     DatabaseTime, Debounce, DebounceHolder, DebounceRequest, DequeueStop, Dequeued, EncodedValue,
     ErrorRecord, EventRecord, Fork, ForkOptions, ForkPoint, GetEventCaller, IdleTransactionTimeout,
-    InitWorkflowCaller, Message, NewQueue, NewSchedule, NewWorkflow, NotificationRecord,
-    OnExistingQueue, Outcome, PollingConcurrency, QueueRecord, QueueUpdate, RateLimit,
-    RenameBatching, RenameFrom, Rewind, RewindOptions, ScheduleFilter, ScheduleRecord,
+    InitWorkflowCaller, InitWorkflowParent, Message, NewQueue, NewSchedule, NewWorkflow,
+    NotificationRecord, OnExistingQueue, Outcome, PollingConcurrency, QueueRecord, QueueUpdate,
+    RateLimit, RenameBatching, RenameFrom, Rewind, RewindOptions, ScheduleFilter, ScheduleRecord,
     ScheduleStatus, ScheduleUpdate, StepCaller, StepCodec, StepRecord, StepTiming, StreamRead,
     StreamRecord, Timestamp, UpdatedQueue, UpsertedQueue, VersionInfo, WakeTime, WorkflowDelay,
     WorkflowFilter, WorkflowIdReusePolicy, WorkflowOwner, WorkflowRecord, WorkflowStatus,
@@ -2386,7 +2386,6 @@ fn refuse_unbatchable(workflow: &NewWorkflow<'_>) -> Result<(), Error> {
     }
     for (field, set) in [
         ("deduplication_id", workflow.deduplication_id.is_some()),
-        ("parent_workflow_id", workflow.parent_workflow_id.is_some()),
         ("creator_xid", workflow.creator_xid.is_some()),
         ("is_debounced", workflow.is_debounced),
         ("debounce_timeout", workflow.debounce_timeout.is_some()),
@@ -3969,23 +3968,20 @@ impl PostgresSystemDatabase {
     async fn insert_workflow(
         &self,
         workflow: &NewWorkflow<'_>,
-        caller: Option<InitWorkflowCaller<'_>>,
+        parent: Option<InitWorkflowParent<'_>>,
         reuse_policy: WorkflowIdReusePolicy,
         creator_xid: &str,
     ) -> Result<WorkflowInitResult, Error> {
         workflow.validate()?;
-        if let Some(caller) = caller
-            && let Some(parent) = workflow.parent_workflow_id
-            && parent != caller.parent_workflow_id
-        {
+        if let Some(InitWorkflowParent::Id("")) = parent {
             return Err(Error::InvalidInput {
                 field: "parent_workflow_id".into(),
-                detail: format!(
-                    "names {parent}, but the start is recorded as a step of {}",
-                    caller.parent_workflow_id
-                ),
+                detail: "must be absent rather than empty".to_owned(),
             });
         }
+        let parent_workflow_id = parent.map(|parent| parent.workflow_id());
+        // The parent whose step this insert records, if any.
+        let caller = parent.and_then(|parent| parent.caller());
         let workflow_table = &self.tables.workflow_status;
         // Derived, never supplied: a caller cannot enqueue a workflow and label it SUCCESS.
         let initial_status = workflow.initial_status();
@@ -4136,13 +4132,9 @@ impl PostgresSystemDatabase {
             .bind(initial_attempts)
             .bind(timeout_ms)
             .bind(workflow.deadline.map(Timestamp::as_epoch_ms))
-            // The child's own back-pointer, from the caller that is also recording the start:
-            // one value, both rows, no way for them to name different parents.
-            .bind(
-                caller
-                    .map(|caller| caller.parent_workflow_id)
-                    .or(workflow.parent_workflow_id),
-            )
+            // The child's own back-pointer. For a caller it is the value the start is recorded
+            // under too, so the two rows cannot name different parents.
+            .bind(parent_workflow_id)
             .bind(creator_xid)
             .bind(workflow.serialization)
             .bind(workflow.attributes)
@@ -4631,7 +4623,7 @@ impl SystemDatabase for PostgresSystemDatabase {
     async fn init_workflow(
         &self,
         workflow: &NewWorkflow,
-        caller: Option<InitWorkflowCaller<'_>>,
+        parent: Option<InitWorkflowParent<'_>>,
         reuse_policy: WorkflowIdReusePolicy,
     ) -> Result<WorkflowInitResult, Error> {
         // The creator token is per logical attempt, not per statement, so one the caller did not
@@ -4647,7 +4639,7 @@ impl SystemDatabase for PostgresSystemDatabase {
                 &generated
             }
         };
-        self.insert_workflow(workflow, caller, reuse_policy, creator_xid)
+        self.insert_workflow(workflow, parent, reuse_policy, creator_xid)
             .await
     }
 
@@ -11682,7 +11674,7 @@ mod tests {
     /// a reuse, and so is any other parent's start of the id.
     #[tokio::test]
     async fn a_rejecting_child_start_adopts_only_its_parents_unrecorded_child() {
-        use crate::sysdb::types::{InitWorkflowCaller, WorkflowInitResult};
+        use crate::sysdb::types::{InitWorkflowCaller, InitWorkflowParent, WorkflowInitResult};
 
         let db = dbos_test_support::test_database().await;
         let pool = db.pool().await;
@@ -11705,7 +11697,7 @@ mod tests {
             ..NewWorkflow::new("the-child")
         };
         let at = |parent_workflow_id: &'static str, step_id| {
-            Some(InitWorkflowCaller {
+            Some(InitWorkflowParent::Caller(InitWorkflowCaller {
                 parent_workflow_id,
                 owner_xid: &owners[parent_workflow_id],
                 step_id,
@@ -11713,7 +11705,7 @@ mod tests {
                 started_at: Timestamp::now(),
                 codec: &UnitCodec,
                 deduplication_joins: false,
-            })
+            }))
         };
         let in_use = |result: Result<WorkflowInitResult, Error>| {
             matches!(result, Err(Error::WorkflowIdInUse { .. }))

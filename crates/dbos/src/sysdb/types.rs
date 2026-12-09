@@ -838,7 +838,7 @@ pub enum WorkflowIdReusePolicy {
 /// A workflow being created, as opposed to one being read back.
 ///
 /// This is deliberately *not* [`WorkflowRecord`]. A row has 37 columns; a caller creating a
-/// workflow can meaningfully set 24 of them. The rest are the database's to write:
+/// workflow can meaningfully set 25 of them. The rest are the database's to write:
 ///
 /// - `status` and `recovery_attempts` are **derived** from the queue and delay below, so a
 ///   caller cannot enqueue a workflow and then label it `SUCCESS`.
@@ -846,11 +846,10 @@ pub enum WorkflowIdReusePolicy {
 /// - `output`, `error`, `started_at`, `completed_at`, `forked_from`, `was_forked_from`, and
 ///   `rate_limited` belong to execution, forking, and the rate limiter. A workflow that has
 ///   not started has no output to offer.
-/// - `parent_workflow_id` belongs to the child start, and travels on [`InitWorkflowCaller`] with
-///   the rest of what the parent contributes. A workflow has a parent exactly when its start was
-///   recorded against one — the two are one event, and one of them writing without the other is
-///   the state the pair exists to make unreachable, so there is no caller who can meaningfully
-///   set the column alone.
+/// - `parent_workflow_id` belongs to the child start, and travels on the start's
+///   [`InitWorkflowParent`]: with the rest of what the parent contributes when the parent's step
+///   is recorded in the insert's transaction, and alone when that step is recorded on another
+///   connection.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct NewWorkflow<'a> {
     /// The id, which is what makes a retried submission the same workflow.
@@ -908,12 +907,6 @@ pub struct NewWorkflow<'a> {
 
     /// The executor claiming this workflow.
     pub executor_id: Option<&'a str>,
-
-    /// The workflow this one is a child of, stored on the row with no step of the parent recorded
-    /// here: for a parent whose own record of the start lives in another database. A start that
-    /// records the parent's step here names the parent in its
-    /// [`InitWorkflowCaller`] instead, and the two must agree where both are given.
-    pub parent_workflow_id: Option<&'a str>,
 
     /// The creator token this start presents; `None` generates one per call. Two starts under
     /// one token are one attempt, and the second recognises the first's row as its own.
@@ -990,7 +983,6 @@ impl<'a> NewWorkflow<'a> {
             ("deduplication_id", &self.deduplication_id),
             ("queue_partition_key", &self.queue_partition_key),
             ("schedule_name", &self.schedule_name),
-            ("parent_workflow_id", &self.parent_workflow_id),
             ("creator_xid", &self.creator_xid),
             ("input", &self.input),
             ("serialization", &self.serialization),
@@ -3078,12 +3070,10 @@ pub struct GetEventCaller<'a> {
 /// parent to record against.
 ///
 /// **Everything the parent contributes is here, including the id the child's own row carries.**
-/// A `parent_workflow_id` on [`NewWorkflow`] as well would be one fact spelled twice and two
-/// chances to disagree: nothing would catch a caller naming one parent on the row and another on
-/// the step. Grouping it here makes the agreement structural rather than checked — a row gets a
-/// parent exactly when a start is recorded against that parent, because the same value writes
-/// both — and it is where [`NewWorkflow`]'s own rule puts it, that type holding the columns a
-/// caller may meaningfully set and leaving the ones a mechanism owns to the mechanism.
+/// The same value writes the row's parent and the step, so the two cannot name different
+/// workflows. A start whose parent records the step on another connection has no caller to pass,
+/// and names its parent through [`InitWorkflowParent::Id`] instead; [`NewWorkflow`] carries no
+/// parent either way, so a start names its parent once.
 ///
 /// **Passing this is what makes the two writes one.** The child's row and the parent's record of
 /// having started it commit together, so no observer and no replay ever sees a child that exists
@@ -3165,6 +3155,34 @@ impl InitWorkflowCaller<'_> {
             step_id: self.step_id,
             codec: self.codec,
             owner_xid: self.owner_xid,
+        }
+    }
+}
+
+/// The parent of the workflow an [`init_workflow`](crate::sysdb::SystemDatabase::init_workflow)
+/// creates. `None` in its place is a root start.
+#[derive(Debug, Clone, Copy)]
+pub enum InitWorkflowParent<'a> {
+    /// The parent's step is written in this insert's transaction.
+    Caller(InitWorkflowCaller<'a>),
+    /// The row only points at its parent; the step is recorded on another connection.
+    Id(&'a str),
+}
+
+impl<'a> InitWorkflowParent<'a> {
+    /// The parent's id, which the child's row stores.
+    pub fn workflow_id(&self) -> &'a str {
+        match self {
+            Self::Caller(caller) => caller.parent_workflow_id,
+            Self::Id(workflow_id) => workflow_id,
+        }
+    }
+
+    /// The caller whose step the insert records, if the parent is one.
+    pub fn caller(&self) -> Option<InitWorkflowCaller<'a>> {
+        match self {
+            Self::Caller(caller) => Some(*caller),
+            Self::Id(_) => None,
         }
     }
 }
