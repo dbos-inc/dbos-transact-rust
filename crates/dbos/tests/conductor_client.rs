@@ -1348,7 +1348,7 @@ async fn a_result_awaited_in_a_workflow_body_is_its_step_and_a_replay_polls_noth
 }
 
 #[tokio::test]
-async fn in_a_workflow_body_a_refused_value_read_is_its_step_s_error_and_a_reader_takes_no_step() {
+async fn in_a_workflow_body_a_refused_stream_read_is_its_step_s_error_and_ends_its_reader() {
     bounded(async {
         let db = test_database().await;
         let (client, script) = connected().await;
@@ -1398,7 +1398,7 @@ async fn in_a_workflow_body_a_refused_value_read_is_its_step_s_error_and_a_reade
         );
         assert_eq!(reader.run_with((), run(parent)).await.unwrap(), expected);
         let steps = dbos.list_workflow_steps(parent).await.unwrap();
-        // The readers took no step id between the two value reads.
+        // Each reader took one step, for its refusal, and none for the `next` after it.
         assert_eq!(
             steps
                 .iter()
@@ -1406,11 +1406,13 @@ async fn in_a_workflow_body_a_refused_value_read_is_its_step_s_error_and_a_reade
                 .collect::<Vec<_>>(),
             [
                 (0, "DBOSClient.readStreamOffset", true),
-                (1, "DBOSClient.readStreamOffset", true),
+                (1, "DBOSClient.readStream", true),
+                (2, "DBOSClient.readStream", true),
+                (3, "DBOSClient.readStreamOffset", true),
             ]
         );
         let replayed: (String, String, Option<String>, String, String) =
-            replay(&dbos, parent, 2).await;
+            replay(&dbos, parent, 4).await;
         assert_eq!(replayed, expected);
         assert_eq!(script.calls(), Vec::<Value>::new(), "something was sent");
         dbos.shutdown().await;

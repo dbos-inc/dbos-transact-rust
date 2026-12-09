@@ -577,14 +577,12 @@ where
     pub fn next(&mut self) -> PendingStep<'_, Option<T>, E> {
         let name = self.name;
         if matches!(self.source, Ok(Source::Conductor)) && !self.ended {
-            // Refused with no step, and the reader ends once the refusal is delivered.
-            let operation = self.operation;
-            return PendingStep::unplaced(name, async move {
-                self.ended = true;
-                Err(Error::NotSupportedThroughConductor {
-                    operation: operation.into(),
-                })
-            });
+            // Refused as every other call is, a step's error from a workflow body, and the reader
+            // ends once the refusal is delivered.
+            let ended = &mut self.ended;
+            return not_through_conductor(name, self.operation, Ok(()))
+                .lift()
+                .after(move || *ended = true);
         }
         let Some(built) = self.place() else {
             return PendingStep::settled(name, || Ok(None));
@@ -881,8 +879,8 @@ impl ReadOf {
 enum Source {
     /// A connection to the system database, an application's or a client's.
     Database(Arc<DbConnection>),
-    /// A client connected through Conductor, which reads no stream: a reader's `next` refuses with
-    /// no step until a refusal is delivered, and a single-value read records its refusal.
+    /// A client connected through Conductor, which reads no stream: every read records its refusal
+    /// as its step's error, and a reader's `next` refuses until a refusal is delivered.
     Conductor,
 }
 
