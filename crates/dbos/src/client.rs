@@ -373,7 +373,7 @@ impl ClientConfig {
         match (non_blank(Some(&conductor.key)), self.app_name.as_deref()) {
             (Some(key), Some(app_name)) => Ok((key, app_name)),
             _ => Err(Error::Config(
-                "A DBOS client connecting through Conductor requires a conductor_key and an \
+                "A DBOS client connecting through Conductor requires a ClientConductor::key and an \
                  app_name."
                     .to_owned(),
             )),
@@ -1023,7 +1023,7 @@ mod tests {
             conductor.url = Some("ws://localhost:8090".to_owned());
         });
         assert!(
-            refused(blank_key).contains("requires a conductor_key and an app_name"),
+            refused(blank_key).contains("requires a ClientConductor::key and an app_name"),
             "a blank key"
         );
         let nameless = ClientConfig {
@@ -1031,7 +1031,7 @@ mod tests {
             ..through_conductor()
         };
         assert!(
-            refused(nameless).contains("requires a conductor_key and an app_name"),
+            refused(nameless).contains("requires a ClientConductor::key and an app_name"),
             "a key without an application name"
         );
         let misnamed = ClientConfig {
