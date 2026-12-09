@@ -12,7 +12,7 @@ use std::time::Duration;
 use dbos::sysdb::SystemDatabase;
 use dbos::sysdb::postgres::{PostgresSystemDatabase, Settings};
 use dbos::sysdb::types::WorkflowStatus;
-use dbos::{Client, ClientConfig, Config, DBOS, Error, StartOptions, WorkflowHandle};
+use dbos::{Client, ClientConfig, Config, DBOS, EngineOnly, Error, StartOptions, WorkflowHandle};
 
 use dbos_test_support::{TestDatabase, test_database};
 
@@ -489,16 +489,16 @@ async fn an_empty_first_wait_records_its_refusal() {
     dbos.shutdown().await;
 }
 
-/// **A first-wait whose poll fails permanently records nothing, so the failure comes back
-/// unrecorded, and the workflow that returns it stays `PENDING` for recovery** rather than ending
-/// with a failure its replay may not meet.
+/// **A first-wait whose poll fails permanently records the failure as its answer**, so the
+/// workflow that returns it ends `ERROR`, and a fork that replays the wait gets the same failure
+/// rather than polling again — though the poll would succeed now, and find nothing.
 #[tokio::test]
-async fn a_first_wait_whose_poll_fails_leaves_the_workflow_pending() {
+async fn a_first_wait_whose_poll_fails_records_the_failure() {
     use dbos::__test_hooks::{fail_once, points};
     use dbos::sysdb::{BackendError, BackendErrorKind};
 
     let db = test_database().await;
-    let dbos = DBOS::new(config("wait-unrecorded-app", &db));
+    let dbos = DBOS::new(config("wait-recorded-app", &db));
     // Never started, so only the injected failure ends the wait.
     let awaited = format!("never-started-{}", uuid::Uuid::new_v4());
     let wf = dbos
@@ -506,11 +506,23 @@ async fn a_first_wait_whose_poll_fails_leaves_the_workflow_pending() {
             let awaited = awaited.clone();
             move |()| {
                 let awaited = awaited.clone();
-                async move { dbos::select_workflow::<Error>(&[awaited.as_str()]).await }
+                async move {
+                    // Caught, so which branch a replay takes is what the record decides.
+                    let waited = dbos::select_workflow::<EngineOnly>(&[awaited.as_str()]).await;
+                    dbos::step("after", || async { Ok::<_, Error>(()) }).await?;
+                    waited
+                }
             }
         })
         .expect("registration failed");
     dbos.launch().await.expect("launch failed");
+    fn is_timeout<E>(error: &dbos::Error<E>) -> bool {
+        matches!(
+            error,
+            dbos::Error::SystemDatabase(dbos::sysdb::Error::Backend(BackendError { sqlstate, .. }))
+                if sqlstate.as_deref() == Some("57014")
+        )
+    }
     let failing = fail_once(
         points::AWAIT_FIRST_WORKFLOW,
         &awaited,
@@ -527,16 +539,9 @@ async fn a_first_wait_whose_poll_fails_leaves_the_workflow_pending() {
         .await
         .expect("the workflow never answered")
         .unwrap_err();
+    assert!(is_timeout(&failed), "{failed:?}");
     assert_eq!(failing.fired(), 1);
-    assert!(
-        matches!(
-            &failed,
-            Error::SystemDatabase(dbos::sysdb::Error::Unrecorded(inner))
-                if matches!(&**inner, dbos::sysdb::Error::Backend(BackendError { sqlstate, .. })
-                    if sqlstate.as_deref() == Some("57014"))
-        ),
-        "{failed:?}"
-    );
+    drop(failing);
 
     let reader = reader(&db).await;
     let row = reader
@@ -544,12 +549,27 @@ async fn a_first_wait_whose_poll_fails_leaves_the_workflow_pending() {
         .await
         .expect("read failed")
         .expect("the workflow exists");
-    assert_eq!(row.status, WorkflowStatus::Pending);
+    assert_eq!(row.status, WorkflowStatus::Error);
     let steps = reader
         .list_workflow_steps(&id, true, None, None, None)
         .await
         .expect("read failed");
-    assert!(steps.is_empty(), "{steps:?}");
+    assert!(
+        steps.first().is_some_and(|step| step.error.is_some()),
+        "the failure is recorded at the wait's step: {steps:?}"
+    );
+
+    // The poll would succeed now and keep waiting, since the awaited workflow never starts; the
+    // fork answers at once, from the record.
+    let fork = dbos
+        .fork::<String, Error>(&id, 1)
+        .await
+        .expect("fork failed");
+    let replayed = tokio::time::timeout(DEADLINE, fork.result())
+        .await
+        .expect("the fork polled again rather than replaying the recorded failure")
+        .unwrap_err();
+    assert!(is_timeout(&replayed), "{replayed:?}");
 
     dbos.shutdown().await;
 }

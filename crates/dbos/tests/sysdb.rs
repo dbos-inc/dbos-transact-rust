@@ -3029,123 +3029,316 @@ async fn a_step_recorded_under_another_name_is_rejected() {
     }
 }
 
-/// **The primitives that record no failure of their own return one from a workflow unrecorded**:
-/// a sleep, an event write or read, a receive and a workflow-level stream write or close, each
-/// failing permanently where its hook is. Outside a workflow a read's failure, and inside a step a
-/// stream write's, come back as they are, since nothing there is checkpointed by the call.
+/// The error recorded at `step_id` of `workflow_id`, decoded through [`support::TestCodec`], or
+/// `None` when nothing is recorded there or the step recorded no error.
+async fn recorded_error(
+    sys: &PostgresSystemDatabase,
+    workflow_id: &str,
+    step_id: i32,
+) -> Option<Error> {
+    let steps = sys
+        .list_workflow_steps(workflow_id, true, None, None, None)
+        .await
+        .unwrap();
+    let step = steps.iter().find(|step| step.step_id == step_id)?;
+    let error = step.error.as_deref()?;
+    Some(
+        serde_json::from_value(
+            support::TestCodec
+                .decode(error, step.serialization.as_deref())
+                .unwrap(),
+        )
+        .unwrap(),
+    )
+}
+
+/// A permanent statement timeout, as a hook injects it.
+fn injected_timeout() -> Error {
+    Error::Backend(BackendError {
+        message: "injected: canceling statement due to statement timeout".to_owned(),
+        sqlstate: Some("57014".to_owned()),
+        kind: BackendErrorKind::Permanent,
+    })
+}
+
+/// **A durable primitive records a failure of its own work at its step**, and a replay returns it
+/// rather than doing the work again: an event write, an event read and a receive from a workflow,
+/// and a workflow-level stream write and close, each failing permanently where its hook is.
+///
+/// The work the replay would otherwise do is there to be done — the event is published and the
+/// message waiting — so a replay that ran it again would answer differently.
 #[tokio::test]
-async fn the_unrecording_primitives_return_their_failures_unrecorded() {
+async fn a_primitive_records_its_works_failure_and_a_replay_returns_it() {
     use dbos::__test_hooks::{fail_once, points};
 
     let (sys, _db) = sysdb().await;
     // Unique, because hooks are process-wide.
-    let wf = format!("wf-unrecording-{}", uuid::Uuid::new_v4());
+    let wf = format!("wf-recording-{}", uuid::Uuid::new_v4());
     sys.init_workflow(&workflow(&wf), None, WorkflowIdReusePolicy::ReturnExisting)
         .await
         .unwrap();
     let owner = owner_token(&sys, &wf).await;
-    let timeout = || {
-        Error::Backend(BackendError {
-            message: "injected: canceling statement due to statement timeout".to_owned(),
-            sqlstate: Some("57014".to_owned()),
-            kind: BackendErrorKind::Permanent,
-        })
-    };
-    let unrecorded = |what: &str, error: Error| match error {
-        Error::Unrecorded(inner) if *inner == timeout() => {}
-        other => panic!("{what}: expected the timeout, unrecorded; got {other:?}"),
-    };
+    let caller = |step_id| support::step_caller(&wf, step_id, &owner);
     let short = std::time::Duration::from_millis(100);
-
-    let failing = fail_once(points::CHECKPOINT_SLEEP, &wf, timeout());
-    let slept = sys
-        .record_sleep(support::step_caller(&wf, 0, &owner), short)
+    sys.set_event(caller(20), "present", "1", None)
         .await
-        .unwrap_err();
+        .unwrap();
+    sys.send_message(
+        &Message {
+            destination_id: &wf,
+            topic: None,
+            message: "\"hello\"",
+            idempotency_key: None,
+        },
+        None,
+        None,
+        false,
+        None,
+    )
+    .await
+    .unwrap();
+
+    // Each call fails once in its work and then replays: the same error, from the record.
+    let failing = fail_once(points::SET_EVENT, &wf, injected_timeout());
+    let set = sys.set_event(caller(0), "key", "1", None).await;
     assert_eq!(failing.fired(), 1);
     drop(failing);
-    unrecorded("sleep", slept);
+    assert_eq!(set, Err(injected_timeout()), "set_event");
+    assert_eq!(recorded_error(&sys, &wf, 0).await, Some(injected_timeout()));
+    assert_eq!(
+        sys.set_event(caller(0), "key", "1", None).await,
+        Err(injected_timeout()),
+        "a replayed set_event returns the recorded failure"
+    );
+    assert_eq!(
+        sys.get_event(&wf, "key", std::time::Duration::ZERO, None)
+            .await
+            .unwrap(),
+        None,
+        "the replay wrote nothing"
+    );
 
-    let failing = fail_once(points::SET_EVENT, &wf, timeout());
-    let set = sys
-        .set_event(&wf, 1, "key", "\"value\"", None, &owner)
-        .await
-        .unwrap_err();
+    let reader = GetEventCaller {
+        workflow_id: &wf,
+        step_id: 1,
+        timeout_step_id: 2,
+        codec: &support::TestCodec,
+        owner_xid: &owner,
+    };
+    let failing = fail_once(points::GET_EVENT_POLL, &wf, injected_timeout());
+    let read = sys.get_event(&wf, "present", short, Some(reader)).await;
     assert_eq!(failing.fired(), 1);
     drop(failing);
-    unrecorded("set_event", set);
+    assert_eq!(read, Err(injected_timeout()), "get_event");
+    assert_eq!(recorded_error(&sys, &wf, 1).await, Some(injected_timeout()));
+    assert_eq!(
+        sys.get_event(&wf, "present", short, Some(reader)).await,
+        Err(injected_timeout()),
+        "a replayed get_event returns the recorded failure, though the event is there now"
+    );
 
-    let failing = fail_once(points::GET_EVENT_POLL, &wf, timeout());
-    let read = sys
-        .get_event(
-            &wf,
-            "absent",
-            short,
-            Some(GetEventCaller {
-                workflow_id: &wf,
-                step_id: 2,
-                timeout_step_id: 3,
-                owner_xid: &owner,
-            }),
-        )
-        .await
-        .unwrap_err();
+    let failing = fail_once(points::RECV_POLL, &wf, injected_timeout());
+    let received = sys.recv(caller(3), 4, None, short).await;
     assert_eq!(failing.fired(), 1);
     drop(failing);
-    unrecorded("get_event", read);
+    assert_eq!(received, Err(injected_timeout()), "recv");
+    assert_eq!(recorded_error(&sys, &wf, 3).await, Some(injected_timeout()));
+    assert_eq!(
+        sys.recv(caller(3), 4, None, short).await,
+        Err(injected_timeout()),
+        "a replayed recv returns the recorded failure, though a message is waiting"
+    );
+    assert!(
+        sys.get_all_notifications(&wf)
+            .await
+            .unwrap()
+            .iter()
+            .all(|message| !message.consumed),
+        "the replay took nothing"
+    );
 
-    let failing = fail_once(points::RECV_POLL, &wf, timeout());
-    let received = sys.recv(&wf, 4, 5, None, short, &owner).await.unwrap_err();
-    assert_eq!(failing.fired(), 1);
-    drop(failing);
-    unrecorded("recv", received);
-
-    let failing = fail_once(points::WRITE_STREAM, &wf, timeout());
+    let failing = fail_once(points::WRITE_STREAM, &wf, injected_timeout());
     let written = sys
-        .write_stream(
-            &wf,
-            6,
-            "stream",
-            "\"value\"",
+        .write_stream(caller(5), "stream", "1", None, WrittenBy::Workflow)
+        .await;
+    assert_eq!(failing.fired(), 1);
+    drop(failing);
+    assert_eq!(written, Err(injected_timeout()), "write_stream");
+    assert_eq!(recorded_error(&sys, &wf, 5).await, Some(injected_timeout()));
+    assert_eq!(
+        sys.write_stream(caller(5), "stream", "1", None, WrittenBy::Workflow)
+            .await,
+        Err(injected_timeout()),
+        "a replayed write_stream returns the recorded failure"
+    );
+
+    let failing = fail_once(points::WRITE_STREAM, &wf, injected_timeout());
+    let closed = sys
+        .close_stream(caller(6), "stream", WrittenBy::Workflow)
+        .await;
+    assert_eq!(failing.fired(), 1);
+    drop(failing);
+    assert_eq!(closed, Err(injected_timeout()), "close_stream");
+    assert_eq!(recorded_error(&sys, &wf, 6).await, Some(injected_timeout()));
+    assert_eq!(
+        sys.close_stream(caller(6), "stream", WrittenBy::Workflow)
+            .await,
+        Err(injected_timeout()),
+        "a replayed close_stream returns the recorded failure"
+    );
+}
+
+/// **A receive whose take fails records the failure and leaves the message waiting**: the failed
+/// transaction rolls the consume back, and a replay returns the failure rather than the message.
+#[tokio::test]
+async fn a_recv_whose_take_fails_records_the_failure_and_leaves_the_message() {
+    use dbos::__test_hooks::{fail_once, points};
+
+    let (sys, _db) = sysdb().await;
+    let wf = format!("wf-take-{}", uuid::Uuid::new_v4());
+    sys.init_workflow(&workflow(&wf), None, WorkflowIdReusePolicy::ReturnExisting)
+        .await
+        .unwrap();
+    let owner = owner_token(&sys, &wf).await;
+    let caller = support::step_caller(&wf, 0, &owner);
+    let short = std::time::Duration::from_millis(100);
+    sys.send_message(
+        &Message {
+            destination_id: &wf,
+            topic: None,
+            message: "\"hello\"",
+            idempotency_key: None,
+        },
+        None,
+        None,
+        false,
+        None,
+    )
+    .await
+    .unwrap();
+
+    let failing = fail_once(points::RECV_TAKE, &wf, injected_timeout());
+    let received = sys.recv(caller, 1, None, short).await;
+    assert_eq!(failing.fired(), 1);
+    drop(failing);
+    assert_eq!(received, Err(injected_timeout()));
+    assert_eq!(recorded_error(&sys, &wf, 0).await, Some(injected_timeout()));
+    assert_eq!(
+        sys.recv(caller, 1, None, short).await,
+        Err(injected_timeout()),
+        "a replay returns the recorded failure, though the message is waiting"
+    );
+
+    let messages = sys.get_all_notifications(&wf).await.unwrap();
+    assert_eq!(messages.len(), 1);
+    assert!(
+        !messages[0].consumed,
+        "the failed take and the replay took nothing"
+    );
+}
+
+/// **A recorded deadline this build cannot read is a blocking read's answer**, for a receive and
+/// an event read alike: every replay meets the same row, so the failure comes back as it is
+/// rather than [`Error::Unrecorded`], which would leave the workflow for a recovery that fails
+/// the same way.
+#[tokio::test]
+async fn an_unreadable_recorded_deadline_is_a_blocking_reads_answer() {
+    let (sys, _db) = sysdb().await;
+    let wf = "wf-unreadable-deadline";
+    sys.init_workflow(&workflow(wf), None, WorkflowIdReusePolicy::ReturnExisting)
+        .await
+        .unwrap();
+    let owner = owner_token(&sys, wf).await;
+    let short = std::time::Duration::from_millis(100);
+    let (recv_step, recv_deadline, get_event_step, get_event_deadline) = (0, 1, 2, 3);
+    for deadline in [recv_deadline, get_event_deadline] {
+        sys.record_step(
+            wf,
+            deadline,
+            dbos::sysdb::types::step_names::SLEEP,
+            Outcome::Output(Some("not epoch milliseconds")),
+            Some(PORTABLE_JSON),
             None,
-            WrittenBy::Workflow,
             &owner,
         )
         .await
-        .unwrap_err();
-    assert_eq!(failing.fired(), 1);
-    drop(failing);
-    unrecorded("write_stream", written);
+        .unwrap();
+    }
 
-    let failing = fail_once(points::WRITE_STREAM, &wf, timeout());
-    let closed = sys
-        .close_stream(&wf, 7, "stream", WrittenBy::Workflow, &owner)
+    // Twice: the second is the replay, which meets the same row.
+    for run in ["the first run", "the replay"] {
+        let received = sys
+            .recv(
+                support::step_caller(wf, recv_step, &owner),
+                recv_deadline,
+                None,
+                short,
+            )
+            .await;
+        assert!(
+            matches!(received, Err(Error::Malformed(_))),
+            "recv, {run}: {received:?}"
+        );
+        let read = sys
+            .get_event(
+                wf,
+                "absent",
+                short,
+                Some(GetEventCaller {
+                    workflow_id: wf,
+                    step_id: get_event_step,
+                    timeout_step_id: get_event_deadline,
+                    codec: &support::TestCodec,
+                    owner_xid: &owner,
+                }),
+            )
+            .await;
+        assert!(
+            matches!(read, Err(Error::Malformed(_))),
+            "get_event, {run}: {read:?}"
+        );
+    }
+}
+
+/// **Where nothing is checkpointed, a primitive records nothing**: a read outside a workflow, and
+/// a stream write inside a step, which is that step's work. Their failures come back as they are.
+#[tokio::test]
+async fn a_primitive_that_records_nothing_returns_its_failure_as_it_is() {
+    use dbos::__test_hooks::{fail_once, points};
+
+    let (sys, _db) = sysdb().await;
+    let wf = format!("wf-unrecorded-{}", uuid::Uuid::new_v4());
+    sys.init_workflow(&workflow(&wf), None, WorkflowIdReusePolicy::ReturnExisting)
         .await
-        .unwrap_err();
-    assert_eq!(failing.fired(), 1);
-    drop(failing);
-    unrecorded("close_stream", closed);
+        .unwrap();
+    let owner = owner_token(&sys, &wf).await;
+    let short = std::time::Duration::from_millis(100);
 
-    let failing = fail_once(points::GET_EVENT_POLL, &wf, timeout());
-    let outside = sys.get_event(&wf, "absent", short, None).await.unwrap_err();
+    let failing = fail_once(points::GET_EVENT_POLL, &wf, injected_timeout());
+    let outside = sys.get_event(&wf, "absent", short, None).await;
     assert_eq!(failing.fired(), 1);
     drop(failing);
     assert_eq!(
         outside,
-        timeout(),
+        Err(injected_timeout()),
         "outside a workflow nothing is checkpointed"
     );
 
-    let failing = fail_once(points::WRITE_STREAM, &wf, timeout());
+    let failing = fail_once(points::WRITE_STREAM, &wf, injected_timeout());
     let inside_a_step = sys
-        .write_stream(&wf, 8, "stream", "\"value\"", None, WrittenBy::Step, &owner)
-        .await
-        .unwrap_err();
+        .write_stream(
+            support::step_caller(&wf, 8, &owner),
+            "stream",
+            "1",
+            None,
+            WrittenBy::Step,
+        )
+        .await;
     assert_eq!(failing.fired(), 1);
     drop(failing);
     assert_eq!(
         inside_a_step,
-        timeout(),
+        Err(injected_timeout()),
         "a write inside a step is that step's work"
     );
 
@@ -3153,9 +3346,159 @@ async fn the_unrecording_primitives_return_their_failures_unrecorded() {
         sys.list_workflow_steps(&wf, true, None, None, None)
             .await
             .unwrap()
-            .iter()
-            .all(|step| step.error.is_none()),
-        "no failure is recorded"
+            .is_empty(),
+        "nothing is recorded"
+    );
+}
+
+/// **A failure of a primitive's checkpoint is not its answer**: the replay check that opens a
+/// receive or an event read, the deadline either records, a durable sleep's wake time, and the step
+/// record that follows each primitive's work fail permanently here, and each comes back
+/// [`Error::Unrecorded`] with nothing recorded at the call's step.
+///
+/// The work before that last failure succeeds — the event is written, the message taken, the
+/// stream entry inserted — so a call that left its work-in-progress flag set would record the
+/// failure as its answer.
+#[tokio::test]
+async fn a_primitives_checkpoint_failure_comes_back_unrecorded() {
+    use dbos::__test_hooks::{fail_once, points};
+
+    let (sys, _db) = sysdb().await;
+    let wf = format!("wf-checkpoint-{}", uuid::Uuid::new_v4());
+    sys.init_workflow(&workflow(&wf), None, WorkflowIdReusePolicy::ReturnExisting)
+        .await
+        .unwrap();
+    let owner = owner_token(&sys, &wf).await;
+    let caller = |step_id| support::step_caller(&wf, step_id, &owner);
+    let short = std::time::Duration::from_millis(100);
+    let reader = |step_id| GetEventCaller {
+        workflow_id: &wf,
+        step_id,
+        timeout_step_id: step_id + 1,
+        codec: &support::TestCodec,
+        owner_xid: &owner,
+    };
+    fn unrecorded<T: std::fmt::Debug>(what: &str, result: Result<T, Error>) {
+        match result {
+            Err(Error::Unrecorded(inner)) if *inner == injected_timeout() => {}
+            other => panic!("{what}: expected the timeout, unrecorded; got {other:?}"),
+        }
+    }
+
+    let failing = fail_once(points::STEP_CHECK, &wf, injected_timeout());
+    unrecorded(
+        "recv's replay check",
+        sys.recv(caller(0), 1, None, short).await,
+    );
+    assert_eq!(failing.fired(), 1);
+    drop(failing);
+
+    let failing = fail_once(points::STEP_CHECK, &wf, injected_timeout());
+    unrecorded(
+        "get_event's replay check",
+        sys.get_event(&wf, "absent", short, Some(reader(2))).await,
+    );
+    assert_eq!(failing.fired(), 1);
+    drop(failing);
+
+    let failing = fail_once(points::CHECKPOINT_SLEEP, &wf, injected_timeout());
+    unrecorded("recv's deadline", sys.recv(caller(4), 5, None, short).await);
+    assert_eq!(failing.fired(), 1);
+    drop(failing);
+
+    let failing = fail_once(points::CHECKPOINT_SLEEP, &wf, injected_timeout());
+    unrecorded(
+        "get_event's deadline",
+        sys.get_event(&wf, "absent", short, Some(reader(6))).await,
+    );
+    assert_eq!(failing.fired(), 1);
+    drop(failing);
+
+    let failing = fail_once(points::CHECKPOINT_SLEEP, &wf, injected_timeout());
+    unrecorded("a sleep", sys.record_sleep(caller(8), short).await);
+    assert_eq!(failing.fired(), 1);
+    drop(failing);
+
+    // From here each call's work succeeds and the step record after it fails.
+    let failing = fail_once(points::PRIMITIVE_RECORD, &wf, injected_timeout());
+    unrecorded(
+        "set_event's record",
+        sys.set_event(caller(9), "key", "1", None).await,
+    );
+    assert_eq!(failing.fired(), 1);
+    drop(failing);
+
+    sys.send_message(
+        &Message {
+            destination_id: &wf,
+            topic: None,
+            message: "\"hello\"",
+            idempotency_key: None,
+        },
+        None,
+        None,
+        false,
+        None,
+    )
+    .await
+    .unwrap();
+    let failing = fail_once(points::PRIMITIVE_RECORD, &wf, injected_timeout());
+    unrecorded(
+        "recv's record",
+        sys.recv(caller(10), 11, None, std::time::Duration::ZERO)
+            .await,
+    );
+    assert_eq!(failing.fired(), 1);
+    drop(failing);
+
+    // A zero timeout records no deadline, so the read goes straight to its record.
+    let failing = fail_once(points::PRIMITIVE_RECORD, &wf, injected_timeout());
+    unrecorded(
+        "get_event's record",
+        sys.get_event(&wf, "absent", std::time::Duration::ZERO, Some(reader(12)))
+            .await,
+    );
+    assert_eq!(failing.fired(), 1);
+    drop(failing);
+
+    let failing = fail_once(points::PRIMITIVE_RECORD, &wf, injected_timeout());
+    unrecorded(
+        "write_stream's record",
+        sys.write_stream(caller(14), "stream", "1", None, WrittenBy::Workflow)
+            .await,
+    );
+    assert_eq!(failing.fired(), 1);
+    drop(failing);
+
+    let failing = fail_once(points::PRIMITIVE_RECORD, &wf, injected_timeout());
+    unrecorded(
+        "close_stream's record",
+        sys.close_stream(caller(15), "stream", WrittenBy::Workflow)
+            .await,
+    );
+    assert_eq!(failing.fired(), 1);
+    drop(failing);
+
+    assert!(
+        sys.list_workflow_steps(&wf, true, None, None, None)
+            .await
+            .unwrap()
+            .is_empty(),
+        "nothing is recorded"
+    );
+    assert_eq!(
+        sys.get_event(&wf, "key", std::time::Duration::ZERO, None)
+            .await
+            .unwrap(),
+        None,
+        "set_event's write rolled back"
+    );
+    assert!(
+        sys.recv(caller(16), 17, None, std::time::Duration::ZERO)
+            .await
+            .unwrap()
+            .is_some(),
+        "recv's take rolled back, so the message is still there"
     );
 }
 
@@ -5272,12 +5615,10 @@ async fn set_event_publishes_a_value_and_its_history() {
     .unwrap();
 
     sys.set_event(
-        "wf-publisher",
-        0,
+        support::step_caller("wf-publisher", 0, &owner_token(&sys, "wf-publisher").await),
         "progress",
         "50",
         Some(PORTABLE_JSON),
-        &owner_token(&sys, "wf-publisher").await,
     )
     .await
     .unwrap();
@@ -5299,12 +5640,10 @@ async fn set_event_publishes_a_value_and_its_history() {
 
     // Setting the same key again from a later step replaces the value and adds history.
     sys.set_event(
-        "wf-publisher",
-        1,
+        support::step_caller("wf-publisher", 1, &owner_token(&sys, "wf-publisher").await),
         "progress",
         "100",
         None,
-        &owner_token(&sys, "wf-publisher").await,
     )
     .await
     .unwrap();
@@ -5339,12 +5678,10 @@ async fn replaying_set_event_does_not_republish() {
     .await
     .unwrap();
     sys.set_event(
-        "wf-replay",
-        0,
+        support::step_caller("wf-replay", 0, &owner_token(&sys, "wf-replay").await),
         "answer",
         "42",
         None,
-        &owner_token(&sys, "wf-replay").await,
     )
     .await
     .unwrap();
@@ -5352,12 +5689,10 @@ async fn replaying_set_event_does_not_republish() {
     // The same step id again — what a replay does. The recorded step short-circuits it, so the
     // second value never lands.
     sys.set_event(
-        "wf-replay",
-        0,
+        support::step_caller("wf-replay", 0, &owner_token(&sys, "wf-replay").await),
         "answer",
         "99",
         None,
-        &owner_token(&sys, "wf-replay").await,
     )
     .await
     .expect("a replay is skipped, not an error");
@@ -5401,12 +5736,10 @@ async fn an_event_already_published_returns_at_once() {
     .await
     .unwrap();
     sys.set_event(
-        "wf-publisher",
-        0,
+        support::step_caller("wf-publisher", 0, &owner_token(&sys, "wf-publisher").await),
         "progress",
         "50",
         Some(PORTABLE_JSON),
-        &owner_token(&sys, "wf-publisher").await,
     )
     .await
     .unwrap();
@@ -5498,12 +5831,14 @@ async fn a_value_published_during_the_wait_still_arrives() {
     let began = Timestamp::now();
     publisher
         .set_event(
-            "wf-publisher",
-            0,
+            support::step_caller(
+                "wf-publisher",
+                0,
+                &owner_token(&publisher, "wf-publisher").await,
+            ),
             "progress",
             "\"done\"",
             Some(PORTABLE_JSON),
-            &owner_token(&publisher, "wf-publisher").await,
         )
         .await
         .unwrap();
@@ -5567,12 +5902,10 @@ async fn a_read_records_the_publishers_own_payload() {
     let (sys, _db) = sysdb().await;
     publisher_and_reader(&sys, "wf-publisher", "wf-reader").await;
     sys.set_event(
-        "wf-publisher",
-        0,
+        support::step_caller("wf-publisher", 0, &owner_token(&sys, "wf-publisher").await),
         "progress",
         "50",
         Some("pickle"),
-        &owner_token(&sys, "wf-publisher").await,
     )
     .await
     .unwrap();
@@ -5581,6 +5914,7 @@ async fn a_read_records_the_publishers_own_payload() {
         workflow_id: "wf-reader",
         step_id: 0,
         timeout_step_id: 1,
+        codec: &support::TestCodec,
         owner_xid: &owner_token(&sys, "wf-reader").await,
     };
     sys.get_event("wf-publisher", "progress", RECHECK * 30, Some(caller))
@@ -5606,12 +5940,10 @@ async fn a_replayed_read_returns_what_the_first_run_saw() {
     let (sys, _db) = sysdb().await;
     publisher_and_reader(&sys, "wf-publisher", "wf-reader").await;
     sys.set_event(
-        "wf-publisher",
-        0,
+        support::step_caller("wf-publisher", 0, &owner_token(&sys, "wf-publisher").await),
         "progress",
         "50",
         None,
-        &owner_token(&sys, "wf-publisher").await,
     )
     .await
     .unwrap();
@@ -5620,6 +5952,7 @@ async fn a_replayed_read_returns_what_the_first_run_saw() {
         workflow_id: "wf-reader",
         step_id: 0,
         timeout_step_id: 1,
+        codec: &support::TestCodec,
         owner_xid: &owner_token(&sys, "wf-reader").await,
     };
     let first = sys
@@ -5629,12 +5962,10 @@ async fn a_replayed_read_returns_what_the_first_run_saw() {
     assert_eq!(first.as_ref().map(|v| v.value.as_str()), Some("50"));
 
     sys.set_event(
-        "wf-publisher",
-        1,
+        support::step_caller("wf-publisher", 1, &owner_token(&sys, "wf-publisher").await),
         "progress",
         "100",
         None,
-        &owner_token(&sys, "wf-publisher").await,
     )
     .await
     .unwrap();
@@ -5658,6 +5989,7 @@ async fn a_replayed_timeout_stays_a_timeout() {
         workflow_id: "wf-reader",
         step_id: 0,
         timeout_step_id: 1,
+        codec: &support::TestCodec,
         owner_xid: &owner_token(&sys, "wf-reader").await,
     };
     assert_eq!(
@@ -5689,12 +6021,10 @@ async fn a_replayed_timeout_stays_a_timeout() {
 
     // And a value arriving after the fact does not change it.
     sys.set_event(
-        "wf-publisher",
-        0,
+        support::step_caller("wf-publisher", 0, &owner_token(&sys, "wf-publisher").await),
         "progress",
         "50",
         None,
-        &owner_token(&sys, "wf-publisher").await,
     )
     .await
     .unwrap();
@@ -5717,12 +6047,10 @@ async fn a_replayed_read_does_not_depend_on_the_row_still_existing() {
     let (sys, db) = sysdb().await;
     publisher_and_reader(&sys, "wf-publisher", "wf-reader").await;
     sys.set_event(
-        "wf-publisher",
-        0,
+        support::step_caller("wf-publisher", 0, &owner_token(&sys, "wf-publisher").await),
         "progress",
         "50",
         None,
-        &owner_token(&sys, "wf-publisher").await,
     )
     .await
     .unwrap();
@@ -5731,6 +6059,7 @@ async fn a_replayed_read_does_not_depend_on_the_row_still_existing() {
         workflow_id: "wf-reader",
         step_id: 0,
         timeout_step_id: 1,
+        codec: &support::TestCodec,
         owner_xid: &owner_token(&sys, "wf-reader").await,
     };
     let timeout = std::time::Duration::from_secs(600);
@@ -5785,6 +6114,7 @@ async fn a_read_adopts_a_rivals_answer_rather_than_failing() {
                     workflow_id: "wf-reader",
                     step_id: 0,
                     timeout_step_id: 1,
+                    codec: &support::TestCodec,
                     owner_xid: &owner_token(&*sys, "wf-reader").await,
                 }),
             )
@@ -5807,12 +6137,10 @@ async fn a_read_adopts_a_rivals_answer_rather_than_failing() {
     .await
     .unwrap();
     sys.set_event(
-        "wf-publisher",
-        0,
+        support::step_caller("wf-publisher", 0, &owner_token(&*sys, "wf-publisher").await),
         "progress",
         "\"mine\"",
         None,
-        &owner_token(&*sys, "wf-publisher").await,
     )
     .await
     .unwrap();
@@ -5843,12 +6171,10 @@ async fn a_read_records_a_deadline_it_may_abandon_rather_than_a_sleep() {
     let (sys, _db) = sysdb().await;
     publisher_and_reader(&sys, "wf-publisher", "wf-reader").await;
     sys.set_event(
-        "wf-publisher",
-        0,
+        support::step_caller("wf-publisher", 0, &owner_token(&sys, "wf-publisher").await),
         "progress",
         "50",
         None,
-        &owner_token(&sys, "wf-publisher").await,
     )
     .await
     .unwrap();
@@ -5862,6 +6188,7 @@ async fn a_read_records_a_deadline_it_may_abandon_rather_than_a_sleep() {
             workflow_id: "wf-reader",
             step_id: 0,
             timeout_step_id: 1,
+            codec: &support::TestCodec,
             owner_xid: &owner_token(&sys, "wf-reader").await,
         }),
     )
@@ -5915,6 +6242,7 @@ async fn a_recovered_read_resumes_the_original_deadline() {
                 workflow_id: "wf-reader",
                 step_id: 0,
                 timeout_step_id: 1,
+                codec: &support::TestCodec,
                 owner_xid: &owner_token(&sys, "wf-reader").await,
             }),
         ),
@@ -5954,6 +6282,7 @@ async fn a_cancelled_reader_stops_rather_than_waiting() {
                 workflow_id: "wf-reader",
                 step_id: 0,
                 timeout_step_id: 1,
+                codec: &support::TestCodec,
                 owner_xid: &owner,
             }),
         ),
@@ -5991,12 +6320,10 @@ async fn a_capped_read_does_not_hold_its_permit_across_the_wait() {
     .await
     .unwrap();
     sys.set_event(
-        "wf-publisher",
-        0,
+        support::step_caller("wf-publisher", 0, &owner_token(&*sys, "wf-publisher").await),
         "published",
         "50",
         None,
-        &owner_token(&*sys, "wf-publisher").await,
     )
     .await
     .unwrap();
@@ -6059,12 +6386,10 @@ async fn a_message_already_waiting_is_taken_at_once() {
     let began = Timestamp::now();
     let taken = sys
         .recv(
-            "wf-receiver",
-            0,
+            support::step_caller("wf-receiver", 0, &owner_token(&sys, "wf-receiver").await),
             1,
             Some("orders"),
             RECHECK * 600,
-            &owner_token(&sys, "wf-receiver").await,
         )
         .await
         .unwrap();
@@ -6130,12 +6455,10 @@ async fn a_message_sent_during_the_wait_still_arrives() {
     let taken = tokio::time::timeout(
         RECHECK * 10,
         sys.recv(
-            "wf-receiver",
-            0,
+            support::step_caller("wf-receiver", 0, &owner_token(&*sys, "wf-receiver").await),
             1,
             None,
             RECHECK * 600,
-            &owner_token(&*sys, "wf-receiver").await,
         ),
     )
     .await
@@ -6164,12 +6487,10 @@ async fn a_recv_that_finds_nothing_reports_absence() {
 
     assert_eq!(
         sys.recv(
-            "wf-receiver",
-            0,
+            support::step_caller("wf-receiver", 0, &owner_token(&sys, "wf-receiver").await),
             1,
             Some("orders"),
-            BRIEFLY,
-            &owner_token(&sys, "wf-receiver").await
+            BRIEFLY
         )
         .await
         .unwrap(),
@@ -6187,12 +6508,10 @@ async fn a_recv_that_finds_nothing_reports_absence() {
     send_to_receiver(&sys, None, "\"untopicked\"").await;
     assert_eq!(
         sys.recv(
-            "wf-receiver",
-            2,
+            support::step_caller("wf-receiver", 2, &owner_token(&sys, "wf-receiver").await),
             3,
             Some("orders"),
-            BRIEFLY,
-            &owner_token(&sys, "wf-receiver").await
+            BRIEFLY
         )
         .await
         .unwrap(),
@@ -6220,12 +6539,14 @@ async fn messages_are_taken_oldest_first() {
     for step_id in [0, 2, 4] {
         taken.push(
             sys.recv(
-                "wf-receiver",
-                step_id,
+                support::step_caller(
+                    "wf-receiver",
+                    step_id,
+                    &owner_token(&sys, "wf-receiver").await,
+                ),
                 step_id + 1,
                 Some("orders"),
                 RECHECK * 600,
-                &owner_token(&sys, "wf-receiver").await,
             )
             .await
             .unwrap()
@@ -6259,23 +6580,19 @@ async fn a_replayed_recv_does_not_take_a_second_message() {
 
     let first = sys
         .recv(
-            "wf-receiver",
-            0,
+            support::step_caller("wf-receiver", 0, &owner_token(&sys, "wf-receiver").await),
             1,
             Some("orders"),
             RECHECK * 600,
-            &owner_token(&sys, "wf-receiver").await,
         )
         .await
         .unwrap();
     let replayed = sys
         .recv(
-            "wf-receiver",
-            0,
+            support::step_caller("wf-receiver", 0, &owner_token(&sys, "wf-receiver").await),
             1,
             Some("orders"),
             RECHECK * 600,
-            &owner_token(&sys, "wf-receiver").await,
         )
         .await
         .unwrap();
@@ -6310,12 +6627,10 @@ async fn a_replayed_recv_does_not_wait_for_a_message_it_already_has() {
     let timeout = RECHECK * 600;
     let first = sys
         .recv(
-            "wf-receiver",
-            0,
+            support::step_caller("wf-receiver", 0, &owner_token(&sys, "wf-receiver").await),
             1,
             Some("orders"),
             timeout,
-            &owner_token(&sys, "wf-receiver").await,
         )
         .await
         .unwrap();
@@ -6327,12 +6642,10 @@ async fn a_replayed_recv_does_not_wait_for_a_message_it_already_has() {
     let replayed = tokio::time::timeout(
         RECHECK * 10,
         sys.recv(
-            "wf-receiver",
-            0,
+            support::step_caller("wf-receiver", 0, &owner_token(&sys, "wf-receiver").await),
             1,
             Some("orders"),
             timeout,
-            &owner_token(&sys, "wf-receiver").await,
         ),
     )
     .await
@@ -6369,12 +6682,10 @@ async fn a_recv_defers_to_a_rival_that_recorded_first() {
         let sys = std::sync::Arc::clone(&sys);
         tokio::spawn(async move {
             sys.recv(
-                "wf-receiver",
-                0,
+                support::step_caller("wf-receiver", 0, &owner_token(&*sys, "wf-receiver").await),
                 1,
                 Some("orders"),
                 RECHECK * 600,
-                &owner_token(&*sys, "wf-receiver").await,
             )
             .await
         })
@@ -6439,12 +6750,10 @@ async fn two_receivers_in_one_process_share_one_message() {
         let sys = std::sync::Arc::clone(&sys);
         tokio::spawn(async move {
             sys.recv(
-                "wf-receiver",
-                0,
+                support::step_caller("wf-receiver", 0, &owner_token(&*sys, "wf-receiver").await),
                 1,
                 Some("orders"),
                 RECHECK * 5,
-                &owner_token(&*sys, "wf-receiver").await,
             )
             .await
         })
@@ -6453,12 +6762,10 @@ async fn two_receivers_in_one_process_share_one_message() {
         let sys = std::sync::Arc::clone(&sys);
         tokio::spawn(async move {
             sys.recv(
-                "wf-receiver",
-                2,
+                support::step_caller("wf-receiver", 2, &owner_token(&*sys, "wf-receiver").await),
                 3,
                 Some("orders"),
                 RECHECK * 5,
-                &owner_token(&*sys, "wf-receiver").await,
             )
             .await
         })
@@ -6539,12 +6846,14 @@ async fn two_receivers_cannot_take_the_same_message() {
         .map(|sys| {
             tokio::spawn(async move {
                 sys.recv(
-                    "wf-receiver",
-                    0,
+                    support::step_caller(
+                        "wf-receiver",
+                        0,
+                        &owner_token(&*sys, "wf-receiver").await,
+                    ),
                     1,
                     Some("orders"),
                     RECHECK * 600,
-                    &owner_token(&*sys, "wf-receiver").await,
                 )
                 .await
             })
@@ -6626,8 +6935,13 @@ async fn stage_a_take_behind_a_rival(
     let receiving = {
         let sys = std::sync::Arc::clone(sys);
         tokio::spawn(async move {
-            sys.recv("wf-receiver", 0, 1, Some("orders"), timeout, &owner)
-                .await
+            sys.recv(
+                support::step_caller("wf-receiver", 0, &owner),
+                1,
+                Some("orders"),
+                timeout,
+            )
+            .await
         })
     };
     let mut deadline_recorded = false;
@@ -6856,7 +7170,12 @@ async fn a_recv_whose_message_was_taken_past_its_deadline_records_nothing_receiv
     let began = Timestamp::now();
     let replayed = tokio::time::timeout(
         RECHECK * 10,
-        sys.recv("wf-receiver", 0, 1, Some("orders"), RECHECK * 600, &owner),
+        sys.recv(
+            support::step_caller("wf-receiver", 0, &owner),
+            1,
+            Some("orders"),
+            RECHECK * 600,
+        ),
     )
     .await
     .expect("a replay waited for a message instead of returning the recorded timeout")
@@ -6889,8 +7208,13 @@ async fn a_waiting_recv_whose_workflow_changed_hands_leaves_the_message() {
     let receiving = {
         let sys = std::sync::Arc::clone(&sys);
         tokio::spawn(async move {
-            sys.recv("wf-receiver", 0, 1, Some("orders"), RECHECK * 600, &owner)
-                .await
+            sys.recv(
+                support::step_caller("wf-receiver", 0, &owner),
+                1,
+                Some("orders"),
+                RECHECK * 600,
+            )
+            .await
         })
     };
     let mut deadline_recorded = false;
@@ -6957,7 +7281,12 @@ async fn a_cancelled_receiver_stops_rather_than_waiting() {
 
     let err = tokio::time::timeout(
         RECHECK * 10,
-        sys.recv("wf-receiver", 0, 1, Some("orders"), RECHECK * 600, &owner),
+        sys.recv(
+            support::step_caller("wf-receiver", 0, &owner),
+            1,
+            Some("orders"),
+            RECHECK * 600,
+        ),
     )
     .await
     .expect("a cancelled receiver waited out its timeout instead of stopping")
@@ -6990,12 +7319,10 @@ async fn a_recovered_recv_resumes_the_original_deadline() {
     let taken = tokio::time::timeout(
         RECHECK * 10,
         sys.recv(
-            "wf-receiver",
-            0,
+            support::step_caller("wf-receiver", 0, &owner_token(&sys, "wf-receiver").await),
             1,
             Some("orders"),
             RECHECK * 600,
-            &owner_token(&sys, "wf-receiver").await,
         ),
     )
     .await
@@ -7018,7 +7345,12 @@ async fn a_zero_timeout_read_records_no_deadline() {
     let owner = owner_token(&sys, "wf-reader").await;
 
     let taken = sys
-        .recv("wf-reader", 0, 1, None, std::time::Duration::ZERO, &owner)
+        .recv(
+            support::step_caller("wf-reader", 0, &owner),
+            1,
+            None,
+            std::time::Duration::ZERO,
+        )
         .await
         .unwrap();
     assert_eq!(taken, None);
@@ -7031,6 +7363,7 @@ async fn a_zero_timeout_read_records_no_deadline() {
                 workflow_id: "wf-reader",
                 step_id: 2,
                 timeout_step_id: 3,
+                codec: &support::TestCodec,
                 owner_xid: &owner,
             }),
         )
@@ -7082,7 +7415,12 @@ async fn a_zero_timeout_read_ignores_a_deadline_an_earlier_build_recorded() {
 
     let taken = tokio::time::timeout(
         RECHECK * 10,
-        sys.recv("wf-reader", 0, 1, None, std::time::Duration::ZERO, &owner),
+        sys.recv(
+            support::step_caller("wf-reader", 0, &owner),
+            1,
+            None,
+            std::time::Duration::ZERO,
+        ),
     )
     .await
     .expect("the receive waited for the recorded deadline")
@@ -7098,6 +7436,7 @@ async fn a_zero_timeout_read_ignores_a_deadline_an_earlier_build_recorded() {
                 workflow_id: "wf-reader",
                 step_id: 2,
                 timeout_step_id: 3,
+                codec: &support::TestCodec,
                 owner_xid: &owner,
             }),
         ),
@@ -7162,12 +7501,10 @@ async fn a_capped_recv_does_not_hold_its_permit_across_the_wait() {
         let sys = std::sync::Arc::clone(&sys);
         tokio::spawn(async move {
             sys.recv(
-                "wf-receiver",
-                0,
+                support::step_caller("wf-receiver", 0, &owner_token(&*sys, "wf-receiver").await),
                 1,
                 Some("never-sent"),
                 RECHECK * 600,
-                &owner_token(&*sys, "wf-receiver").await,
             )
             .await
         })
@@ -7177,12 +7514,10 @@ async fn a_capped_recv_does_not_hold_its_permit_across_the_wait() {
     let taken = tokio::time::timeout(
         RECHECK * 10,
         sys.recv(
-            "wf-other",
-            0,
+            support::step_caller("wf-other", 0, &owner_token(&*sys, "wf-other").await),
             1,
             None,
             RECHECK * 600,
-            &owner_token(&*sys, "wf-other").await,
         ),
     )
     .await
@@ -7257,12 +7592,10 @@ async fn a_listener_delivers_a_message_sooner_than_the_interval_allows() {
         let sys = std::sync::Arc::clone(&sys);
         tokio::spawn(async move {
             sys.recv(
-                "wf-receiver",
-                0,
+                support::step_caller("wf-receiver", 0, &owner_token(&*sys, "wf-receiver").await),
                 1,
                 Some("orders"),
                 RECHECK * 600,
-                &owner_token(&*sys, "wf-receiver").await,
             )
             .await
         })
@@ -7326,12 +7659,10 @@ async fn a_message_that_notified_nobody_is_found_on_reconnect() {
         let sys = std::sync::Arc::clone(&sys);
         tokio::spawn(async move {
             sys.recv(
-                "wf-receiver",
-                0,
+                support::step_caller("wf-receiver", 0, &owner_token(&*sys, "wf-receiver").await),
                 1,
                 Some("orders"),
                 RECHECK * 600,
-                &owner_token(&*sys, "wf-receiver").await,
             )
             .await
         })
@@ -7471,12 +7802,14 @@ async fn an_event_set_elsewhere_arrives_sooner_than_the_interval_allows() {
     let published = Timestamp::now();
     writer
         .set_event(
-            "wf-publisher",
-            0,
+            support::step_caller(
+                "wf-publisher",
+                0,
+                &owner_token(&writer, "wf-publisher").await,
+            ),
             "ready",
             "\"go\"",
             Some(PORTABLE_JSON),
-            &owner_token(&writer, "wf-publisher").await,
         )
         .await
         .unwrap();
@@ -7521,13 +7854,11 @@ async fn a_stream_write_is_pushed_where_the_trigger_used_to_publish() {
     .await
     .unwrap();
     sys.write_stream(
-        "wf-producer",
-        0,
+        support::step_caller("wf-producer", 0, &owner_token(&sys, "wf-producer").await),
         "progress",
         "\"a\"",
         Some(PORTABLE_JSON),
         WrittenBy::Workflow,
-        &owner_token(&sys, "wf-producer").await,
     )
     .await
     .unwrap();
@@ -7573,12 +7904,10 @@ async fn a_close_pushes_what_the_window_was_still_holding() {
     .await
     .unwrap();
     sys.set_event(
-        "wf-publisher",
-        0,
+        support::step_caller("wf-publisher", 0, &owner_token(&sys, "wf-publisher").await),
         "ready",
         "\"go\"",
         Some(PORTABLE_JSON),
-        &owner_token(&sys, "wf-publisher").await,
     )
     .await
     .unwrap();
@@ -7630,12 +7959,10 @@ async fn a_write_wakes_a_waiter_in_its_own_process_with_nothing_pushing() {
 
     let published = Timestamp::now();
     sys.set_event(
-        "wf-publisher",
-        0,
+        support::step_caller("wf-publisher", 0, &owner_token(&*sys, "wf-publisher").await),
         "ready",
         "\"go\"",
         Some(PORTABLE_JSON),
-        &owner_token(&*sys, "wf-publisher").await,
     )
     .await
     .unwrap();
@@ -8349,12 +8676,10 @@ async fn a_fork_sees_the_event_values_as_of_its_start_step() {
     // The same key set three times, at steps 0, 1 and 2.
     for (step_id, value) in [(0, "\"first\""), (1, "\"second\""), (2, "\"third\"")] {
         sys.set_event(
-            "wf-events",
-            step_id,
+            support::step_caller("wf-events", step_id, &owner_token(&sys, "wf-events").await),
             "progress",
             value,
             None,
-            &owner_token(&sys, "wf-events").await,
         )
         .await
         .unwrap();
@@ -8897,12 +9222,10 @@ async fn a_read_deadline_too_far_out_to_store_never_elapses() {
     let (sys, _db) = sysdb().await;
     publisher_and_reader(&sys, "wf-publisher", "wf-reader").await;
     sys.set_event(
-        "wf-publisher",
-        0,
+        support::step_caller("wf-publisher", 0, &owner_token(&sys, "wf-publisher").await),
         "progress",
         "50",
         None,
-        &owner_token(&sys, "wf-publisher").await,
     )
     .await
     .unwrap();
@@ -8916,6 +9239,7 @@ async fn a_read_deadline_too_far_out_to_store_never_elapses() {
                 workflow_id: "wf-reader",
                 step_id: 0,
                 timeout_step_id: 1,
+                codec: &support::TestCodec,
                 owner_xid: &owner_token(&sys, "wf-reader").await,
             }),
         )
@@ -10085,13 +10409,11 @@ async fn a_stream_offset_reads_back_with_its_producers_status() {
     .await
     .unwrap();
     sys.write_stream(
-        "wf-stream",
-        0,
+        support::step_caller("wf-stream", 0, &owner_token(&sys, "wf-stream").await),
         "progress",
         "\"a\"",
         Some(PORTABLE_JSON),
         WrittenBy::Workflow,
-        &owner_token(&sys, "wf-stream").await,
     )
     .await
     .unwrap();
@@ -10179,22 +10501,18 @@ async fn a_closed_stream_reports_its_sentinel_like_any_other_value() {
     .await
     .unwrap();
     sys.write_stream(
-        "wf-stream",
-        0,
+        support::step_caller("wf-stream", 0, &owner_token(&sys, "wf-stream").await),
         "progress",
         "\"a\"",
         Some(PORTABLE_JSON),
         WrittenBy::Workflow,
-        &owner_token(&sys, "wf-stream").await,
     )
     .await
     .unwrap();
     sys.close_stream(
-        "wf-stream",
-        1,
+        support::step_caller("wf-stream", 1, &owner_token(&sys, "wf-stream").await),
         "progress",
         WrittenBy::Workflow,
-        &owner_token(&sys, "wf-stream").await,
     )
     .await
     .unwrap();
@@ -10236,23 +10554,19 @@ async fn the_pages_of_a_stream_read_back_as_the_stream() {
     .unwrap();
     for (step_id, value) in [(0, "\"a\""), (1, "\"b\""), (2, "\"c\"")] {
         sys.write_stream(
-            "wf-stream",
-            step_id,
+            support::step_caller("wf-stream", step_id, &owner_token(&sys, "wf-stream").await),
             "progress",
             value,
             Some(PORTABLE_JSON),
             WrittenBy::Workflow,
-            &owner_token(&sys, "wf-stream").await,
         )
         .await
         .unwrap();
     }
     sys.close_stream(
-        "wf-stream",
-        3,
+        support::step_caller("wf-stream", 3, &owner_token(&sys, "wf-stream").await),
         "progress",
         WrittenBy::Workflow,
-        &owner_token(&sys, "wf-stream").await,
     )
     .await
     .unwrap();
@@ -10416,13 +10730,11 @@ async fn a_write_wakes_a_waiting_read() {
     };
     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     sys.write_stream(
-        "wf-live",
-        0,
+        support::step_caller("wf-live", 0, &owner_token(&*sys, "wf-live").await),
         "progress",
         "\"late\"",
         Some(PORTABLE_JSON),
         WrittenBy::Workflow,
-        &owner_token(&*sys, "wf-live").await,
     )
     .await
     .unwrap();
@@ -10465,13 +10777,11 @@ async fn finished_stream_writer(
     .unwrap();
     for (step_id, value) in (0..).zip(values) {
         sys.write_stream(
-            workflow_id,
-            step_id,
+            support::step_caller(workflow_id, step_id, &owner_token(sys, workflow_id).await),
             "progress",
             value,
             Some(PORTABLE_JSON),
             WrittenBy::Workflow,
-            &owner_token(sys, workflow_id).await,
         )
         .await
         .unwrap();
@@ -10479,11 +10789,9 @@ async fn finished_stream_writer(
     if close {
         let step_id = i32::try_from(values.len()).unwrap();
         sys.close_stream(
-            workflow_id,
-            step_id,
+            support::step_caller(workflow_id, step_id, &owner_token(sys, workflow_id).await),
             "progress",
             WrittenBy::Workflow,
-            &owner_token(sys, workflow_id).await,
         )
         .await
         .unwrap();
@@ -10527,13 +10835,11 @@ async fn a_rewind_keeps_stream_entries_and_the_rerun_appends_after_them() {
     claim_as(&db, "wf-rewind-stream", "rerun").await;
     for (step_id, value) in [(0, "\"a2\""), (1, "\"b2\"")] {
         sys.write_stream(
-            "wf-rewind-stream",
-            step_id,
+            support::step_caller("wf-rewind-stream", step_id, "rerun"),
             "progress",
             value,
             Some(PORTABLE_JSON),
             WrittenBy::Workflow,
-            "rerun",
         )
         .await
         .unwrap();
@@ -10573,13 +10879,11 @@ async fn a_rewind_past_a_close_reopens_the_stream() {
 
     claim_as(&db, "wf-reopened", "rerun").await;
     sys.write_stream(
-        "wf-reopened",
-        0,
+        support::step_caller("wf-reopened", 0, "rerun"),
         "progress",
         "\"a2\"",
         Some(PORTABLE_JSON),
         WrittenBy::Workflow,
-        "rerun",
     )
     .await
     .unwrap();
@@ -10625,13 +10929,11 @@ async fn a_rewind_deletes_only_a_close_labelled_as_one() {
     .await
     .unwrap();
     sys.write_stream(
-        "wf-lookalike",
-        0,
+        support::step_caller("wf-lookalike", 0, &owner_token(&sys, "wf-lookalike").await),
         "progress",
         dbos::sysdb::STREAM_CLOSED,
         Some("some_other_json"),
         WrittenBy::Workflow,
-        &owner_token(&sys, "wf-lookalike").await,
     )
     .await
     .unwrap();
@@ -10806,13 +11108,11 @@ async fn capped_stream_reads_do_not_block_each_other() {
     .await
     .unwrap();
     sys.write_stream(
-        "wf-stream",
-        0,
+        support::step_caller("wf-stream", 0, &owner_token(&*sys, "wf-stream").await),
         "progress",
         "\"a\"",
         None,
         WrittenBy::Workflow,
-        &owner_token(&*sys, "wf-stream").await,
     )
     .await
     .unwrap();
@@ -10847,13 +11147,11 @@ async fn stream_writes_are_appended_in_order() {
 
     for (step_id, value) in [(0, "\"a\""), (1, "\"b\""), (2, "\"c\"")] {
         sys.write_stream(
-            "wf-stream",
-            step_id,
+            support::step_caller("wf-stream", step_id, &owner_token(&sys, "wf-stream").await),
             "progress",
             value,
             Some(PORTABLE_JSON),
             WrittenBy::Workflow,
-            &owner_token(&sys, "wf-stream").await,
         )
         .await
         .unwrap();
@@ -10869,13 +11167,11 @@ async fn stream_writes_are_appended_in_order() {
     );
     // Two keys are independent streams, each numbered from zero.
     sys.write_stream(
-        "wf-stream",
-        3,
+        support::step_caller("wf-stream", 3, &owner_token(&sys, "wf-stream").await),
         "other",
         "\"z\"",
         None,
         WrittenBy::Workflow,
-        &owner_token(&sys, "wf-stream").await,
     )
     .await
     .unwrap();
@@ -10898,13 +11194,11 @@ async fn a_replayed_stream_write_does_not_append_again() {
 
     for _ in 0..3 {
         sys.write_stream(
-            "wf-replay",
-            0,
+            support::step_caller("wf-replay", 0, &owner_token(&sys, "wf-replay").await),
             "k",
             "\"once\"",
             None,
             WrittenBy::Workflow,
-            &owner_token(&sys, "wf-replay").await,
         )
         .await
         .unwrap();
@@ -10939,13 +11233,11 @@ async fn a_write_from_inside_a_step_records_nothing_of_its_own() {
 
     for _ in 0..3 {
         sys.write_stream(
-            "wf-instep",
-            0,
+            support::step_caller("wf-instep", 0, &owner_token(&sys, "wf-instep").await),
             "k",
             "\"each\"",
             None,
             WrittenBy::Step,
-            &owner_token(&sys, "wf-instep").await,
         )
         .await
         .unwrap();
@@ -10977,22 +11269,18 @@ async fn closing_a_stream_appends_the_sentinel() {
     .unwrap();
 
     sys.write_stream(
-        "wf-close",
-        0,
+        support::step_caller("wf-close", 0, &owner_token(&sys, "wf-close").await),
         "k",
         "\"value\"",
         None,
         WrittenBy::Workflow,
-        &owner_token(&sys, "wf-close").await,
     )
     .await
     .unwrap();
     sys.close_stream(
-        "wf-close",
-        1,
+        support::step_caller("wf-close", 1, &owner_token(&sys, "wf-close").await),
         "k",
         WrittenBy::Workflow,
-        &owner_token(&sys, "wf-close").await,
     )
     .await
     .unwrap();
@@ -11027,11 +11315,9 @@ async fn closing_a_stream_appends_the_sentinel() {
 
     // And closing twice is a replay, not a second sentinel.
     sys.close_stream(
-        "wf-close",
-        1,
+        support::step_caller("wf-close", 1, &owner_token(&sys, "wf-close").await),
         "k",
         WrittenBy::Workflow,
-        &owner_token(&sys, "wf-close").await,
     )
     .await
     .unwrap();
@@ -11057,13 +11343,11 @@ async fn the_sentinel_text_under_another_label_is_an_ordinary_write() {
     .unwrap();
 
     sys.write_stream(
-        "wf-lookalike",
-        0,
+        support::step_caller("wf-lookalike", 0, &owner_token(&sys, "wf-lookalike").await),
         "k",
         dbos::sysdb::STREAM_CLOSED,
         Some("rust_serde"),
         WrittenBy::Workflow,
-        &owner_token(&sys, "wf-lookalike").await,
     )
     .await
     .unwrap();
@@ -11087,13 +11371,11 @@ async fn writing_a_stream_for_a_missing_workflow_is_refused() {
     let (sys, _db) = sysdb().await;
     let result = sys
         .write_stream(
-            "wf-nowhere",
-            0,
+            support::step_caller("wf-nowhere", 0, "any-execution"),
             "k",
             "\"v\"",
             None,
             WrittenBy::Step,
-            "any-execution",
         )
         .await;
     // No execution owns a row that isn't there, so the owner check refuses it first.
@@ -17753,30 +18035,39 @@ async fn a_stale_execution_writes_nothing() {
         id
     ));
     assert!(refused(
-        sys.recv(id, 5, 6, None, std::time::Duration::from_millis(10), stale)
-            .await,
-        id
-    ));
-    assert!(refused(
-        sys.set_event(id, 7, "key", "1", Some(PORTABLE_JSON), stale)
-            .await,
-        id
-    ));
-    assert!(refused(
-        sys.write_stream(
-            id,
-            8,
-            "key",
-            "1",
-            Some(PORTABLE_JSON),
-            WrittenBy::Workflow,
-            stale
+        sys.recv(
+            support::step_caller(id, 5, stale),
+            6,
+            None,
+            std::time::Duration::from_millis(10)
         )
         .await,
         id
     ));
     assert!(refused(
-        sys.close_stream(id, 9, "key", WrittenBy::Step, stale).await,
+        sys.set_event(
+            support::step_caller(id, 7, stale),
+            "key",
+            "1",
+            Some(PORTABLE_JSON)
+        )
+        .await,
+        id
+    ));
+    assert!(refused(
+        sys.write_stream(
+            support::step_caller(id, 8, stale),
+            "key",
+            "1",
+            Some(PORTABLE_JSON),
+            WrittenBy::Workflow
+        )
+        .await,
+        id
+    ));
+    assert!(refused(
+        sys.close_stream(support::step_caller(id, 9, stale), "key", WrittenBy::Step)
+            .await,
         id
     ));
     assert!(refused(
@@ -17806,6 +18097,7 @@ async fn a_stale_execution_writes_nothing() {
                 workflow_id: id,
                 step_id: 12,
                 timeout_step_id: 13,
+                codec: &support::TestCodec,
                 owner_xid: stale,
             }),
         )

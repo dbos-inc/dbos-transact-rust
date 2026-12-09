@@ -791,3 +791,101 @@ async fn running_before_launch_is_refused() {
         "{err}"
     );
 }
+
+/// **A durable primitive's failure that a workflow catches is recorded at its step**, so a fork
+/// that replays the workflow takes the same branches, though each call would succeed now: an event
+/// write, an event read, a receive and a stream write, each failing once, permanently, in its own
+/// work.
+#[tokio::test]
+async fn a_caught_primitive_failure_replays_on_the_same_branch() {
+    use dbos::__test_hooks::{fail_once, points};
+    use dbos::EngineOnly;
+
+    let db = test_database().await;
+    let dbos = DBOS::new(config("caught-primitive-app", &db));
+    let wf = dbos
+        .register_workflow("catches", |own_id: String| async move {
+            let short = Duration::from_millis(100);
+            let mut caught: Vec<String> = Vec::new();
+            if dbos::set_event::<_, EngineOnly>("published", &1_u32)
+                .await
+                .is_err()
+            {
+                caught.push("set_event".to_owned());
+            }
+            if dbos::get_event::<u32, EngineOnly>(&own_id, "published", short)
+                .await
+                .is_err()
+            {
+                caught.push("get_event".to_owned());
+            }
+            if dbos::recv::<String, EngineOnly>(None, short).await.is_err() {
+                caught.push("recv".to_owned());
+            }
+            if dbos::write_stream::<_, EngineOnly>("out", &1_u32)
+                .await
+                .is_err()
+            {
+                caught.push("write_stream".to_owned());
+            }
+            dbos::step("after", || async { Ok::<_, Error>(()) }).await?;
+            Ok::<_, Error>(caught)
+        })
+        .unwrap();
+    dbos.launch().await.expect("launch failed");
+
+    let id = format!("caught-primitive-{}", uuid::Uuid::new_v4());
+    let timeout = || {
+        SysdbError::Backend(BackendError {
+            message: "injected: canceling statement due to statement timeout".to_owned(),
+            sqlstate: Some("57014".to_owned()),
+            kind: BackendErrorKind::Permanent,
+        })
+    };
+    let failing = [
+        points::SET_EVENT,
+        points::GET_EVENT_POLL,
+        points::RECV_POLL,
+        points::WRITE_STREAM,
+    ]
+    .map(|point| fail_once(point, &id, timeout()));
+    let everything = ["set_event", "get_event", "recv", "write_stream"];
+
+    let caught = wf
+        .run_with(
+            id.clone(),
+            RunOptions {
+                workflow_id: Some(&id),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("the workflow failed");
+    assert_eq!(caught, everything);
+    for guard in &failing {
+        assert_eq!(guard.fired(), 1);
+    }
+    drop(failing);
+
+    // From the step after the last primitive, so the fork replays all four from their records.
+    let after = reader(&db)
+        .await
+        .list_workflow_steps(&id, true, None, None, None)
+        .await
+        .expect("read failed")
+        .iter()
+        .find(|step| step.step_name == "after")
+        .expect("the workflow reached its last step")
+        .step_id;
+    let fork = dbos
+        .fork::<Vec<String>, Error>(&id, after)
+        .await
+        .expect("fork failed");
+    let replayed = fork.result().await.expect("the fork failed");
+    assert_eq!(
+        replayed, everything,
+        "the fork caught the same failures, from the records"
+    );
+
+    dbos.shutdown().await;
+}

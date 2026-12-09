@@ -208,12 +208,10 @@ async fn a_replayed_recv_times_out_on_time_off_by(seconds: i64) {
     record_deadline(&sys, &db, id, &owner).await;
 
     let received = waits_on_the_database_clock(sys.recv(
-        id,
-        0,
+        step_caller(id, 0, &owner),
         DEADLINE_STEP,
         Some("nothing-sent"),
         Duration::from_millis(10),
-        &owner,
     ))
     .await
     .unwrap();
@@ -247,6 +245,7 @@ async fn a_replayed_get_event_times_out_on_time_off_by(seconds: i64) {
             workflow_id: id,
             step_id: 0,
             timeout_step_id: DEADLINE_STEP,
+            codec: &dbos_test_support::TestCodec,
             owner_xid: &owner,
         }),
     ))
@@ -353,12 +352,10 @@ async fn a_first_recv_is_timed_on_the_database_clock_off_by(seconds: i64) {
 
     let before = db_now_ms(&db).await;
     let received = waits_on_the_database_clock(sys.recv(
-        id,
-        0,
+        step_caller(id, 0, &owner),
         DEADLINE_STEP,
         Some("nothing-sent"),
         WAIT,
-        &owner,
     ))
     .await
     .unwrap();
@@ -392,6 +389,7 @@ async fn a_first_get_event_is_timed_on_the_database_clock_off_by(seconds: i64) {
             workflow_id: id,
             step_id: 0,
             timeout_step_id: DEADLINE_STEP,
+            codec: &dbos_test_support::TestCodec,
             owner_xid: &owner,
         }),
     ))
@@ -421,7 +419,12 @@ async fn a_zero_timeout_read_is_stamped_on_the_database_clock_off_by(seconds: i6
 
     let before = db_now_ms(&db).await;
     let received = sys
-        .recv(id, 0, 1, Some("nothing-sent"), Duration::ZERO, &owner)
+        .recv(
+            step_caller(id, 0, &owner),
+            1,
+            Some("nothing-sent"),
+            Duration::ZERO,
+        )
         .await
         .unwrap();
     assert_eq!(received, None);
@@ -434,6 +437,7 @@ async fn a_zero_timeout_read_is_stamped_on_the_database_clock_off_by(seconds: i6
                 workflow_id: id,
                 step_id: 2,
                 timeout_step_id: 3,
+                codec: &dbos_test_support::TestCodec,
                 owner_xid: &owner,
             }),
         )
