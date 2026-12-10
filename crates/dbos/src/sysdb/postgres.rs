@@ -3192,7 +3192,7 @@ impl PostgresSystemDatabase {
         conn: &mut sqlx::PgConnection,
         owner: WorkflowOwner<'_>,
     ) -> Result<DatabaseTime, Error> {
-        check_owner_in(conn, self.tables.workflow_status.as_str(), owner).await
+        check_owner_in_table(conn, self.tables.workflow_status.as_str(), owner).await
     }
 
     /// The one statement behind every recorded step, against a caller's connection.
@@ -10183,7 +10183,7 @@ impl PostgresSystemDatabase {
 
 /// [`check_owner_on`](PostgresSystemDatabase::check_owner_on), against `workflow_table`: the quoted,
 /// schema-qualified `workflow_status` table.
-pub(crate) async fn check_owner_in(
+pub(crate) async fn check_owner_in_table(
     conn: &mut sqlx::PgConnection,
     workflow_table: &str,
     owner: WorkflowOwner<'_>,

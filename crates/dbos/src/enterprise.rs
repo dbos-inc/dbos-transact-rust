@@ -575,7 +575,7 @@ impl PostgresAccess {
         conn: &mut sqlx::PgConnection,
         owner: crate::sysdb::types::WorkflowOwner<'_>,
     ) -> std::result::Result<(), crate::sysdb::Error> {
-        crate::sysdb::postgres::check_owner_in(conn, &self.table("workflow_status"), owner)
+        crate::sysdb::postgres::check_owner_in_table(conn, &self.table("workflow_status"), owner)
             .await
             .map(drop)
     }
