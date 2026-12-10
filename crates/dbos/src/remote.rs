@@ -9,8 +9,7 @@ use crate::management::{
 };
 use crate::serialization::{EncodedOutput, PayloadEncoding, Serializer};
 use crate::sysdb::types::{
-    EncodedValue, Message, StepRecord, WorkflowDelay, WorkflowFilter, WorkflowRecord,
-    WorkflowStatus,
+    EncodedValue, Message, StepRecord, WorkflowDelay, WorkflowFilter, WorkflowState, WorkflowStatus,
 };
 
 /// How often a client asks again for an event that is not set yet.
@@ -29,7 +28,7 @@ pub trait ConductorClient: Send + Sync + 'static {
     async fn stop(&self);
 
     /// `list_workflows`, with input, output and error as stored.
-    async fn list_workflows(&self, filter: &WorkflowFilter<'_>) -> Result<Vec<WorkflowRecord>>;
+    async fn list_workflows(&self, filter: &WorkflowFilter<'_>) -> Result<Vec<WorkflowStatus>>;
 
     /// `list_steps`, with each step's output and error as stored.
     async fn list_steps(
@@ -152,7 +151,7 @@ impl Remote {
     pub(crate) async fn list_workflows(
         &self,
         filter: &WorkflowFilter<'_>,
-    ) -> Result<Vec<WorkflowRecord>> {
+    ) -> Result<Vec<WorkflowStatus>> {
         refuse_unlisted_filters(filter)?;
         self.conductor.list_workflows(filter).await
     }
@@ -162,7 +161,7 @@ impl Remote {
         &self,
         workflow_id: &str,
         load_output: bool,
-    ) -> Result<Option<WorkflowRecord>> {
+    ) -> Result<Option<WorkflowStatus>> {
         let filter = WorkflowFilter {
             workflow_ids: vec![workflow_id],
             load_input: false,
@@ -204,21 +203,21 @@ impl Remote {
     /// The outcome of `workflow`, or `None` while it has none.
     fn outcome(
         &self,
-        workflow: WorkflowRecord,
+        workflow: WorkflowStatus,
     ) -> Option<std::result::Result<EncodedOutput, Failure>> {
         let encoding = |serialization: Option<&str>| {
             PayloadEncoding::of(serialization, &self.serializer).map_err(Failure::Control)
         };
         let serialization = workflow.serialization.as_deref();
         let outcome = match workflow.status {
-            WorkflowStatus::Success => match workflow.output {
+            WorkflowState::Success => match workflow.output {
                 None => Err(Failure::Control(withheld("output"))),
                 Some(output) => encoding(serialization).map(|encoding| EncodedOutput {
                     encoded: Some(output),
                     encoding,
                 }),
             },
-            WorkflowStatus::Error => match workflow.error {
+            WorkflowState::Error => match workflow.error {
                 None => Err(Failure::Control(withheld("error"))),
                 Some(error) => encoding(serialization).and_then(|encoding| {
                     Err(Failure::Recorded(EncodedError {
@@ -227,10 +226,10 @@ impl Remote {
                     }))
                 }),
             },
-            WorkflowStatus::Cancelled => Err(Failure::Control(Error::WorkflowCancelled {
+            WorkflowState::Cancelled => Err(Failure::Control(Error::WorkflowCancelled {
                 workflow_id: workflow.workflow_id,
             })),
-            WorkflowStatus::MaxRecoveryAttemptsExceeded => {
+            WorkflowState::MaxRecoveryAttemptsExceeded => {
                 Err(Failure::Control(Error::MaxRecoveryAttemptsExceeded {
                     workflow_id: workflow.workflow_id,
                     recovery_attempts: workflow.recovery_attempts,

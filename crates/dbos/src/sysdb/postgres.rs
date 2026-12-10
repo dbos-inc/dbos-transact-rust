@@ -98,9 +98,9 @@ use super::types::{
     RateLimit, RenameBatching, RenameFrom, Rewind, RewindOptions, ScheduleFilter, ScheduleRecord,
     ScheduleStatus, ScheduleUpdate, StepCaller, StepCodec, StepRecord, StepTiming, StreamRead,
     StreamRecord, Timestamp, UpdatedQueue, UpsertedQueue, VersionInfo, WakeTime, WorkflowDelay,
-    WorkflowFilter, WorkflowIdReusePolicy, WorkflowOwner, WorkflowRecord, WorkflowStatus,
-    WrittenBy, decode_step_value, duration_from_ms, duration_from_secs, duration_to_ms,
-    encode_step_error, encode_step_value, is_valid_application_name,
+    WorkflowFilter, WorkflowIdReusePolicy, WorkflowOwner, WorkflowState, WorkflowStatus, WrittenBy,
+    decode_step_value, duration_from_ms, duration_from_secs, duration_to_ms, encode_step_error,
+    encode_step_value, is_valid_application_name,
 };
 use super::{
     BackendError, BackendErrorKind, DEFAULT_SCHEMA, Error, INTERNAL_QUEUE, NULL_TOPIC,
@@ -1210,7 +1210,7 @@ impl PostgresSystemDatabase {
         &self,
         conn: &mut sqlx::PgConnection,
         rewind: Rewind<'_>,
-        status: &WorkflowStatus,
+        status: &WorkflowState,
         options: &RewindOptions<'_>,
     ) -> Result<(), Error> {
         let Rewind {
@@ -2469,7 +2469,7 @@ fn refuse_unbatchable(workflow: &NewWorkflow<'_>) -> Result<(), Error> {
         })
     };
     match workflow.initial_status() {
-        WorkflowStatus::Enqueued => {}
+        WorkflowState::Enqueued => {}
         status => {
             return refuse(
                 if workflow.queue_name.is_none() {
@@ -2635,10 +2635,10 @@ fn timed_out_sweep_sql(workflow_table: &str) -> String {
 ///
 /// Spelled into the SQL rather than bound, because binding them would cost an array parameter on
 /// a query that runs once per poll interval for the length of every wait. The callers pass the
-/// fixed sets [`ACTIVE`](super::types::WorkflowStatus::ACTIVE) and
-/// [`TERMINAL`](super::types::WorkflowStatus::TERMINAL), but a status can hold any string, so each
+/// fixed sets [`ACTIVE`](super::types::WorkflowState::ACTIVE) and
+/// [`TERMINAL`](super::types::WorkflowState::TERMINAL), but a status can hold any string, so each
 /// literal is escaped all the same.
-fn status_list_sql(statuses: &[WorkflowStatus]) -> String {
+fn status_list_sql(statuses: &[WorkflowState]) -> String {
     statuses
         .iter()
         .map(|status| format!("'{}'", status.as_str().replace('\'', "''")))
@@ -2647,17 +2647,17 @@ fn status_list_sql(statuses: &[WorkflowStatus]) -> String {
 }
 
 /// The statuses that mean a workflow has not finished doing anything yet, as a SQL list:
-/// [`WorkflowStatus::ACTIVE`](super::types::WorkflowStatus::ACTIVE).
+/// [`WorkflowState::ACTIVE`](super::types::WorkflowState::ACTIVE).
 fn active_sql() -> &'static str {
-    static ACTIVE: LazyLock<String> = LazyLock::new(|| status_list_sql(WorkflowStatus::ACTIVE));
+    static ACTIVE: LazyLock<String> = LazyLock::new(|| status_list_sql(WorkflowState::ACTIVE));
     &ACTIVE
 }
 
 /// The statuses that end a wait for a workflow to finish, as a SQL list:
-/// [`WorkflowStatus::TERMINAL`](super::types::WorkflowStatus::TERMINAL). A status this build does
+/// [`WorkflowState::TERMINAL`](super::types::WorkflowState::TERMINAL). A status this build does
 /// not know is in neither list, so it does not end a wait.
 fn terminal_sql() -> &'static str {
-    static TERMINAL: LazyLock<String> = LazyLock::new(|| status_list_sql(WorkflowStatus::TERMINAL));
+    static TERMINAL: LazyLock<String> = LazyLock::new(|| status_list_sql(WorkflowState::TERMINAL));
     &TERMINAL
 }
 
@@ -2666,8 +2666,8 @@ fn terminal_sql() -> &'static str {
 /// Such a wait never ends on its own until the status changes to one this build knows, and the
 /// read that would once have failed naming the status now succeeds, so this is what tells an
 /// operator why a workflow looks stuck.
-fn warn_unknown_status_once(warned: &mut bool, workflow_id: &str, status: &WorkflowStatus) {
-    if !*warned && matches!(status, WorkflowStatus::Unknown(_)) {
+fn warn_unknown_status_once(warned: &mut bool, workflow_id: &str, status: &WorkflowState) {
+    if !*warned && matches!(status, WorkflowState::Unknown(_)) {
         *warned = true;
         tracing::warn!(
             workflow_id,
@@ -3031,10 +3031,10 @@ fn version_from_row(row: &sqlx::postgres::PgRow) -> Result<VersionInfo, Error> {
     })
 }
 
-fn workflow_from_row(row: &sqlx::postgres::PgRow) -> Result<WorkflowRecord, Error> {
-    let status = WorkflowStatus::from(row.try_get::<String, _>("status")?);
+fn workflow_from_row(row: &sqlx::postgres::PgRow) -> Result<WorkflowStatus, Error> {
+    let status = WorkflowState::from(row.try_get::<String, _>("status")?);
 
-    Ok(WorkflowRecord {
+    Ok(WorkflowStatus {
         workflow_id: row.try_get("workflow_uuid")?,
         status,
         name: row.try_get("name")?,
@@ -3145,7 +3145,7 @@ impl PostgresSystemDatabase {
                 });
             };
             let status: String = row.try_get("status")?;
-            if status == WorkflowStatus::Cancelled.as_str() {
+            if status == WorkflowState::Cancelled.as_str() {
                 return Err(Error::WorkflowCancelled {
                     workflow_id: workflow_id.to_owned(),
                 });
@@ -4141,7 +4141,7 @@ impl PostgresSystemDatabase {
         // A queued workflow is not running, so it starts with no attempt counted against it.
         let queued = matches!(
             initial_status,
-            WorkflowStatus::Enqueued | WorkflowStatus::Delayed
+            WorkflowState::Enqueued | WorkflowState::Delayed
         );
         let initial_status = &initial_status;
         let initial_attempts = i64::from(!queued);
@@ -4330,7 +4330,7 @@ impl PostgresSystemDatabase {
             // `BEGIN` round trip and any wait on the row's lock, and so time the deadline late.
             let clock = DatabaseTime::read(row.try_get("db_now")?);
             let recovery_attempts: i64 = row.try_get("recovery_attempts")?;
-            let status = WorkflowStatus::from(row.try_get::<String, _>("status")?);
+            let status = WorkflowState::from(row.try_get::<String, _>("status")?);
             let stored_creator: Option<String> = row.try_get("creator_xid")?;
             let deadline: Option<i64> = row.try_get("workflow_deadline_epoch_ms")?;
             let serialization: Option<String> = row.try_get("serialization")?;
@@ -4751,8 +4751,8 @@ impl PostgresSystemDatabase {
         let rows: Vec<SeedRow> = sqlx::query_as(AssertSqlSafe(format!(
             "SELECT {NOW_MS_SQL}, k.queue_name, k.partition_key, {}, {} \
                  FROM unnest($1::text[], $2::text[]) AS k(queue_name, partition_key)",
-            highest(WorkflowStatus::Enqueued.as_str()),
-            highest(WorkflowStatus::Pending.as_str()),
+            highest(WorkflowState::Enqueued.as_str()),
+            highest(WorkflowState::Pending.as_str()),
         )))
         .bind(&queues)
         .bind(&partition_keys)
@@ -4903,7 +4903,7 @@ impl SystemDatabase for PostgresSystemDatabase {
         .await
     }
 
-    async fn get_workflow(&self, workflow_id: &str) -> Result<Option<WorkflowRecord>, Error> {
+    async fn get_workflow(&self, workflow_id: &str) -> Result<Option<WorkflowStatus>, Error> {
         let workflow_table = &self.tables.workflow_status;
         let select = format!(
             "SELECT {WORKFLOW_COLUMNS}, {} FROM {workflow_table} WHERE workflow_uuid = $1",
@@ -4928,7 +4928,7 @@ impl SystemDatabase for PostgresSystemDatabase {
         &self,
         workflow_id: &str,
         caller: Option<StepCaller<'_>>,
-    ) -> Result<Option<WorkflowRecord>, Error> {
+    ) -> Result<Option<WorkflowStatus>, Error> {
         let workflow_table = &self.tables.workflow_status;
         let select = format!(
             "SELECT {WORKFLOW_COLUMNS}, {} FROM {workflow_table} WHERE workflow_uuid = $1",
@@ -4960,18 +4960,18 @@ impl SystemDatabase for PostgresSystemDatabase {
         &self,
         filter: &WorkflowFilter<'_>,
         caller: Option<StepCaller<'_>>,
-    ) -> Result<Vec<WorkflowRecord>, Error> {
+    ) -> Result<Vec<WorkflowStatus>, Error> {
         let workflow_table = &self.tables.workflow_status;
         // `status` is the one filter whose values are not already strings.
-        let statuses: &[WorkflowStatus] = if filter.queues_only && filter.status.is_empty() {
+        let statuses: &[WorkflowState] = if filter.queues_only && filter.status.is_empty() {
             // A queue listing with no status is the queue's live work, not every row that ever
             // went through one: a finished or cancelled workflow keeps its queue name, and
             // listing it here would bury the work still waiting.
-            WorkflowStatus::ACTIVE
+            WorkflowState::ACTIVE
         } else {
             &filter.status
         };
-        let status: Vec<&str> = statuses.iter().map(WorkflowStatus::as_str).collect();
+        let status: Vec<&str> = statuses.iter().map(WorkflowState::as_str).collect();
         // `LIKE ANY(...)` needs the wildcard appended to each pattern, and `%` and `_` in a
         // caller's prefix would otherwise be wildcards themselves. Escaped out here because it
         // allocates, and nothing about it depends on the attempt.
@@ -5138,7 +5138,7 @@ impl SystemDatabase for PostgresSystemDatabase {
                     }
 
                     let rows = q.build().fetch_all(&mut *conn).await?;
-                    let workflows: Vec<WorkflowRecord> = rows
+                    let workflows: Vec<WorkflowStatus> = rows
                         .iter()
                         .map(workflow_from_row)
                         .collect::<Result<_, _>>()?;
@@ -5285,13 +5285,13 @@ impl SystemDatabase for PostgresSystemDatabase {
 
             match row {
                 Some(row) => {
-                    let status = WorkflowStatus::from(row.try_get::<String, _>("status")?);
+                    let status = WorkflowState::from(row.try_get::<String, _>("status")?);
                     let settled = match status {
-                        WorkflowStatus::Success => Some(AwaitedOutcome::Succeeded {
+                        WorkflowState::Success => Some(AwaitedOutcome::Succeeded {
                             output: row.try_get("output")?,
                             serialization: row.try_get("serialization")?,
                         }),
-                        WorkflowStatus::Error => Some(AwaitedOutcome::Failed {
+                        WorkflowState::Error => Some(AwaitedOutcome::Failed {
                             // A failed workflow with no error is a row no implementation writes:
                             // the status and the payload are set in one transaction. Reported
                             // rather than turned into an empty message, which a caller would try
@@ -5303,8 +5303,8 @@ impl SystemDatabase for PostgresSystemDatabase {
                             })?,
                             serialization: row.try_get("serialization")?,
                         }),
-                        WorkflowStatus::Cancelled => Some(AwaitedOutcome::Cancelled),
-                        WorkflowStatus::MaxRecoveryAttemptsExceeded => {
+                        WorkflowState::Cancelled => Some(AwaitedOutcome::Cancelled),
+                        WorkflowState::MaxRecoveryAttemptsExceeded => {
                             Some(AwaitedOutcome::Parked {
                                 recovery_attempts: row
                                     .try_get::<Option<i64>, _>("recovery_attempts")?
@@ -6234,7 +6234,7 @@ impl SystemDatabase for PostgresSystemDatabase {
                         // status this build does not know may be running too.
                         // `MAX_RECOVERY_ATTEMPTS_EXCEEDED` is terminal and passes, deliberately —
                         // see the trait method.
-                        let status = WorkflowStatus::from(status);
+                        let status = WorkflowState::from(status);
                         if !status.is_terminal() {
                             return Err(Error::WorkflowNotRewindable {
                                 workflow_id: target.workflow_id.to_owned(),
@@ -6484,7 +6484,7 @@ impl SystemDatabase for PostgresSystemDatabase {
                 });
             };
             let status: String = row.try_get("status")?;
-            if status == WorkflowStatus::Cancelled.as_str() {
+            if status == WorkflowState::Cancelled.as_str() {
                 return Err(Error::WorkflowCancelled {
                     workflow_id: workflow_id.to_owned(),
                 });
@@ -6821,7 +6821,7 @@ impl SystemDatabase for PostgresSystemDatabase {
                     workflow_ids: vec![workflow_id.to_owned()],
                 });
             };
-            let status = WorkflowStatus::from(first.try_get::<String, _>("status")?);
+            let status = WorkflowState::from(first.try_get::<String, _>("status")?);
 
             // `streams."offset"` is `NOT NULL`, so a NULL here can only mean the join matched
             // nothing: the range is empty, and the one row is the workflow alone.
@@ -10201,7 +10201,7 @@ pub(crate) async fn check_owner_in(
     .fetch_optional(&mut *conn)
     .await?;
     match current {
-        Some((_, status, _)) if status == WorkflowStatus::Cancelled.as_str() => {
+        Some((_, status, _)) if status == WorkflowState::Cancelled.as_str() => {
             Err(Error::WorkflowCancelled {
                 workflow_id: owner.workflow_id.to_owned(),
             })
@@ -10226,7 +10226,7 @@ mod tests {
     use crate::sysdb::lock_keys::advisory_lock_key;
     use crate::sysdb::types::{
         ChildStartFailed, EncodedValue, ErrorRecord, NewWorkflow, Outcome, StepCaller, StepCodec,
-        StepTiming, Timestamp, WorkflowIdReusePolicy, WorkflowStatus, decode_step_value,
+        StepTiming, Timestamp, WorkflowIdReusePolicy, WorkflowState, decode_step_value,
     };
     use crate::sysdb::{BackendError, BackendErrorKind, Error, SystemDatabase};
     use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
@@ -10246,11 +10246,11 @@ mod tests {
     #[test]
     fn a_status_list_escapes_its_quotes() {
         assert_eq!(
-            status_list_sql(&[WorkflowStatus::Pending, WorkflowStatus::Success]),
+            status_list_sql(&[WorkflowState::Pending, WorkflowState::Success]),
             "'PENDING', 'SUCCESS'"
         );
         assert_eq!(
-            status_list_sql(&[WorkflowStatus::from("x') OR true --")]),
+            status_list_sql(&[WorkflowState::from("x') OR true --")]),
             "'x'') OR true --'"
         );
     }
@@ -11916,9 +11916,9 @@ mod tests {
 
         let before = sys.get_workflow("wf-taken").await.unwrap().unwrap();
         for status in [
-            WorkflowStatus::Pending,
-            WorkflowStatus::Success,
-            WorkflowStatus::Error,
+            WorkflowState::Pending,
+            WorkflowState::Success,
+            WorkflowState::Error,
         ] {
             sqlx::query("UPDATE dbos.workflow_status SET status = $1 WHERE workflow_uuid = $2")
                 .bind(status.as_str())
@@ -12184,7 +12184,7 @@ mod tests {
             .chain(["batch-new".to_owned(), "twice".to_owned()].iter())
         {
             let row = sys.get_workflow(id).await.unwrap().unwrap();
-            assert_eq!(row.status, WorkflowStatus::Enqueued, "{id}");
+            assert_eq!(row.status, WorkflowState::Enqueued, "{id}");
         }
     }
 
@@ -12731,7 +12731,7 @@ mod tests {
         sys.enqueue_workflows(&[full, bare]).await.unwrap();
 
         let row = sys.get_workflow("columns-full").await.unwrap().unwrap();
-        assert_eq!(row.status, WorkflowStatus::Enqueued);
+        assert_eq!(row.status, WorkflowState::Enqueued);
         assert_eq!(row.name.as_deref(), Some("batched"));
         assert_eq!(row.class_name.as_deref(), Some("Class"));
         assert_eq!(row.config_name.as_deref(), Some("config"));

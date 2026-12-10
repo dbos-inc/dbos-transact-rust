@@ -346,7 +346,7 @@ impl Executor {
     /// this call: the API names the pair [`app_name`](Self::app_name) and `app_version`, matching
     /// [`APP_VERSION_ENV`](crate::APP_VERSION_ENV) and the `DBOS__APPVERSION` every DBOS SDK
     /// reads — and so do the `sysdb` types the API hands back, such as
-    /// [`WorkflowRecord`](crate::sysdb::types::WorkflowRecord) — while the `sysdb` types only the
+    /// [`WorkflowStatus`](crate::sysdb::types::WorkflowStatus) — while the `sysdb` types only the
     /// engine writes spell them `application_name` and `application_version` because those are
     /// the columns' own names. The conversion happens where a value crosses into such a type —
     /// `NewWorkflow { application_version: Some(executor.app_version()), .. }` — which is the

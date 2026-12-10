@@ -35,7 +35,7 @@ tokio::task_local! {
 #[derive(Clone)]
 pub(crate) struct Ctx {
     executor: Arc<Executor>,
-    workflow: Arc<WorkflowState>,
+    workflow: Arc<ExecutionState>,
     /// Which step body this context is inside, or `None` in the workflow proper.
     ///
     /// A step is a leaf: the checkpoint it writes stands for everything the body did, so a step
@@ -43,7 +43,7 @@ pub(crate) struct Ctx {
     /// own and every step after it would replay against the wrong slot — a correctness trap rather
     /// than a policy question.
     ///
-    /// **Here rather than on [`WorkflowState`], because the question is about one call stack and
+    /// **Here rather than on [`ExecutionState`], because the question is about one call stack and
     /// not about the workflow.** [`in_step_scope`](Self::in_step_scope) binds it on the context it
     /// rebinds the task-local with, so it is in scope only while that body is being polled: two
     /// steps in flight cannot see each other's, and one that finishes cannot answer for another
@@ -184,7 +184,7 @@ pub(crate) struct StepMarker(u64);
 static NEXT_STEP_MARKER: AtomicU64 = AtomicU64::new(0);
 
 /// The parts of a workflow that outlive any one call within it.
-struct WorkflowState {
+struct ExecutionState {
     workflow_id: String,
     /// The token this execution owns the workflow by, which every write it makes presents.
     ///
@@ -227,7 +227,7 @@ struct WorkflowState {
     starts: Arc<Starts>,
 }
 
-impl WorkflowState {
+impl ExecutionState {
     fn next_step_id(&self) -> i32 {
         self.next_step_id.fetch_add(1, Ordering::Relaxed)
     }
@@ -301,7 +301,7 @@ impl Ctx {
     ) -> Self {
         Self {
             executor,
-            workflow: Arc::new(WorkflowState {
+            workflow: Arc::new(ExecutionState {
                 workflow_id: workflow_id.into(),
                 owner_xid: owner_xid.into(),
                 deadline,
@@ -328,7 +328,7 @@ impl Ctx {
     /// `None`.
     ///
     /// **For callers that only want to look.** `current` hands back an owned `Ctx`, which costs
-    /// three atomic increments and three decrements — the executor, the workflow state, and the
+    /// three atomic increments and three decrements — the executor, the execution state, and the
     /// attempt's cancellation token are each behind an `Arc`. Those refcounts are shared by every
     /// concurrent step of the workflow, so they are exactly the words under contention when steps
     /// run together, and paying for them to answer a question that borrows is waste. A step's
@@ -375,7 +375,7 @@ impl Ctx {
     /// Whether this and `other` are the same *execution* of the same workflow.
     ///
     /// **Identity, not equality of ids.** A workflow id names a row; this asks whether the two
-    /// contexts share one [`WorkflowState`], and therefore one step counter. Two things a matching
+    /// contexts share one [`ExecutionState`], and therefore one step counter. Two things a matching
     /// id would wave through do not share one: a second `DBOS` in the process serving the same id,
     /// which is what [`Error::WrongInstance`](crate::Error::WrongInstance) exists to catch, and a
     /// second *execution* of one id — a recovery re-run — whose counter restarts from zero. A
@@ -692,10 +692,10 @@ mod tests {
     use std::time::Duration;
 
     /// The step counter is the half of the context that needs no executor, so it is tested on
-    /// `WorkflowState` directly. The scoping tests below need a real `Ctx`, so they launch against
+    /// `ExecutionState` directly. The scoping tests below need a real `Ctx`, so they launch against
     /// a leased database rather than faking an executor into existence.
-    fn state() -> WorkflowState {
-        WorkflowState {
+    fn state() -> ExecutionState {
+        ExecutionState {
             workflow_id: "wf-1".to_owned(),
             owner_xid: TEST_OWNER.to_owned(),
             deadline: None,
@@ -841,7 +841,7 @@ mod tests {
 
     /// The deadline reaches everything the workflow calls, including from inside a step.
     ///
-    /// It lives on the shared `WorkflowState` rather than on the `Ctx`, and the difference shows up
+    /// It lives on the shared `ExecutionState` rather than on the `Ctx`, and the difference shows up
     /// exactly here: `in_step_scope` builds a *new* `Ctx` to carry the attempt's cancellation
     /// token, so anything held on the `Ctx` itself would be silently dropped at every step
     /// boundary. A child workflow launched after a step has run must still inherit the budget its
@@ -863,7 +863,7 @@ mod tests {
                     assert_eq!(
                         Ctx::current().expect("inside a step").deadline(),
                         Some(deadline),
-                        "a step's rebinding shares the workflow state, so the deadline comes with it"
+                        "a step's rebinding shares the execution state, so the deadline comes with it"
                     );
                 })
                 .await;

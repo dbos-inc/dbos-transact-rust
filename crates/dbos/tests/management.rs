@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use dbos::sysdb::postgres::{PostgresSystemDatabase, Settings};
-use dbos::sysdb::types::{WorkflowFilter, WorkflowStatus};
+use dbos::sysdb::types::{WorkflowFilter, WorkflowState};
 use dbos::sysdb::{self, SystemDatabase};
 use dbos::{
     Children, Client, ClientConfig, Config, DBOS, EngineOnly, Error, Fork, ForkOptions,
@@ -106,7 +106,7 @@ async fn resuming_puts_a_workflow_on_a_queue_that_runs_it() {
         .await
         .expect("read failed")
         .expect("the row is missing");
-    assert_eq!(row.status, WorkflowStatus::Enqueued);
+    assert_eq!(row.status, WorkflowState::Enqueued);
     assert_eq!(row.queue_name.as_deref(), Some("a-queue-with-no-row"));
     assert_eq!(ran.load(Ordering::SeqCst), 0, "a resume left its queue");
 
@@ -206,7 +206,7 @@ async fn forking_from_the_beginning_runs_the_workflow_again_under_a_new_id() {
             .expect("read failed")
             .expect("the row is missing")
             .status,
-        WorkflowStatus::Error,
+        WorkflowState::Error,
         "forking changed the source's outcome"
     );
 
@@ -656,7 +656,7 @@ async fn a_resume_refuses_an_empty_queue_or_partition_key() {
         .await
         .expect("read failed")
         .expect("the row is missing");
-    assert_eq!(row.status, WorkflowStatus::Cancelled, "a refusal moved it");
+    assert_eq!(row.status, WorkflowState::Cancelled, "a refusal moved it");
     assert_eq!(row.queue_name.as_deref(), Some("no-runner-here"));
 
     client.close().await;
@@ -766,7 +766,7 @@ async fn a_fork_onto_a_partitioned_queue_carries_the_key_it_is_given() {
     );
     assert_eq!(
         unkeyed_row.status,
-        WorkflowStatus::Enqueued,
+        WorkflowState::Enqueued,
         "a partitioned sweep claimed a row belonging to no partition"
     );
 
@@ -964,7 +964,7 @@ async fn a_permanent_failure_of_a_management_call_is_recorded_and_replayed() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(row.status, WorkflowStatus::Error);
+    assert_eq!(row.status, WorkflowState::Error);
 
     // With the cause gone, a replay still gives back the recorded failure and cancels nothing.
     sqlx::query(sqlx::AssertSqlSafe(format!(
@@ -987,7 +987,7 @@ async fn a_permanent_failure_of_a_management_call_is_recorded_and_replayed() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(victim.status, WorkflowStatus::Enqueued);
+    assert_eq!(victim.status, WorkflowState::Enqueued);
 
     dbos.shutdown().await;
 }
@@ -1334,7 +1334,7 @@ async fn cancelling_makes_a_workflow_terminal_and_leaves_it_resumable() {
             .expect("read failed")
             .expect("the row is missing")
             .status,
-        WorkflowStatus::Cancelled,
+        WorkflowState::Cancelled,
     );
     assert_eq!(ran.load(Ordering::SeqCst), 0, "a cancelled workflow ran");
 
@@ -1460,7 +1460,7 @@ async fn cancelling_a_tree_reaches_the_children() {
                 .expect("read failed")
                 .expect("the row is missing")
                 .status,
-            WorkflowStatus::Cancelled,
+            WorkflowState::Cancelled,
             "{workflow_id} was not cancelled",
         );
     }
@@ -1779,7 +1779,7 @@ async fn listing_workflows_narrows_by_the_filter() {
     let by_name = dbos
         .list_workflows(&WorkflowFilter {
             names: vec!["succeeds"],
-            status: vec![WorkflowStatus::Success],
+            status: vec![WorkflowState::Success],
             ..WorkflowFilter::default()
         })
         .await
@@ -2272,7 +2272,7 @@ async fn a_workflow_can_be_retrieved_by_id() {
     assert_eq!(handle.workflow_id(), id);
     assert_eq!(
         handle.status().await.expect("status failed").status,
-        WorkflowStatus::Success
+        WorkflowState::Success
     );
     assert_eq!(handle.result().await.expect("the workflow failed"), 6);
 
@@ -2356,7 +2356,7 @@ async fn a_delayed_workflow_can_be_released_sooner() {
             .expect("read failed")
             .expect("the row is missing")
             .status,
-        WorkflowStatus::Delayed,
+        WorkflowState::Delayed,
     );
     assert_eq!(ran.load(Ordering::SeqCst), 0);
 
@@ -2686,7 +2686,7 @@ async fn management_calls_from_inside_a_workflow_are_recorded_as_steps() {
             .expect("read failed")
             .expect("the row is missing")
             .status,
-        WorkflowStatus::Cancelled,
+        WorkflowState::Cancelled,
     );
 
     let steps = reader
@@ -2731,7 +2731,7 @@ async fn a_management_checkpoint_is_in_the_configured_serializer_and_replays_by_
                             ..WorkflowFilter::default()
                         })
                         .await?;
-                    Ok::<Vec<WorkflowStatus>, Error>(rows.into_iter().map(|r| r.status).collect())
+                    Ok::<Vec<WorkflowState>, Error>(rows.into_iter().map(|r| r.status).collect())
                 }
             }
         })
@@ -2749,7 +2749,7 @@ async fn a_management_checkpoint_is_in_the_configured_serializer_and_replays_by_
         )
         .await
         .expect("the lister failed");
-    assert_eq!(seen, [WorkflowStatus::Pending]);
+    assert_eq!(seen, [WorkflowState::Pending]);
 
     let steps = reader(&db)
         .await
@@ -2775,12 +2775,12 @@ async fn a_management_checkpoint_is_in_the_configured_serializer_and_replays_by_
     .expect("retag failed");
 
     let forked = dbos
-        .fork::<Vec<WorkflowStatus>, EngineOnly>(id, 1)
+        .fork::<Vec<WorkflowState>, EngineOnly>(id, 1)
         .await
         .expect("fork failed");
     assert_eq!(
         forked.result().await.expect("the fork failed"),
-        [WorkflowStatus::Pending],
+        [WorkflowState::Pending],
         "the fork re-ran the listing instead of replaying the portable_json checkpoint"
     );
 
@@ -2794,7 +2794,7 @@ async fn a_management_checkpoint_is_in_the_configured_serializer_and_replays_by_
     .await
     .expect("retag failed");
     let unreadable = dbos
-        .fork::<Vec<WorkflowStatus>, EngineOnly>(id, 1)
+        .fork::<Vec<WorkflowState>, EngineOnly>(id, 1)
         .await
         .expect("fork failed");
     match tokio::time::timeout(Duration::from_secs(60), unreadable.result()).await {
@@ -2931,7 +2931,7 @@ async fn a_replayed_fork_returns_the_id_it_recorded_and_does_not_fork_again() {
             .await
             .expect("read failed")
             .expect("the row is missing");
-        if row.status == WorkflowStatus::Success {
+        if row.status == WorkflowState::Success {
             break row.output.expect("a successful workflow has an output");
         }
         assert!(
@@ -3195,7 +3195,7 @@ async fn a_workflow_cannot_cancel_or_resume_itself() {
     assert!(cancelled.contains("cannot cancel itself"), "{cancelled}");
     assert!(resumed.contains("cannot resume itself"), "{resumed}");
     let row = reader(&db).await.get_workflow(id).await.unwrap().unwrap();
-    assert_eq!(row.status, WorkflowStatus::Success);
+    assert_eq!(row.status, WorkflowState::Success);
 
     dbos.shutdown().await;
 }
@@ -3253,7 +3253,7 @@ async fn a_step_cannot_cancel_or_resume_its_own_workflow() {
     assert!(cancelled.contains("cannot cancel itself"), "{cancelled}");
     assert!(resumed.contains("cannot resume itself"), "{resumed}");
     let row = reader(&db).await.get_workflow(id).await.unwrap().unwrap();
-    assert_eq!(row.status, WorkflowStatus::Success);
+    assert_eq!(row.status, WorkflowState::Success);
 
     dbos.shutdown().await;
 }
@@ -3309,7 +3309,7 @@ async fn a_workflow_cannot_cancel_an_ancestors_tree() {
         "{message}"
     );
     let row = reader(&db).await.get_workflow(root).await.unwrap().unwrap();
-    assert_eq!(row.status, WorkflowStatus::Success);
+    assert_eq!(row.status, WorkflowState::Success);
 
     dbos.shutdown().await;
 }
@@ -3372,7 +3372,7 @@ async fn a_refused_self_cancel_is_recorded_and_replayed() {
         .expect("the fork failed");
     assert_eq!(replayed, original, "the fork replays the recorded refusal");
     let row = reader(&db).await.get_workflow(id).await.unwrap().unwrap();
-    assert_eq!(row.status, WorkflowStatus::Success, "nothing cancelled it");
+    assert_eq!(row.status, WorkflowState::Success, "nothing cancelled it");
 
     dbos.shutdown().await;
 }
@@ -3563,9 +3563,9 @@ async fn self_targeting_is_refused_through_any_ancestor_and_among_other_ids() {
     assert!(messages[2].contains("cannot cancel itself"), "{messages:?}");
     assert!(messages[3].contains("cannot resume itself"), "{messages:?}");
     for (id, status) in [
-        (root, WorkflowStatus::Success),
-        (held, WorkflowStatus::Delayed),
-        (stopped, WorkflowStatus::Cancelled),
+        (root, WorkflowState::Success),
+        (held, WorkflowState::Delayed),
+        (stopped, WorkflowState::Cancelled),
     ] {
         let row = reader(&db).await.get_workflow(id).await.unwrap().unwrap();
         assert_eq!(row.status, status, "{id} was moved");
@@ -3633,7 +3633,7 @@ async fn a_client_inside_a_workflow_may_cancel_that_workflow() {
     );
     let reader = reader(&db).await;
     let row = reader.get_workflow(id).await.unwrap().unwrap();
-    assert_eq!(row.status, WorkflowStatus::Cancelled);
+    assert_eq!(row.status, WorkflowState::Cancelled);
     assert!(
         reader
             .list_workflow_steps(id, true, None, None, None)
@@ -3817,7 +3817,7 @@ async fn management_through_another_instance_from_inside_a_workflow_is_refused()
             .expect("read failed")
             .expect("the row is missing")
             .status,
-        WorkflowStatus::Enqueued,
+        WorkflowState::Enqueued,
         "the target moved even though the cancel was refused",
     );
     assert!(
@@ -4968,7 +4968,7 @@ async fn the_free_management_calls_inside_a_step_record_nothing_of_their_own() {
             .unwrap()
             .unwrap()
             .status,
-        WorkflowStatus::Cancelled,
+        WorkflowState::Cancelled,
     );
     let steps = reader
         .list_workflow_steps(operator_id, false, None, None, None)

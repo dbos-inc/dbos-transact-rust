@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use dbos::sysdb::postgres::{PostgresSystemDatabase, Settings};
-use dbos::sysdb::types::{NewQueue, OnExistingQueue, WorkflowStatus};
+use dbos::sysdb::types::{NewQueue, OnExistingQueue, WorkflowState};
 use dbos::sysdb::{INTERNAL_QUEUE, SystemDatabase};
 use dbos::{
     Change, Config, DBOS, DuplicationPolicy, Error, QueueChange, QueueConflict, QueueOptions,
@@ -408,7 +408,7 @@ async fn a_limit_of_zero_pauses_a_queue_until_it_is_raised() {
                     .expect("read failed")
                     .expect("the row is missing")
                     .status,
-                WorkflowStatus::Enqueued,
+                WorkflowState::Enqueued,
                 "{name}: a queue paused at 0 dequeued a workflow"
             );
         }
@@ -687,7 +687,7 @@ async fn an_enqueued_workflow_is_dispatched_by_the_runner() {
         .await
         .expect("read failed")
         .expect("the row is missing");
-    assert_eq!(row.status, WorkflowStatus::Success);
+    assert_eq!(row.status, WorkflowState::Success);
     assert_eq!(
         row.queue_name.as_deref(),
         Some("demo-queue"),
@@ -867,7 +867,7 @@ async fn a_dequeue_parks_a_workflow_past_its_recovery_limit() {
     let parked = dbos::__rt::timeout(Duration::from_secs(10), async {
         loop {
             let row = sys.get_workflow("past-the-limit").await.unwrap().unwrap();
-            if row.status != WorkflowStatus::Enqueued && row.status != WorkflowStatus::Pending {
+            if row.status != WorkflowState::Enqueued && row.status != WorkflowState::Pending {
                 return row;
             }
             dbos::__rt::sleep(Duration::from_millis(100)).await;
@@ -875,7 +875,7 @@ async fn a_dequeue_parks_a_workflow_past_its_recovery_limit() {
     })
     .await
     .expect("the workflow past the limit was never dispatched");
-    assert_eq!(parked.status, WorkflowStatus::MaxRecoveryAttemptsExceeded);
+    assert_eq!(parked.status, WorkflowState::MaxRecoveryAttemptsExceeded);
     assert_eq!(
         parked.queue_name.as_deref(),
         Some("dead-letter-queue"),
@@ -1048,7 +1048,7 @@ async fn listen_queues_narrows_what_this_process_dequeues() {
             .expect("read failed")
             .expect("the row is missing")
             .status,
-        WorkflowStatus::Enqueued,
+        WorkflowState::Enqueued,
         "a queue this process does not listen to was drained anyway"
     );
 
@@ -1146,7 +1146,7 @@ async fn an_empty_listen_set_dequeues_from_no_registered_queue() {
             .expect("read failed")
             .expect("the row is missing")
             .status,
-        WorkflowStatus::Enqueued,
+        WorkflowState::Enqueued,
         "an empty listen set drained a registered queue"
     );
 
@@ -1487,7 +1487,7 @@ async fn another_applications_queue_is_not_dequeued_from() {
         .expect("the row is missing");
     assert_eq!(
         row.status,
-        WorkflowStatus::Enqueued,
+        WorkflowState::Enqueued,
         "the workflow left the queue it was enqueued on"
     );
 
@@ -1613,7 +1613,7 @@ async fn an_inherited_deadline_reaches_a_queued_child() {
         .await
         .expect("read failed")
         .expect("the child has no row");
-    assert_eq!(child_row.status, WorkflowStatus::Enqueued);
+    assert_eq!(child_row.status, WorkflowState::Enqueued);
     assert_eq!(
         child_row.deadline,
         Some(parent_deadline),
@@ -1780,7 +1780,7 @@ async fn a_delayed_enqueue_waits_before_it_is_dequeued() {
 
     assert_eq!(
         handle.status().await.expect("status failed").status,
-        WorkflowStatus::Delayed,
+        WorkflowState::Delayed,
         "a delayed enqueue must not be ENQUEUED yet"
     );
     // Comfortably inside the delay, and after a release pass or more: the row is not eligible,

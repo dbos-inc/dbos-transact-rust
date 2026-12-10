@@ -14,7 +14,7 @@ use std::time::{Duration, SystemTime};
 
 use dbos::sysdb::postgres::{PostgresSystemDatabase, Settings};
 use dbos::sysdb::types::{
-    Change, ScheduleFilter, ScheduleStatus, Timestamp, WorkflowFilter, WorkflowStatus,
+    Change, ScheduleFilter, ScheduleStatus, Timestamp, WorkflowFilter, WorkflowState,
 };
 use dbos::sysdb::{INTERNAL_QUEUE, SystemDatabase};
 use dbos::{
@@ -996,7 +996,7 @@ async fn a_schedule_on_a_named_queue_needs_the_queue_and_runs_on_it() {
         .unwrap()
         .unwrap();
     assert_eq!(row.queue_name.as_deref(), Some("schedule-queue"));
-    assert_eq!(row.status, WorkflowStatus::Success);
+    assert_eq!(row.status, WorkflowState::Success);
     dbos.shutdown().await;
 }
 
@@ -1543,7 +1543,7 @@ async fn a_workflow_returning_a_refused_create_ends_in_error() {
         .await
         .unwrap()
         .expect("the row is missing");
-    assert_eq!(row.status, WorkflowStatus::Error, "{row:?}");
+    assert_eq!(row.status, WorkflowState::Error, "{row:?}");
 
     dbos.shutdown().await;
 }

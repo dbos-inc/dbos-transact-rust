@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use dbos::sysdb::SystemDatabase;
 use dbos::sysdb::postgres::{PostgresSystemDatabase, Settings};
-use dbos::sysdb::types::{WorkflowRecord, WorkflowStatus};
+use dbos::sysdb::types::{WorkflowState, WorkflowStatus};
 use dbos::{Config, DBOS, EngineOnly, Error, RewindOptions, RunOptions, StartOptions};
 
 use dbos_test_support::{TestDatabase, test_database};
@@ -65,7 +65,7 @@ async fn starting_a_taken_id_joins_the_existing_run() {
     let first = slow.start_with((), options()).await.expect("start failed");
     assert_eq!(first.workflow_id(), "task-42", "the id is the caller's");
     assert_eq!(first.status().await.expect("status failed").status, {
-        WorkflowStatus::Pending
+        WorkflowState::Pending
     });
 
     // The double-click: same id while the first run is still going.
@@ -95,7 +95,7 @@ async fn starting_a_taken_id_joins_the_existing_run() {
         panic!("expected exactly one workflow, got {}", rows.len())
     };
     assert_eq!(row.workflow_id, "task-42");
-    assert_eq!(row.status, WorkflowStatus::Success);
+    assert_eq!(row.status, WorkflowState::Success);
 
     dbos.shutdown().await;
 }
@@ -143,7 +143,7 @@ async fn a_polling_handle_returns_the_typed_error_the_run_recorded() {
         .expect("start failed");
     assert_eq!(
         joined.status().await.expect("status failed").status,
-        WorkflowStatus::Error
+        WorkflowState::Error
     );
     let err = joined
         .result()
@@ -185,7 +185,7 @@ async fn dropping_the_handle_does_not_stop_the_workflow() {
                 .await
                 .expect("read failed")
                 .expect("the row exists");
-            if row.status == WorkflowStatus::Success {
+            if row.status == WorkflowState::Success {
                 assert_eq!(row.output.as_deref(), Some("9"));
                 return;
             }
@@ -258,7 +258,7 @@ async fn a_handle_over_a_row_this_process_read_reports_its_deletion() {
 #[dbos_test_support::test]
 async fn a_status_read_in_a_workflow_replays_what_the_first_run_read() {
     /// The target's record and the status a step read, `None` where there was no target.
-    type Seen = (Option<WorkflowRecord>, Option<WorkflowStatus>);
+    type Seen = (Option<WorkflowStatus>, Option<WorkflowState>);
 
     fn unless_missing<T>(read: Result<T, Error>) -> Result<Option<T>, Error> {
         match read {
@@ -317,10 +317,10 @@ async fn a_status_read_in_a_workflow_replays_what_the_first_run_read() {
     let (record, in_step) = first;
     let record = record.expect("the target is there");
     assert_eq!(record.workflow_id, "target-1");
-    assert_eq!(record.status, WorkflowStatus::Pending);
+    assert_eq!(record.status, WorkflowState::Pending);
     assert_eq!(record.name.as_deref(), Some("target"));
     assert_eq!(record.input, None, "the record carries the input");
-    assert_eq!(in_step, Some(WorkflowStatus::Pending));
+    assert_eq!(in_step, Some(WorkflowState::Pending));
     let missing = watcher
         .run_with("target-2".to_owned(), named("watcher-2"))
         .await
@@ -361,7 +361,7 @@ async fn a_status_read_in_a_workflow_replays_what_the_first_run_read() {
         .status()
         .await
         .expect("status failed");
-    assert_eq!(now.status, WorkflowStatus::Success);
+    assert_eq!(now.status, WorkflowState::Success);
     assert_eq!((now.input, now.output), (None, None));
 
     // Step 0 replays, and whatever follows it runs again.
@@ -383,12 +383,12 @@ async fn a_status_read_in_a_workflow_replays_what_the_first_run_read() {
     };
     assert_eq!(
         replay("watcher-1").await,
-        (Some(record), Some(WorkflowStatus::Success)),
+        (Some(record), Some(WorkflowState::Success)),
         "only the step reads again"
     );
     assert_eq!(
         replay("watcher-2").await,
-        (None, Some(WorkflowStatus::Success)),
+        (None, Some(WorkflowState::Success)),
         "only the step finds the workflow"
     );
 

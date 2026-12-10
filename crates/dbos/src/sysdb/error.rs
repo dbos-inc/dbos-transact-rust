@@ -6,7 +6,7 @@
 
 use std::borrow::Cow;
 
-use super::types::WorkflowStatus;
+use super::types::WorkflowState;
 
 /// What went wrong talking to the system database.
 ///
@@ -59,7 +59,7 @@ pub enum Error {
         /// The id already in use.
         workflow_id: String,
         /// The existing workflow's status.
-        status: WorkflowStatus,
+        status: WorkflowState,
         /// The existing workflow's name, which may be another function's.
         name: Option<String>,
     },

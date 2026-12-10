@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use dbos::sysdb::SystemDatabase;
 use dbos::sysdb::postgres::{PostgresSystemDatabase, Settings};
-use dbos::sysdb::types::WorkflowStatus;
+use dbos::sysdb::types::WorkflowState;
 use dbos::{Config, DBOS, Error};
 
 use dbos_test_support::{TestDatabase, test_database};
@@ -129,7 +129,7 @@ async fn progress_events_survive_recovery_without_republishing() {
                 .await
                 .expect("read failed")
                 .expect("the row exists");
-            if row.status == WorkflowStatus::Success {
+            if row.status == WorkflowState::Success {
                 return;
             }
             dbos::__rt::sleep(Duration::from_millis(100)).await;

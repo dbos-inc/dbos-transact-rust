@@ -32,7 +32,7 @@ use crate::queue::DEFAULT_POLLING_INTERVAL;
 use crate::sysdb;
 use crate::sysdb::INTERNAL_QUEUE;
 use crate::sysdb::types::{
-    AppScope, DatabaseTime, Dequeued, QueueRecord, Timestamp, WorkflowFilter, WorkflowRecord,
+    AppScope, DatabaseTime, Dequeued, QueueRecord, Timestamp, WorkflowFilter, WorkflowState,
     WorkflowStatus,
 };
 use crate::workflow::{MAX_RECOVERY_ATTEMPTS, Role, spawn_execution, spawn_tracked};
@@ -730,7 +730,7 @@ async fn dispatch_claimed(
 /// bad row.
 async fn dispatch(
     executor: &Arc<Executor>,
-    row: WorkflowRecord,
+    row: WorkflowStatus,
     owner_xid: &str,
     clock: DatabaseTime,
     slot: Option<Slot>,
@@ -894,8 +894,8 @@ enum Admission {
 }
 
 /// The status first, so a row that is no longer `PENDING` is left as it is whatever its count.
-fn admission(status: &WorkflowStatus, recovery_attempts: i64) -> Admission {
-    if *status != WorkflowStatus::Pending {
+fn admission(status: &WorkflowState, recovery_attempts: i64) -> Admission {
+    if *status != WorkflowState::Pending {
         Admission::NotPending
     } else if recovery_attempts > MAX_RECOVERY_ATTEMPTS + 1 {
         Admission::Park
@@ -1050,7 +1050,7 @@ mod tests {
         let held = row().await;
         assert_eq!(
             held.status,
-            WorkflowStatus::Pending,
+            WorkflowState::Pending,
             "a stale claim settled it"
         );
         assert_eq!(held.owner_xid.as_deref(), Some(owner.as_str()));
@@ -1060,7 +1060,7 @@ mod tests {
             .unwrap();
         ran(2).await;
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while row().await.status != WorkflowStatus::Success {
+        while row().await.status != WorkflowState::Success {
             assert!(
                 std::time::Instant::now() < deadline,
                 "the owner's run never recorded its outcome"
@@ -1405,9 +1405,9 @@ mod tests {
     fn a_claimed_row_runs_only_while_pending_and_within_its_attempts() {
         let limit = MAX_RECOVERY_ATTEMPTS + 1;
         for status in [
-            WorkflowStatus::Cancelled,
-            WorkflowStatus::Enqueued,
-            WorkflowStatus::Success,
+            WorkflowState::Cancelled,
+            WorkflowState::Enqueued,
+            WorkflowState::Success,
         ] {
             assert_eq!(admission(&status, 1), Admission::NotPending, "{status}");
             assert_eq!(
@@ -1416,10 +1416,10 @@ mod tests {
                 "{status}"
             );
         }
-        assert_eq!(admission(&WorkflowStatus::Pending, 1), Admission::Run);
-        assert_eq!(admission(&WorkflowStatus::Pending, limit), Admission::Run);
+        assert_eq!(admission(&WorkflowState::Pending, 1), Admission::Run);
+        assert_eq!(admission(&WorkflowState::Pending, limit), Admission::Run);
         assert_eq!(
-            admission(&WorkflowStatus::Pending, limit + 1),
+            admission(&WorkflowState::Pending, limit + 1),
             Admission::Park
         );
     }

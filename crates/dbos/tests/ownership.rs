@@ -7,7 +7,7 @@ use std::time::Duration;
 use tokio::sync::Notify;
 
 use dbos::sysdb::postgres::{PostgresSystemDatabase, Settings};
-use dbos::sysdb::types::WorkflowStatus;
+use dbos::sysdb::types::WorkflowState;
 use dbos::sysdb::{INTERNAL_QUEUE, SystemDatabase};
 use dbos::{Config, DBOS, Error, StartOptions};
 
@@ -91,7 +91,7 @@ impl HandOff {
 }
 
 /// Waits up to ten seconds for `id` to reach `status`.
-async fn wait_for_status(db: &TestDatabase, id: &str, status: WorkflowStatus) {
+async fn wait_for_status(db: &TestDatabase, id: &str, status: WorkflowState) {
     let reader = reader(db).await;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     loop {
@@ -161,7 +161,7 @@ async fn a_hand_off_during_a_step_is_finished_by_the_new_owner(hand_off: HandOff
         .expect("start failed");
     gate.entered.notified().await;
     hand_off.take(&dbos, &db, id).await;
-    wait_for_status(&db, id, WorkflowStatus::Success).await;
+    wait_for_status(&db, id, WorkflowState::Success).await;
 
     gate.release.notify_one();
     let outcome = tokio::time::timeout(Duration::from_secs(10), stale.result())
@@ -246,7 +246,7 @@ async fn a_resume_after_the_body_hears_of_a_cancel_gives_the_owners_outcome() {
     refused.notified().await;
 
     dbos.resume::<u32, Error>(id).await.expect("resume failed");
-    wait_for_status(&db, id, WorkflowStatus::Success).await;
+    wait_for_status(&db, id, WorkflowState::Success).await;
 
     hold.notify_one();
     let outcome = tokio::time::timeout(Duration::from_secs(10), stale.result())
@@ -372,7 +372,7 @@ async fn a_cancelled_workflow_sees_one_error_from_every_call() {
     }
 
     let row = reader(&db).await.get_workflow(id).await.unwrap().unwrap();
-    assert_eq!(row.status, WorkflowStatus::Cancelled);
+    assert_eq!(row.status, WorkflowState::Cancelled);
     assert_eq!(
         step_rows(&db, id).await,
         1,
@@ -435,7 +435,7 @@ async fn a_step_that_outlives_a_cancel_records_nothing() {
     );
     let row = reader(&db).await.get_workflow(id).await.unwrap().unwrap();
     assert_eq!(row.owner_xid, None);
-    assert_eq!(row.status, WorkflowStatus::Cancelled);
+    assert_eq!(row.status, WorkflowState::Cancelled);
 
     let resumed = dbos.resume::<u32, Error>(id).await.expect("resume failed");
     let outcome = tokio::time::timeout(Duration::from_secs(10), resumed.result())
@@ -592,7 +592,7 @@ async fn a_stale_parent_starts_no_child() {
         .expect("start failed");
     gate.entered.notified().await;
     dbos.resume::<(), Error>(id).await.expect("resume failed");
-    wait_for_status(&db, id, WorkflowStatus::Success).await;
+    wait_for_status(&db, id, WorkflowState::Success).await;
     gate.release.notify_one();
     tokio::time::timeout(Duration::from_secs(10), stale.result())
         .await
@@ -655,7 +655,7 @@ async fn concurrent_steps_under_a_hand_off_are_all_the_new_owners() {
     left.entered.notified().await;
     right.entered.notified().await;
     dbos.resume::<u32, Error>(id).await.expect("resume failed");
-    wait_for_status(&db, id, WorkflowStatus::Success).await;
+    wait_for_status(&db, id, WorkflowState::Success).await;
     left.release.notify_one();
     right.release.notify_one();
 
@@ -708,7 +708,7 @@ async fn a_swallowed_conflict_still_yields_the_owners_outcome() {
         .expect("start failed");
     gate.entered.notified().await;
     dbos.resume::<u32, Error>(id).await.expect("resume failed");
-    wait_for_status(&db, id, WorkflowStatus::Success).await;
+    wait_for_status(&db, id, WorkflowState::Success).await;
     gate.release.notify_one();
 
     let outcome = tokio::time::timeout(Duration::from_secs(10), stale.result())

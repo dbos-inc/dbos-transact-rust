@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use dbos::sysdb::SystemDatabase;
 use dbos::sysdb::postgres::{PostgresSystemDatabase, Settings};
-use dbos::sysdb::types::WorkflowStatus;
+use dbos::sysdb::types::WorkflowState;
 use dbos::sysdb::{BackendError, BackendErrorKind, Error as SysdbError, INTERNAL_QUEUE};
 use dbos::{Config, DBOS, Error, QueueRequest, RunOptions, StartOptions, WorkflowIdReusePolicy};
 
@@ -85,7 +85,7 @@ async fn a_rejecting_start_or_enqueue_refuses_a_taken_id() {
                 &refused,
                 Err(Error::SystemDatabase(SysdbError::WorkflowIdInUse {
                     workflow_id,
-                    status: WorkflowStatus::Success,
+                    status: WorkflowState::Success,
                     name: Some(name),
                 })) if workflow_id == id && name == "counted"
             ),
@@ -149,7 +149,7 @@ async fn a_workflow_runs_and_records_its_output() {
     let [row] = &rows[..] else {
         panic!("expected exactly one workflow, got {}", rows.len())
     };
-    assert_eq!(row.status, WorkflowStatus::Success);
+    assert_eq!(row.status, WorkflowState::Success);
     assert_eq!(row.name.as_deref(), Some("double"));
     assert_eq!(row.output.as_deref(), Some("42"));
     assert_eq!(row.input.as_deref(), Some("21"));
@@ -327,7 +327,7 @@ async fn an_application_error_type_round_trips_as_itself() {
         .list_workflows(&Default::default(), None)
         .await
         .expect("read failed");
-    assert_eq!(rows[0].status, WorkflowStatus::Error);
+    assert_eq!(rows[0].status, WorkflowState::Error);
     let recorded: Error<CheckoutError> =
         serde_json::from_str(rows[0].error.as_deref().expect("an error was recorded"))
             .expect("the column holds the application's own error");
@@ -391,7 +391,7 @@ async fn a_foreign_error_is_converted_at_the_boundary() {
         .list_workflows(&Default::default(), None)
         .await
         .expect("read failed");
-    assert_eq!(rows[0].status, WorkflowStatus::Error);
+    assert_eq!(rows[0].status, WorkflowState::Error);
     // The column holds the failure encoded, not stringified, so what comes back out of it is the
     // error itself rather than a description of it.
     let recorded: Error<PaymentError> =
@@ -439,7 +439,7 @@ async fn a_database_failure_is_not_the_workflows_outcome() {
         .expect("read failed");
     assert_eq!(
         rows[0].status,
-        WorkflowStatus::Pending,
+        WorkflowState::Pending,
         "left for a later executor to recover, not recorded as failed"
     );
     assert!(
@@ -490,7 +490,7 @@ async fn nondeterminism_ends_the_workflow() {
         .await
         .expect("read failed")
         .expect("the workflow exists");
-    assert_eq!(row.status, WorkflowStatus::Error);
+    assert_eq!(row.status, WorkflowState::Error);
 
     dbos.shutdown().await;
 }
@@ -623,7 +623,7 @@ async fn a_panicking_workflow_leaves_its_row_pending() {
         .expect("read failed");
     assert_eq!(
         rows[0].status,
-        WorkflowStatus::Pending,
+        WorkflowState::Pending,
         "a panic records nothing: the row is left for recovery, like a crash"
     );
     assert!(rows[0].error.is_none(), "{:?}", rows[0].error);
@@ -666,7 +666,7 @@ async fn the_row_exists_before_the_body_starts() {
         1,
         "the row is written before the body is entered"
     );
-    assert_eq!(rows[0].status, WorkflowStatus::Pending);
+    assert_eq!(rows[0].status, WorkflowState::Pending);
 
     release.notify_one();
     running
@@ -719,7 +719,7 @@ async fn shutdown_cancels_a_running_workflow_and_leaves_it_pending() {
         .expect("read failed");
     assert_eq!(
         rows[0].status,
-        WorkflowStatus::Pending,
+        WorkflowState::Pending,
         "left PENDING on purpose: a later executor recovers it, so nothing is lost"
     );
 
@@ -763,7 +763,7 @@ async fn dropping_the_future_does_not_stop_the_workflow() {
             .list_workflows(&Default::default(), None)
             .await
             .expect("read failed");
-        if rows[0].status == WorkflowStatus::Success {
+        if rows[0].status == WorkflowState::Success {
             assert_eq!(rows[0].output.as_deref(), Some("7"));
             dbos.shutdown().await;
             return;

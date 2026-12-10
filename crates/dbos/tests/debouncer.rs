@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use dbos::sysdb::PORTABLE_JSON;
 use dbos::sysdb::postgres::{PostgresSystemDatabase, Settings};
-use dbos::sysdb::types::{WorkflowFilter, WorkflowRecord, WorkflowStatus};
+use dbos::sysdb::types::{WorkflowFilter, WorkflowState, WorkflowStatus};
 use dbos::sysdb::{Error as SysdbError, INTERNAL_QUEUE, SystemDatabase};
 use dbos::{
     Client, ClientConfig, Config, DBOS, DebounceOptions, Debouncer, DebouncerClient, Error,
@@ -52,7 +52,7 @@ async fn client(app_name: Option<&str>, db: &TestDatabase) -> Client {
     .expect("connect failed")
 }
 
-async fn row(reader: &PostgresSystemDatabase, workflow_id: &str) -> WorkflowRecord {
+async fn row(reader: &PostgresSystemDatabase, workflow_id: &str) -> WorkflowStatus {
     reader
         .get_workflow(workflow_id)
         .await
@@ -60,7 +60,7 @@ async fn row(reader: &PostgresSystemDatabase, workflow_id: &str) -> WorkflowReco
         .unwrap_or_else(|| panic!("workflow {workflow_id} has no row"))
 }
 
-async fn rows_named(reader: &PostgresSystemDatabase, name: &str) -> Vec<WorkflowRecord> {
+async fn rows_named(reader: &PostgresSystemDatabase, name: &str) -> Vec<WorkflowStatus> {
     reader
         .list_workflows(
             &WorkflowFilter {
@@ -267,7 +267,7 @@ async fn the_debounce_timeout_caps_the_total_delay() {
     };
     let first = capped.debounce("key", FOREVER, 1).await.unwrap();
     let held = row(&reader, first.workflow_id()).await;
-    assert_eq!(held.status, WorkflowStatus::Delayed);
+    assert_eq!(held.status, WorkflowState::Delayed);
     let deadline = held.debounce_deadline.expect("the deadline is recorded");
     let delay_until = held.delay_until.expect("the row is delayed");
     assert!(
@@ -328,7 +328,7 @@ async fn a_key_reused_after_release_starts_a_fresh_workflow() {
     let handle = debouncer.debounce("key", FOREVER, 1).await.unwrap();
     let id = handle.workflow_id().to_owned();
     let held = row(&reader, &id).await;
-    assert_eq!(held.status, WorkflowStatus::Delayed);
+    assert_eq!(held.status, WorkflowState::Delayed);
     assert!(held.is_debounced);
     assert_eq!(held.deduplication_id.as_deref(), Some("blocking-key"));
 
@@ -344,7 +344,7 @@ async fn a_key_reused_after_release_starts_a_fresh_workflow() {
 
     // Still running, and the key already cleared by the release.
     let running = row(&reader, &id).await;
-    assert_eq!(running.status, WorkflowStatus::Pending);
+    assert_eq!(running.status, WorkflowState::Pending);
     assert_eq!(running.deduplication_id, None);
 
     let fresh = debouncer
@@ -447,7 +447,7 @@ async fn a_fresh_debounce_inside_a_workflow_replays_without_enqueueing_again() {
     );
 
     let held = row(&reader, &child_id).await;
-    assert_eq!(held.status, WorkflowStatus::Delayed);
+    assert_eq!(held.status, WorkflowState::Delayed);
     assert_eq!(held.parent_workflow_id.as_deref(), Some(parent_id));
     assert_eq!(
         held.deadline, None,
@@ -587,7 +587,7 @@ async fn a_debounce_dropped_while_it_enqueues_still_enqueues_and_records_it() {
     // Enqueued, and recorded at the start's step, so a replay joins it rather than debouncing again.
     let child_id = format!("{parent_id}-1");
     let held = row(&reader, &child_id).await;
-    assert_eq!(held.status, WorkflowStatus::Delayed);
+    assert_eq!(held.status, WorkflowState::Delayed);
     assert_eq!(held.parent_workflow_id.as_deref(), Some(parent_id));
     let steps = reader
         .list_workflow_steps(parent_id, true, None, None, None)
@@ -998,7 +998,7 @@ async fn a_key_held_by_a_workflow_that_is_not_debounced_is_refused() {
         "{error}"
     );
     let untouched = row(&reader, holder.workflow_id()).await;
-    assert_eq!(untouched.status, WorkflowStatus::Enqueued);
+    assert_eq!(untouched.status, WorkflowState::Enqueued);
     assert!(!untouched.is_debounced);
 
     dbos.shutdown().await;
@@ -1069,7 +1069,7 @@ async fn a_key_collision_between_two_workflows_is_refused() {
         .unwrap_err();
     assert!(is_deduplicated(&error), "{error}");
     let victim = row(&reader, held.workflow_id()).await;
-    assert_eq!(victim.status, WorkflowStatus::Delayed);
+    assert_eq!(victim.status, WorkflowState::Delayed);
     assert_eq!(victim.name.as_deref(), Some("colw"));
     assert_eq!(victim.deduplication_id.as_deref(), Some("colw-b-k"));
 
@@ -1220,7 +1220,7 @@ async fn a_debounce_can_target_another_application() {
     };
     let first = debouncer.debounce("k", FOREVER, 1).await.unwrap();
     let held = row(&reader, first.workflow_id()).await;
-    assert_eq!(held.status, WorkflowStatus::Delayed);
+    assert_eq!(held.status, WorkflowState::Delayed);
     assert_eq!(held.app_name.as_deref(), Some("other-app"));
     assert_eq!(
         held.app_version, None,
@@ -1263,8 +1263,8 @@ async fn a_bounce_claims_an_unclaimed_holder_and_another_application_collides() 
     let app_a = client(Some("app-a"), &db).await;
     let app_b = client(Some("app-b"), &db).await;
     let queue = "cross-app-queue";
-    let owner = |record: WorkflowRecord| {
-        assert_eq!(record.status, WorkflowStatus::Delayed);
+    let owner = |record: WorkflowStatus| {
+        assert_eq!(record.status, WorkflowState::Delayed);
         record.app_name
     };
 
@@ -1332,7 +1332,7 @@ async fn a_pinned_id_reused_after_its_workflow_ran_is_a_conflict_not_a_join() {
         .unwrap_err();
     assert!(is_conflicting(&error), "{error}");
     let finished = row(&reader, "pinned-cycle").await;
-    assert_eq!(finished.status, WorkflowStatus::Success);
+    assert_eq!(finished.status, WorkflowState::Success);
     assert_eq!(finished.deduplication_id, None, "the release freed the key");
     // So is another key's fresh enqueue under the same id.
     let error = debouncer
@@ -1543,7 +1543,7 @@ async fn a_portable_bounce_over_a_native_row_replaces_input_and_tag_together() {
     let second = portable.debounce("key", FOREVER, 2).await.unwrap();
     assert_eq!(second.workflow_id(), first.workflow_id(), "coalesced");
     let after = row(&reader, first.workflow_id()).await;
-    assert_eq!(after.status, WorkflowStatus::Delayed);
+    assert_eq!(after.status, WorkflowState::Delayed);
     assert_eq!(after.serialization.as_deref(), Some(PORTABLE_JSON));
     assert_ne!(after.input, before.input, "the input was replaced");
 

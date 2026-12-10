@@ -14,7 +14,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use dbos::sysdb::postgres::{PostgresSystemDatabase, Settings};
-use dbos::sysdb::types::{Outcome, WorkflowStatus};
+use dbos::sysdb::types::{Outcome, WorkflowState};
 use dbos::sysdb::{Error as SysdbError, SystemDatabase};
 use dbos::{Config, DBOS, EngineOnly, Error, RunOptions, StartOptions, WorkflowRef};
 use dbos_test_support::{TestDatabase, owner_token, test_database};
@@ -298,7 +298,7 @@ async fn an_execution_recovered_under_patched_code_takes_the_old_path() {
                 .await
                 .expect("read failed")
                 .expect("the row exists");
-            if row.status == WorkflowStatus::Success {
+            if row.status == WorkflowState::Success {
                 return row;
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
@@ -341,8 +341,8 @@ async fn finished_output(db: &TestDatabase, id: &str) -> Option<String> {
                 .expect("read failed")
                 .expect("the row exists");
             match row.status {
-                WorkflowStatus::Success => return row.output,
-                WorkflowStatus::Error => panic!("{id} failed: {:?}", row.error),
+                WorkflowState::Success => return row.output,
+                WorkflowState::Error => panic!("{id} failed: {:?}", row.error),
                 _ => tokio::time::sleep(Duration::from_millis(100)).await,
             }
         }
@@ -595,8 +595,8 @@ where
         .expect("the workflow exists")
         .status;
     let expected = match result {
-        Ok(_) => WorkflowStatus::Success,
-        Err(_) => WorkflowStatus::Error,
+        Ok(_) => WorkflowState::Success,
+        Err(_) => WorkflowState::Error,
     };
     assert_eq!(status, expected, "{result:?}");
     dbos.shutdown().await;

@@ -9,8 +9,7 @@ use dbos::sysdb::types::{
     NewWorkflow, OnExistingQueue, Outcome, OutcomeWrite, PollingConcurrency, QualifiedWorkflowName,
     QueueRecord, QueueUpdate, RateLimit, RenameBatching, RenameFrom, Rewind, RewindOptions,
     ScheduleFilter, ScheduleStatus, ScheduleUpdate, StepCaller, StepCodec, StepTiming, Timestamp,
-    WorkflowDelay, WorkflowFilter, WorkflowIdReusePolicy, WorkflowRecord, WorkflowStatus,
-    WrittenBy,
+    WorkflowDelay, WorkflowFilter, WorkflowIdReusePolicy, WorkflowState, WorkflowStatus, WrittenBy,
 };
 use dbos::sysdb::{
     BackendError, BackendErrorKind, DEFAULT_SCHEMA, Error, INTERNAL_QUEUE,
@@ -80,7 +79,7 @@ async fn a_workflow_round_trips() {
         )
         .await
         .expect("insert failed");
-    assert_eq!(written.status, WorkflowStatus::Pending);
+    assert_eq!(written.status, WorkflowState::Pending);
     assert_eq!(
         written.recovery_attempts, 1,
         "starting a workflow counts as an attempt; enqueueing would not",
@@ -92,7 +91,7 @@ async fn a_workflow_round_trips() {
         .await
         .expect("read failed")
         .expect("the workflow should exist");
-    assert_eq!(read.status, WorkflowStatus::Pending);
+    assert_eq!(read.status, WorkflowState::Pending);
     assert_eq!(read.name.as_deref(), Some("checkout"));
     assert_eq!(read.serialization.as_deref(), Some(PORTABLE_JSON));
 }
@@ -237,7 +236,7 @@ async fn resubmitting_reconciles_and_a_different_function_is_rejected() {
         )
         .await
         .expect("re-submitting the same workflow should succeed");
-    assert_eq!(again.status, WorkflowStatus::Pending);
+    assert_eq!(again.status, WorkflowState::Pending);
     let read = sys.get_workflow("wf-dup").await.unwrap().unwrap();
     assert_eq!(read.app_version.as_deref(), Some("v1"));
 }
@@ -273,18 +272,18 @@ async fn a_resubmission_counts_no_attempt() {
 async fn the_initial_status_is_derived_from_the_queue_and_delay() {
     let (sys, _db) = sysdb().await;
     let cases = [
-        (None, None, WorkflowStatus::Pending),
-        (Some("orders"), None, WorkflowStatus::Enqueued),
+        (None, None, WorkflowState::Pending),
+        (Some("orders"), None, WorkflowState::Enqueued),
         (
             Some("orders"),
             Some(std::time::Duration::from_secs(5)),
-            WorkflowStatus::Delayed,
+            WorkflowState::Delayed,
         ),
         // A delay without a queue is still PENDING: nothing dequeues it, so nothing waits.
         (
             None,
             Some(std::time::Duration::from_secs(5)),
-            WorkflowStatus::Pending,
+            WorkflowState::Pending,
         ),
     ];
     for (index, (queue, delay, expected)) in cases.into_iter().enumerate() {
@@ -365,7 +364,7 @@ async fn dead_lettering_parks_a_pending_workflow_with_enough_attempts() {
         ["wf-dlq"]
     );
     let read = sys.get_workflow("wf-dlq").await.unwrap().unwrap();
-    assert_eq!(read.status, WorkflowStatus::MaxRecoveryAttemptsExceeded);
+    assert_eq!(read.status, WorkflowState::MaxRecoveryAttemptsExceeded);
     assert_eq!(
         read.queue_name.as_deref(),
         Some("q"),
@@ -417,7 +416,7 @@ async fn the_dequeue_claim_counts_an_attempt() {
     assert_eq!(claimed, ["wf-counted"]);
 
     let row = sys.get_workflow("wf-counted").await.unwrap().unwrap();
-    assert_eq!(row.status, WorkflowStatus::Pending);
+    assert_eq!(row.status, WorkflowState::Pending);
     assert_eq!(
         row.recovery_attempts, 1,
         "the claim that starts the workflow is the attempt",
@@ -520,7 +519,7 @@ async fn repeated_recoveries_through_the_queue_park_the_workflow() {
 
     assert!(parked, "the workflow should have been parked");
     let read = sys.get_workflow("wf-parked").await.unwrap().unwrap();
-    assert_eq!(read.status, WorkflowStatus::MaxRecoveryAttemptsExceeded);
+    assert_eq!(read.status, WorkflowState::MaxRecoveryAttemptsExceeded);
     assert_eq!(read.recovery_attempts, LIMIT + 2);
 }
 
@@ -749,7 +748,7 @@ async fn every_settable_field_round_trips() {
         .expect("insert failed");
 
     // A queue plus a delay is DELAYED — derived here, not offered by the caller.
-    assert_eq!(init.status, WorkflowStatus::Delayed);
+    assert_eq!(init.status, WorkflowState::Delayed);
     assert_eq!(init.deadline, written.deadline);
 
     let read = sys.get_workflow("wf-all-fields").await.unwrap().unwrap();
@@ -865,7 +864,7 @@ async fn only_the_first_outcome_is_recorded() {
     );
 
     let read = sys.get_workflow("wf-race").await.unwrap().unwrap();
-    assert_eq!(read.status, WorkflowStatus::Success);
+    assert_eq!(read.status, WorkflowState::Success);
     assert_eq!(read.output.as_deref(), Some("\"winner\""));
     assert_eq!(read.error, None, "the loser's error must not have landed");
     assert!(read.completed_at.is_some(), "completion should be stamped");
@@ -1597,7 +1596,7 @@ async fn ids(
 /// one machine present the same executor here.
 fn pending<'a>(executor_id: &'a str, application_version: &'a str) -> WorkflowFilter<'a> {
     WorkflowFilter {
-        status: vec![WorkflowStatus::Pending],
+        status: vec![WorkflowState::Pending],
         executor_ids: vec![executor_id],
         app_versions: vec![application_version],
         load_input: false,
@@ -1673,7 +1672,7 @@ async fn every_filter_narrows() {
         (
             "status",
             F {
-                status: vec![WorkflowStatus::Delayed],
+                status: vec![WorkflowState::Delayed],
                 ..F::default()
             },
             &["wf-c"],
@@ -1919,8 +1918,8 @@ async fn a_queue_listing_with_no_status_is_the_live_work() {
     );
 
     for (status, expected) in [
-        (WorkflowStatus::Cancelled, "wf-d"),
-        (WorkflowStatus::Success, "wf-done"),
+        (WorkflowState::Cancelled, "wf-d"),
+        (WorkflowState::Success, "wf-done"),
     ] {
         let named = F {
             queues_only: true,
@@ -2027,7 +2026,7 @@ async fn payloads_can_be_left_unloaded() {
     assert_eq!(bare.output, None, "output was not asked for");
     assert_eq!(
         bare.status,
-        WorkflowStatus::Success,
+        WorkflowState::Success,
         "declining payloads must not affect any other column",
     );
 }
@@ -2052,7 +2051,7 @@ async fn cancelling_keeps_the_queue_and_clears_the_deduplication_key() {
     assert_eq!(cancelled, ["wf-cancel"]);
 
     let read = sys.get_workflow("wf-cancel").await.unwrap().unwrap();
-    assert_eq!(read.status, WorkflowStatus::Cancelled);
+    assert_eq!(read.status, WorkflowState::Cancelled);
     assert_eq!(
         read.queue_name.as_deref(),
         Some("orders"),
@@ -2127,7 +2126,7 @@ async fn cancelling_twice_does_not_move_the_cancellation() {
         "the moment of cancellation must not drift on a repeat call",
     );
     assert_eq!(after_second.updated_at, after_first.updated_at);
-    assert_eq!(after_second.status, WorkflowStatus::Cancelled);
+    assert_eq!(after_second.status, WorkflowState::Cancelled);
 }
 
 /// A finished workflow keeps its result; cancelling it is a no-op rather than an error.
@@ -2159,7 +2158,7 @@ async fn cancelling_a_finished_workflow_does_not_overwrite_it() {
     );
 
     let read = sys.get_workflow("wf-done").await.unwrap().unwrap();
-    assert_eq!(read.status, WorkflowStatus::Success);
+    assert_eq!(read.status, WorkflowState::Success);
     assert_eq!(read.output.as_deref(), Some("42"), "the result survives");
 }
 
@@ -2228,7 +2227,7 @@ async fn cancelling_children_descends_the_whole_tree() {
     let untouched = sys.get_workflow("wf-unrelated").await.unwrap().unwrap();
     assert_eq!(
         untouched.status,
-        WorkflowStatus::Pending,
+        WorkflowState::Pending,
         "the cascade must follow parentage, not cancel everything",
     );
 
@@ -2289,7 +2288,7 @@ async fn resuming_clears_the_attempt_count_and_the_deadline() {
     assert_eq!(resumed, ["wf-resume"]);
 
     let read = sys.get_workflow("wf-resume").await.unwrap().unwrap();
-    assert_eq!(read.status, WorkflowStatus::Enqueued);
+    assert_eq!(read.status, WorkflowState::Enqueued);
     assert_eq!(
         read.queue_name.as_deref(),
         Some(dbos::sysdb::INTERNAL_QUEUE),
@@ -2566,7 +2565,7 @@ async fn a_resume_refuses_an_empty_queue_or_partition_key() {
     let read = sys.get_workflow("wf-empty").await.unwrap().unwrap();
     assert_eq!(
         read.status,
-        WorkflowStatus::Cancelled,
+        WorkflowState::Cancelled,
         "a refusal moves nothing"
     );
     assert_eq!(
@@ -2602,7 +2601,7 @@ async fn resuming_a_missing_workflow_is_an_error_but_cancelling_one_is_not() {
     let read = sys.get_workflow("wf-real").await.unwrap().unwrap();
     assert_eq!(
         read.status,
-        WorkflowStatus::Pending,
+        WorkflowState::Pending,
         "the batch is rejected before anything moves",
     );
 
@@ -4879,7 +4878,7 @@ async fn reenqueue_for_recovery_returns_workflows_to_their_own_queues() {
     assert_eq!(moved, ["wf-never-queued", "wf-was-queued"]);
 
     let was_queued = sys.get_workflow("wf-was-queued").await.unwrap().unwrap();
-    assert_eq!(was_queued.status, WorkflowStatus::Enqueued);
+    assert_eq!(was_queued.status, WorkflowState::Enqueued);
     assert_eq!(
         was_queued.queue_name.as_deref(),
         Some("orders"),
@@ -4891,7 +4890,7 @@ async fn reenqueue_for_recovery_returns_workflows_to_their_own_queues() {
     );
 
     let never_queued = sys.get_workflow("wf-never-queued").await.unwrap().unwrap();
-    assert_eq!(never_queued.status, WorkflowStatus::Enqueued);
+    assert_eq!(never_queued.status, WorkflowState::Enqueued);
     assert_eq!(
         never_queued.queue_name.as_deref(),
         Some(INTERNAL_QUEUE),
@@ -4951,7 +4950,7 @@ async fn reenqueue_for_recovery_leaves_a_workflow_a_live_executor_took() {
             .unwrap()
             .unwrap()
             .status,
-        WorkflowStatus::Pending,
+        WorkflowState::Pending,
         "the workflow the live executor is running was disturbed"
     );
 }
@@ -5039,11 +5038,11 @@ async fn reenqueue_for_recovery_with_no_version_reaches_every_version() {
         ("wf-beta-v0", "v0"),
     ] {
         let row = sys.get_workflow(id).await.unwrap().unwrap();
-        assert_eq!(row.status, WorkflowStatus::Enqueued);
+        assert_eq!(row.status, WorkflowState::Enqueued);
         assert_eq!(row.app_version.as_deref(), Some(version));
     }
     let unnamed = sys.get_workflow("wf-gamma-v1").await.unwrap().unwrap();
-    assert_eq!(unnamed.status, WorkflowStatus::Pending);
+    assert_eq!(unnamed.status, WorkflowState::Pending);
 }
 
 /// A delay can be moved while the workflow is held, and not after it is released.
@@ -5064,7 +5063,7 @@ async fn a_delay_can_be_moved_only_while_the_workflow_is_delayed() {
             .unwrap()
             .unwrap()
             .status,
-        WorkflowStatus::Delayed,
+        WorkflowState::Delayed,
     );
 
     sys.set_workflow_delay(
@@ -5111,7 +5110,7 @@ async fn a_delay_can_be_moved_only_while_the_workflow_is_delayed() {
     .unwrap();
     let read = sys.get_workflow("wf-running").await.unwrap().unwrap();
     assert_eq!(read.delay_until, None, "a PENDING workflow is untouched");
-    assert_eq!(read.status, WorkflowStatus::Pending);
+    assert_eq!(read.status, WorkflowState::Pending);
 }
 
 /// Releasing a delayed workflow clears its debounce key, and only its debounce key.
@@ -5159,14 +5158,14 @@ async fn releasing_a_delayed_workflow_clears_only_the_debounce_key() {
     assert_eq!(moved, 2, "only the two whose delay expired");
 
     let debounced = sys.get_workflow("wf-debounced").await.unwrap().unwrap();
-    assert_eq!(debounced.status, WorkflowStatus::Enqueued);
+    assert_eq!(debounced.status, WorkflowState::Enqueued);
     assert_eq!(
         debounced.deduplication_id, None,
         "a debounce key is released with the workflow",
     );
 
     let plain = sys.get_workflow("wf-plain-dedup").await.unwrap().unwrap();
-    assert_eq!(plain.status, WorkflowStatus::Enqueued);
+    assert_eq!(plain.status, WorkflowState::Enqueued);
     assert_eq!(
         plain.deduplication_id.as_deref(),
         Some("key-wf-plain-dedup"),
@@ -5174,7 +5173,7 @@ async fn releasing_a_delayed_workflow_clears_only_the_debounce_key() {
     );
 
     let held = sys.get_workflow("wf-still-held").await.unwrap().unwrap();
-    assert_eq!(held.status, WorkflowStatus::Delayed);
+    assert_eq!(held.status, WorkflowState::Delayed);
 }
 
 /// The release compares each delay with the database clock, the one the delay was resolved
@@ -5211,8 +5210,8 @@ async fn the_release_is_decided_by_the_database_clock() {
         let sys = &sys;
         async move { sys.get_workflow(id).await.unwrap().unwrap().status }
     };
-    assert_eq!(status("wf-due").await, WorkflowStatus::Enqueued);
-    assert_eq!(status("wf-not-yet").await, WorkflowStatus::Delayed);
+    assert_eq!(status("wf-due").await, WorkflowState::Enqueued);
+    assert_eq!(status("wf-not-yet").await, WorkflowState::Delayed);
 }
 
 /// A migrated system database whose clock is `seconds` off this process's, or `None` on
@@ -5339,11 +5338,11 @@ async fn delays_hold_with_the_database_clock_off_by(seconds: i64) {
         let sys = &sys;
         async move { sys.get_workflow(id).await.unwrap().unwrap().status }
     };
-    assert_eq!(status("wf-due").await, WorkflowStatus::Enqueued);
-    assert_eq!(status("wf-not-due").await, WorkflowStatus::Delayed);
+    assert_eq!(status("wf-due").await, WorkflowState::Enqueued);
+    assert_eq!(status("wf-not-due").await, WorkflowState::Delayed);
     assert_eq!(
         status("wf-debounced").await,
-        WorkflowStatus::Delayed,
+        WorkflowState::Delayed,
         "a release three minutes out on the database clock stays"
     );
 }
@@ -8515,7 +8514,7 @@ async fn a_fork_carries_the_steps_below_its_start_step() {
 
     // Enqueued rather than started, on the internal queue, pointing back at its source.
     let fork = sys.get_workflow("wf-fork").await.unwrap().unwrap();
-    assert_eq!(fork.status, WorkflowStatus::Enqueued);
+    assert_eq!(fork.status, WorkflowState::Enqueued);
     assert_eq!(fork.queue_name.as_deref(), Some(INTERNAL_QUEUE));
     assert_eq!(fork.forked_from.as_deref(), Some("wf-src"));
     // Identity is inherited, so the fork runs the same function on the same input.
@@ -8740,7 +8739,7 @@ async fn from_workflow_refuses_only_the_callers_own_line() {
         "a resume of itself among others",
     );
     for id in ["wf-top", "wf-mid", "wf-low", "wf-side", "wf-loner"] {
-        assert_eq!(status(id).await, WorkflowStatus::Pending, "{id} moved");
+        assert_eq!(status(id).await, WorkflowState::Pending, "{id} moved");
     }
 
     let allowed = |result: Result<Vec<String>, Error>, what: &str| {
@@ -8820,7 +8819,7 @@ async fn from_workflow_survives_cycles_and_empty_targets() {
     }
     for id in ["wf-a", "wf-b"] {
         let row = sys.get_workflow(id).await.unwrap().unwrap();
-        assert_eq!(row.status, WorkflowStatus::Pending, "{id} moved");
+        assert_eq!(row.status, WorkflowState::Pending, "{id} moved");
     }
     let mut cancelled = within("wf-operator")
         .await
@@ -8914,7 +8913,7 @@ async fn a_status_read_replays_the_record_it_recorded_without_its_payloads() {
     assert!(whole.input.is_some());
     assert_eq!(
         first,
-        WorkflowRecord {
+        WorkflowStatus {
             input: None,
             ..whole
         }
@@ -8945,7 +8944,7 @@ async fn a_status_read_replays_the_record_it_recorded_without_its_payloads() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(fresh.status, WorkflowStatus::Success);
+    assert_eq!(fresh.status, WorkflowState::Success);
     assert_eq!((fresh.input, fresh.output, fresh.error), (None, None, None));
     let replayed = sys
         .get_workflow_status("wf-read", read_at(0))
@@ -9385,7 +9384,7 @@ async fn a_workflow_timeout_or_delay_that_cannot_be_stored_is_refused() {
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(read.status, WorkflowStatus::Delayed);
+    assert_eq!(read.status, WorkflowState::Delayed);
     assert_eq!(read.delay_until, Some(Timestamp::from_epoch_ms(i64::MAX)));
 }
 
@@ -9425,7 +9424,7 @@ async fn a_moved_delay_that_cannot_be_stored_is_refused() {
         after.delay_until, before.delay_until,
         "a refused delay moved the row"
     );
-    assert_eq!(after.status, WorkflowStatus::Delayed);
+    assert_eq!(after.status, WorkflowState::Delayed);
 
     sys.set_workflow_delay(
         "wf-delayed",
@@ -9439,7 +9438,7 @@ async fn a_moved_delay_that_cannot_be_stored_is_refused() {
         saturated.delay_until,
         Some(Timestamp::from_epoch_ms(i64::MAX))
     );
-    assert_eq!(saturated.status, WorkflowStatus::Delayed);
+    assert_eq!(saturated.status, WorkflowState::Delayed);
 }
 
 /// A durable sleep whose wake time cannot be stored is refused, and records the refusal rather
@@ -10806,7 +10805,7 @@ async fn a_stream_offset_reads_back_with_its_producers_status() {
         .read_stream_values("wf-stream", "progress", 0, 10)
         .await
         .unwrap();
-    assert_eq!(read.status, WorkflowStatus::Pending);
+    assert_eq!(read.status, WorkflowState::Pending);
     assert_eq!(
         read.values,
         [EncodedValue {
@@ -10839,7 +10838,7 @@ async fn an_empty_offset_still_reports_whether_the_producer_is_running() {
             .await
             .unwrap();
         assert!(read.values.is_empty(), "key {key} offset {offset}");
-        assert_eq!(read.status, WorkflowStatus::Pending);
+        assert_eq!(read.status, WorkflowState::Pending);
     }
 
     // And the status is the *current* one, so a reader sees the producer stop.
@@ -10854,7 +10853,7 @@ async fn an_empty_offset_still_reports_whether_the_producer_is_running() {
         .read_stream_values("wf-stream", "progress", 0, 10)
         .await
         .unwrap();
-    assert_eq!(read.status, WorkflowStatus::Success);
+    assert_eq!(read.status, WorkflowState::Success);
     assert!(read.values.is_empty());
 }
 
@@ -11392,7 +11391,7 @@ async fn a_rewind_refuses_an_empty_option() {
             .unwrap()
             .unwrap()
             .status,
-        WorkflowStatus::Success
+        WorkflowState::Success
     );
 }
 
@@ -12070,7 +12069,7 @@ async fn listing_scopes_to_the_caller_unless_it_names_ids_or_applications() {
             .unwrap();
     }
 
-    let ids = |found: Vec<WorkflowRecord>| {
+    let ids = |found: Vec<WorkflowStatus>| {
         let mut ids: Vec<String> = found.into_iter().map(|w| w.workflow_id).collect();
         ids.sort();
         ids
@@ -12233,7 +12232,7 @@ async fn releasing_delayed_workflows_stays_within_an_application() {
     );
     assert_eq!(
         beta.get_workflow("wf-beta").await.unwrap().unwrap().status,
-        WorkflowStatus::Delayed,
+        WorkflowState::Delayed,
         "beta's workflow is untouched",
     );
     assert_eq!(beta.transition_delayed_workflows().await.unwrap(), 1);
@@ -13332,14 +13331,14 @@ async fn a_claim_saturates_a_deadline_too_far_out_to_store() {
     );
 
     let far = sys.get_workflow("wf-far").await.unwrap().unwrap();
-    assert_eq!(far.status, WorkflowStatus::Pending);
+    assert_eq!(far.status, WorkflowState::Pending);
     assert_eq!(
         far.deadline,
         Some(Timestamp::from_epoch_ms(i64::MAX)),
         "a deadline too far out to store is held at the largest instant",
     );
     let ordinary = sys.get_workflow("wf-ordinary").await.unwrap().unwrap();
-    assert_eq!(ordinary.status, WorkflowStatus::Pending);
+    assert_eq!(ordinary.status, WorkflowState::Pending);
     let offset = ordinary
         .deadline
         .expect("a deadline from the timeout")
@@ -13447,7 +13446,7 @@ async fn a_dequeue_starts_workflows_in_order() {
     );
 
     let read = sys.get_workflow("wf-high").await.unwrap().unwrap();
-    assert_eq!(read.status, WorkflowStatus::Pending);
+    assert_eq!(read.status, WorkflowState::Pending);
     assert_eq!(read.executor_id.as_deref(), Some("exec-1"));
     assert!(read.started_at.is_some());
 
@@ -13753,7 +13752,7 @@ async fn a_dequeue_claims_what_it_starts() {
     );
     assert_eq!(
         alpha.get_workflow("wf-beta").await.unwrap().unwrap().status,
-        WorkflowStatus::Enqueued,
+        WorkflowState::Enqueued,
         "beta's workflow is untouched",
     );
 }
@@ -13825,7 +13824,7 @@ async fn a_claim_from_a_partitioned_queue_needs_a_key() {
             .unwrap()
             .unwrap()
             .status,
-        WorkflowStatus::Enqueued,
+        WorkflowState::Enqueued,
         "the refusal claimed nothing"
     );
 }
@@ -14361,13 +14360,13 @@ async fn a_head_resumed_into_another_partition_mid_sweep_is_not_claimed() {
         "claimed {started:?}, a head that was no longer in the partition it was chosen for"
     );
     let moving = sys.get_workflow("wf-moving").await.unwrap().unwrap();
-    assert_eq!(moving.status, WorkflowStatus::Enqueued);
+    assert_eq!(moving.status, WorkflowState::Enqueued);
     assert_eq!(moving.queue_partition_key.as_deref(), Some("k1"));
     let running: Vec<_> = sys
         .list_workflows(
             &WorkflowFilter {
                 queue_names: vec![orders],
-                status: vec![WorkflowStatus::Pending],
+                status: vec![WorkflowState::Pending],
                 ..Default::default()
             },
             None,
@@ -14584,7 +14583,7 @@ async fn a_claimer_missing_a_new_head_does_not_overspend(case: MissedHead) {
     assert_eq!(claimed_b.unwrap().started(), ["wf-head-b"]);
     assert_eq!(
         sys.get_workflow("wf-head-a").await.unwrap().unwrap().status,
-        WorkflowStatus::Enqueued
+        WorkflowState::Enqueued
     );
 }
 
@@ -14854,7 +14853,7 @@ async fn a_failed_batch_keeps_the_claims_of_the_batches_before_it() {
     let last = ids.last().unwrap();
     assert_eq!(
         sys.get_workflow(last).await.unwrap().unwrap().status,
-        WorkflowStatus::Enqueued,
+        WorkflowState::Enqueued,
         "the failed batch claimed nothing"
     );
 
@@ -14929,7 +14928,7 @@ async fn a_later_batch_does_not_wait_out_a_lost_connection() {
             .unwrap()
             .unwrap()
             .status,
-        WorkflowStatus::Enqueued
+        WorkflowState::Enqueued
     );
 }
 
@@ -14962,7 +14961,7 @@ async fn a_failed_first_batch_fails_the_sweep() {
     for id in &ids {
         assert_eq!(
             sys.get_workflow(id).await.unwrap().unwrap().status,
-            WorkflowStatus::Enqueued
+            WorkflowState::Enqueued
         );
     }
 
@@ -15134,7 +15133,7 @@ async fn a_sweep_stays_within_an_application() {
     );
     assert_eq!(
         alpha.get_workflow("wf-beta").await.unwrap().unwrap().status,
-        WorkflowStatus::Enqueued,
+        WorkflowState::Enqueued,
     );
 }
 
@@ -17034,7 +17033,7 @@ async fn a_bounce_extends_the_delay_and_replaces_the_inputs() {
         after + hour
     );
     assert_eq!(read.input.as_deref(), Some("\"later\""));
-    assert_eq!(read.status, WorkflowStatus::Delayed);
+    assert_eq!(read.status, WorkflowState::Delayed);
 }
 
 /// The debounce deadline caps how far a bounce can push the release.
@@ -17968,7 +17967,7 @@ async fn the_timeout_sweep_cancels_expired_workflows_nobody_is_running() {
             .unwrap()
             .unwrap()
             .status,
-        WorkflowStatus::Delayed
+        WorkflowState::Delayed
     );
 
     let mut cancelled = alpha.cancel_timed_out_workflows(1000).await.unwrap();
@@ -17984,7 +17983,7 @@ async fn the_timeout_sweep_cancels_expired_workflows_nobody_is_running() {
     );
     for id in &cancelled {
         let row = alpha.get_workflow(id).await.unwrap().unwrap();
-        assert_eq!(row.status, WorkflowStatus::Cancelled, "{id}");
+        assert_eq!(row.status, WorkflowState::Cancelled, "{id}");
         let expected =
             (id.as_str() == "wf-queued" || id.as_str() == "wf-delayed").then_some("unpolled");
         assert_eq!(row.queue_name.as_deref(), expected, "{id} keeps its queue");
@@ -17992,10 +17991,10 @@ async fn the_timeout_sweep_cancels_expired_workflows_nobody_is_running() {
         assert!(row.completed_at.is_some(), "{id} is stamped complete");
     }
     for (id, status) in [
-        ("wf-peer", WorkflowStatus::Pending),
-        ("wf-unexpired", WorkflowStatus::Pending),
-        ("wf-no-deadline", WorkflowStatus::Pending),
-        ("wf-done", WorkflowStatus::Success),
+        ("wf-peer", WorkflowState::Pending),
+        ("wf-unexpired", WorkflowState::Pending),
+        ("wf-no-deadline", WorkflowState::Pending),
+        ("wf-done", WorkflowState::Success),
     ] {
         assert_eq!(
             alpha.get_workflow(id).await.unwrap().unwrap().status,
@@ -18073,11 +18072,11 @@ async fn a_timeout_cancel_lands_only_for_the_owner() {
         "a run that lost the workflow cancelled it"
     );
     let row = sys.get_workflow("wf-expired").await.unwrap().unwrap();
-    assert_eq!(row.status, WorkflowStatus::Pending);
+    assert_eq!(row.status, WorkflowState::Pending);
 
     assert!(sys.cancel_if_timed_out("wf-expired", &owner).await.unwrap());
     let row = sys.get_workflow("wf-expired").await.unwrap().unwrap();
-    assert_eq!(row.status, WorkflowStatus::Cancelled);
+    assert_eq!(row.status, WorkflowState::Cancelled);
     assert_eq!(row.owner_xid, None, "the cancel clears the owner");
     assert_eq!(row.queue_name.as_deref(), Some("q"), "and keeps the queue");
 }
@@ -18144,7 +18143,7 @@ async fn the_owner_token_follows_claims_and_is_cleared_by_every_hand_off() {
     );
     assert_eq!(
         sys.get_workflow("wf-token").await.unwrap().unwrap().status,
-        WorkflowStatus::Pending
+        WorkflowState::Pending
     );
 
     sys.resume_workflows(&["wf-token"], Some("owned"), None, None, None)
@@ -18544,7 +18543,7 @@ async fn a_stale_execution_writes_nothing() {
             .unwrap()
             .unwrap()
             .status,
-        WorkflowStatus::Pending,
+        WorkflowState::Pending,
         "the management call didn't run"
     );
 
@@ -18698,7 +18697,7 @@ async fn a_suspended_workflow_is_active() {
     .unwrap();
 
     let row = sys.get_workflow("wf-suspended").await.unwrap().unwrap();
-    assert_eq!(row.status, WorkflowStatus::Suspended);
+    assert_eq!(row.status, WorkflowState::Suspended);
     assert!(row.status.is_active());
 
     assert_eq!(ids(&sys, &F::default()).await, ["wf-suspended"]);
@@ -18806,7 +18805,7 @@ async fn a_suspended_workflow_is_swept_at_its_deadline() {
         ["wf-expired"]
     );
     let row = sys.get_workflow("wf-expired").await.unwrap().unwrap();
-    assert_eq!(row.status, WorkflowStatus::Cancelled);
+    assert_eq!(row.status, WorkflowState::Cancelled);
     assert_eq!(
         suspend_key(&db, "wf-expired").await,
         None,
@@ -18825,7 +18824,7 @@ async fn an_unknown_status_reads_as_its_stored_string() {
     start_and_set_status(&sys, &db, "wf-newer", "SOMETHING_NEWER", 0).await;
 
     let row = sys.get_workflow("wf-newer").await.unwrap().unwrap();
-    let WorkflowStatus::Unknown(stored) = &row.status else {
+    let WorkflowState::Unknown(stored) = &row.status else {
         panic!("expected Unknown, got {:?}", row.status);
     };
     assert_eq!(stored.as_str(), "SOMETHING_NEWER");
@@ -18835,7 +18834,7 @@ async fn an_unknown_status_reads_as_its_stored_string() {
     assert_eq!(listed[0].status, row.status);
 
     let named = F {
-        status: vec![WorkflowStatus::from("SOMETHING_NEWER")],
+        status: vec![WorkflowState::from("SOMETHING_NEWER")],
         ..F::default()
     };
     assert_eq!(ids(&sys, &named).await, ["wf-newer"]);
@@ -19138,7 +19137,7 @@ async fn cancel_resume_and_rewind_clear_suspend_key() {
             .unwrap()
             .unwrap()
             .status,
-        WorkflowStatus::Cancelled
+        WorkflowState::Cancelled
     );
     assert_eq!(
         suspend_key(&db, "wf-cancelled").await,
@@ -19156,7 +19155,7 @@ async fn cancel_resume_and_rewind_clear_suspend_key() {
             .unwrap()
             .unwrap()
             .status,
-        WorkflowStatus::Enqueued
+        WorkflowState::Enqueued
     );
     assert_eq!(suspend_key(&db, "wf-resumed").await, None, "resume kept it");
 
@@ -19222,7 +19221,7 @@ async fn a_timeout_cancel_clears_suspend_key() {
 
     assert!(sys.cancel_if_timed_out("wf-expired", &owner).await.unwrap());
     let row = sys.get_workflow("wf-expired").await.unwrap().unwrap();
-    assert_eq!(row.status, WorkflowStatus::Cancelled);
+    assert_eq!(row.status, WorkflowState::Cancelled);
     assert_eq!(
         suspend_key(&db, "wf-expired").await,
         None,
