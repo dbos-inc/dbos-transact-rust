@@ -73,7 +73,7 @@ use crate::queue::QueueCheckpoint;
 use crate::remote::{ConductorClientOptions, Remote};
 use crate::serialization::Serializer;
 use crate::sysdb::DEFAULT_SCHEMA;
-use crate::sysdb::types::WorkflowRecord;
+use crate::sysdb::types::{WorkflowFilter, WorkflowRecord};
 use crate::{Queue, QueueChange, QueueConflict, QueueOptions};
 
 /// Everything a [`Client`] needs.
@@ -496,7 +496,16 @@ impl Transport {
         workflow_id: &str,
     ) -> Result<Option<WorkflowRecord>> {
         match self {
-            Transport::Database(db_conn) => db_conn.workflow_status(workflow_id, None).await,
+            Transport::Database(db_conn) => {
+                let filter = WorkflowFilter {
+                    workflow_ids: vec![workflow_id],
+                    load_input: false,
+                    load_output: false,
+                    ..WorkflowFilter::default()
+                };
+                let listed = db_conn.list_workflows(&filter, None).await?;
+                Ok(listed.into_iter().next())
+            }
             Transport::Conductor(remote) => remote.workflow(workflow_id, false).await,
         }
     }

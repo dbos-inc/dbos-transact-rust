@@ -70,8 +70,8 @@ pub(crate) trait ClientRecord<T>: AnswerCodec<T> {
     fn finish(self, answer: T) -> Result<Self::Out>;
 }
 
-/// What the client steps name their output in a refusal.
-const OUTPUT: &str = "client step output";
+/// What these steps name their output in a refusal.
+const OUTPUT: &str = "step output";
 
 /// A value that records as itself.
 pub(crate) struct AsValue;
@@ -361,7 +361,8 @@ where
     )
 }
 
-/// [`client_step`] for a call that has already taken its placement.
+/// [`client_step`] for a call that has already taken its placement. An application handle's status
+/// read is made this way too, since it records as a client's does.
 pub(crate) fn placed_client_step<'a, B, T, F, C>(
     name: &'static str,
     built: Built<B>,

@@ -2521,18 +2521,6 @@ impl DbConnection {
             .map_err(Error::from_sysdb)
     }
 
-    /// Reads one workflow's row, without its payloads.
-    pub(crate) async fn workflow_status(
-        &self,
-        workflow_id: &str,
-        caller: Option<StepWriter<'_>>,
-    ) -> Result<Option<WorkflowRecord>> {
-        self.sysdb()
-            .get_workflow_status(workflow_id, self.step_caller(caller))
-            .await
-            .map_err(Error::from_sysdb)
-    }
-
     /// Reads the steps one workflow has recorded, in the order it recorded them.
     pub(crate) async fn list_workflow_steps(
         &self,

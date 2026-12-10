@@ -14,7 +14,7 @@ use serde::de::DeserializeOwned;
 
 use crate::checkpoint::{PendingStep, StepPlacement, StepPosition, StepWriter};
 use crate::client::Transport;
-use crate::client_step::{AsValue, client_step, names as client_names};
+use crate::client_step::{AsValue, names as client_names, placed_client_step};
 use crate::db_connection::{DbConnection, Owner};
 use crate::error::EngineOnly;
 use crate::error::{DurableError, EncodedError, Error, Failure, Result};
@@ -154,37 +154,31 @@ impl<R, E> WorkflowHandle<R, E> {
     /// `DBOSClient.getStatus` instead. Anywhere else, inside a step included, it is a plain read.
     ///
     /// An id that names no workflow is [`Error::WorkflowNotFound`], and is on a replay too, even
-    /// where the workflow exists by then. A handle from another
-    /// *instance*, used in a workflow body, is [`Error::WrongInstance`], as it is for
-    /// [`result`](Self::result).
+    /// where the workflow exists by then. A handle from another *instance*, used in a workflow
+    /// body, is [`Error::WrongInstance`], as it is for [`result`](Self::result).
     pub fn status(&self) -> PendingStep<'_, WorkflowRecord> {
-        let workflow_id = self.workflow_id.clone();
-        let application = match &self.transport {
-            Transport::Database(db_conn) if db_conn.owner() == Owner::Application => db_conn,
-            client => {
-                let client = client.clone();
-                return client_step(
-                    client_names::GET_STATUS,
-                    Ok(()),
-                    |()| async move {
-                        client
-                            .workflow_status(&workflow_id)
-                            .await?
-                            .ok_or(Error::WorkflowNotFound { workflow_id })
-                    },
-                    AsValue,
-                );
+        let placement = match &self.transport {
+            Transport::Database(db_conn) => {
+                StepPlacement::through(db_conn, "read a workflow's status")
             }
+            Transport::Conductor(_) => Ok(StepPlacement::here()),
         };
-        PendingStep::placed(
-            step_names::GET_STATUS,
-            DbConnection::placed(application, "read a workflow's status"),
-            |db_conn, placement| async move {
-                db_conn
-                    .workflow_status(&workflow_id, placement.step_writer())
+        let name = match self.owner() {
+            Owner::Client => client_names::GET_STATUS,
+            Owner::Application => step_names::GET_STATUS,
+        };
+        let transport = self.transport.clone();
+        let workflow_id = self.workflow_id.clone();
+        placed_client_step(
+            name,
+            placement.map(|placement| (transport, placement)),
+            |transport| async move {
+                transport
+                    .workflow_status(&workflow_id)
                     .await?
                     .ok_or(Error::WorkflowNotFound { workflow_id })
             },
+            AsValue,
         )
     }
 }

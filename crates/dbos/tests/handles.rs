@@ -334,15 +334,16 @@ async fn a_status_read_in_a_workflow_replays_what_the_first_run_read() {
             .await
             .expect("read failed")
             .into_iter()
-            .map(|step| (step.step_id, step.step_name, step.error))
+            .map(|step| (step.step_id, step.step_name, step.error.is_some()))
             .collect::<Vec<_>>()
     };
-    for watcher_id in ["watcher-1", "watcher-2"] {
+    // Whether each step recorded an error, which is how a missing workflow is recorded.
+    for (watcher_id, failed) in [("watcher-1", false), ("watcher-2", true)] {
         assert_eq!(
             steps_of(watcher_id).await,
             [
-                (0, "DBOS.getStatus".to_owned(), None),
-                (1, "look again".to_owned(), None)
+                (0, "DBOS.getStatus".to_owned(), failed),
+                (1, "look again".to_owned(), false)
             ],
             "{watcher_id}"
         );
