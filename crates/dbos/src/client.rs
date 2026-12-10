@@ -73,7 +73,7 @@ use crate::queue::QueueCheckpoint;
 use crate::remote::{ConductorClientOptions, Remote};
 use crate::serialization::Serializer;
 use crate::sysdb::DEFAULT_SCHEMA;
-use crate::sysdb::types::WorkflowStatus;
+use crate::sysdb::types::WorkflowRecord;
 use crate::{Queue, QueueChange, QueueConflict, QueueOptions};
 
 /// Everything a [`Client`] needs.
@@ -511,6 +511,17 @@ impl Transport {
             Transport::Conductor(remote) => remote.serializer(),
         }
     }
+
+    /// One workflow's record without its payloads, read outside any step.
+    pub(crate) async fn workflow_status(
+        &self,
+        workflow_id: &str,
+    ) -> Result<Option<WorkflowRecord>> {
+        match self {
+            Transport::Database(db_conn) => db_conn.workflow_status(workflow_id, None).await,
+            Transport::Conductor(remote) => remote.workflow(workflow_id, false).await,
+        }
+    }
 }
 
 impl Client {
@@ -590,7 +601,10 @@ impl Client {
         WorkflowHandle::retrieved(self.0.clone(), workflow_id.to_owned())
     }
 
-    /// A workflow's status, or `None` if there is no such workflow.
+    /// A workflow's record, or `None` if there is no such workflow.
+    ///
+    /// The record is without its payloads: `input`, `output` and `error` are always `None`. A
+    /// [`list_workflows`](Self::list_workflows) naming the id reads them.
     ///
     /// The one-shot read behind [`WorkflowHandle::status`](crate::WorkflowHandle::status), for a
     /// caller who has an id and does not want a handle. Absence is a value here rather than
@@ -598,26 +612,13 @@ impl Client {
     /// reason to be told plainly that it does not exist.
     ///
     /// From a workflow body it is a step, recorded as `DBOSClient.getWorkflow`.
-    pub fn workflow_status(&self, workflow_id: &str) -> PendingStep<'_, Option<WorkflowStatus>> {
+    pub fn workflow_status(&self, workflow_id: &str) -> PendingStep<'_, Option<WorkflowRecord>> {
         let transport = self.0.clone();
         let workflow_id = workflow_id.to_owned();
         client_step(
             names::GET_WORKFLOW,
             Ok(()),
-            move |()| async move {
-                match transport {
-                    Transport::Database(db_conn) => Ok(db_conn
-                        .sysdb()
-                        .get_workflow(&workflow_id)
-                        .await
-                        .map_err(Error::from_sysdb)?
-                        .map(|row| row.status)),
-                    Transport::Conductor(remote) => Ok(remote
-                        .workflow(&workflow_id, false)
-                        .await?
-                        .map(|row| row.status)),
-                }
-            },
+            move |()| async move { transport.workflow_status(&workflow_id).await },
             AsValue,
         )
     }

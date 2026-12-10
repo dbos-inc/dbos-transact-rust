@@ -2271,7 +2271,7 @@ async fn a_workflow_can_be_retrieved_by_id() {
         .expect("retrieve failed");
     assert_eq!(handle.workflow_id(), id);
     assert_eq!(
-        handle.status().await.expect("status failed"),
+        handle.status().await.expect("status failed").status,
         WorkflowStatus::Success
     );
     assert_eq!(handle.result().await.expect("the workflow failed"), 6);
@@ -3667,7 +3667,8 @@ async fn management_through_another_instance_from_inside_a_workflow_is_refused()
         .register_workflow("target", |()| async move { Ok::<u32, Error>(1) })
         .unwrap();
 
-    // A write and a fork, so both kinds of call meet the guard in `StepPlacement::of`.
+    // A write, a fork and a handle's read, so each kind of call meets the guard in
+    // `StepPlacement::of`.
     let cancels_through_other = {
         let other = other.clone();
         owner
@@ -3696,6 +3697,18 @@ async fn management_through_another_instance_from_inside_a_workflow_is_refused()
                         )
                         .await?;
                     Ok::<String, Error>(handle.workflow_id().to_owned())
+                }
+            })
+            .unwrap()
+    };
+    let reads_status_through_other = {
+        let other = other.clone();
+        owner
+            .register_workflow("reads_status_through_other", move |id: String| {
+                let other = other.clone();
+                async move {
+                    let handle = other.retrieve_workflow::<u32, EngineOnly>(&id)?;
+                    Ok::<String, Error>(handle.status().await?.workflow_id)
                 }
             })
             .unwrap()
@@ -3773,6 +3786,20 @@ async fn management_through_another_instance_from_inside_a_workflow_is_refused()
                 .map(|_| ())
                 .expect_err("the fork through another instance was accepted"),
         ),
+        (
+            "refused-status",
+            reads_status_through_other
+                .run_with(
+                    target_id.to_owned(),
+                    dbos::RunOptions {
+                        workflow_id: Some("refused-status"),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .map(|_| ())
+                .expect_err("the status read through another instance was accepted"),
+        ),
     ] {
         assert!(
             matches!(&error, Error::WrongInstance { operation } if operation.contains("workflow")),
@@ -3803,7 +3830,7 @@ async fn management_through_another_instance_from_inside_a_workflow_is_refused()
     );
 
     // And no step id was spent: `StepPlacement::of` runs the guard before it allocates one.
-    for caller in ["refused-cancel", "refused-fork-caller"] {
+    for caller in ["refused-cancel", "refused-fork-caller", "refused-status"] {
         assert!(
             reader
                 .list_workflow_steps(caller, true, None, None, None)

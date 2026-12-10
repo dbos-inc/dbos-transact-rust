@@ -11,9 +11,10 @@
 //!
 //! Besides two fixed values in a fixed encoding — a sleep's wake time and the stream-close
 //! sentinel, both `portable_json` — the one value this layer puts into a column itself is the
-//! result a management call records as its caller's step: a listing, a forked id, a recorded
-//! refusal. Even that is encoded by the caller: it goes to the [`StepCaller`]'s [`StepCodec`] as
-//! JSON data, and the row is tagged with whatever the codec names.
+//! result a management call or a status read records as its caller's step: a listing, a workflow's
+//! record, a forked id, a recorded refusal. Even that is encoded by the caller: it goes to the
+//! [`StepCaller`]'s [`StepCodec`] as JSON data, and the row is tagged with whatever the codec
+//! names.
 //!
 //! **Times are typed, because the columns come in three shapes that a bare integer conflates.**
 //! Some are instants ([`Timestamp`]); some are durations ([`std::time::Duration`]); one, in the
@@ -646,13 +647,13 @@ impl std::fmt::Display for QualifiedWorkflowName {
 /// keeps, and `rate_limited`, which marks a workflow counted against its queue's rate-limit
 /// window.
 ///
-/// `Serialize`/`Deserialize` because a listing made from inside a workflow is checkpointed and
-/// replays from what it recorded, so the rows have to round-trip. The derives give the record its
-/// JSON shape, and the caller's [`StepCodec`] encodes that. No other SDK reads it — it
-/// is the engine talking to its own replay.
+/// `Serialize`/`Deserialize` because a listing or a status read made from inside a workflow is
+/// checkpointed and replays from what it recorded, so the rows have to round-trip. The derives give
+/// the record its JSON shape, and the caller's [`StepCodec`] encodes that. No other SDK reads it —
+/// it is the engine talking to its own replay.
 ///
 /// **It is still a stored format, and the build that reads it is rarely the one that wrote it.**
-/// A workflow checkpoints a listing on one deployment and replays it on the next, which is the
+/// A workflow checkpoints a record on one deployment and replays it on the next, which is the
 /// ordinary case rather than the exotic one — recovery after a deploy, and forking onto fixed
 /// code, both land there. So **every field here carries `#[serde(default)]`** bar the two the
 /// schema declares `NOT NULL` and this layer always writes, and a field added later must carry it
@@ -663,8 +664,8 @@ impl std::fmt::Display for QualifiedWorkflowName {
 /// tolerated, `serde` ignoring them by default, so the reverse direction needs nothing.
 ///
 /// For the same reason a field spelled differently from its column — `app_version`, `app_id`,
-/// `app_name` — is serialized under the column's name, which is the key a recorded listing
-/// already holds.
+/// `app_name` — is serialized under the column's name, which is the key a checkpoint already
+/// holds.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct WorkflowRecord {
     /// Primary key, and the identity a caller uses everywhere else.
@@ -1045,6 +1046,7 @@ mod tests {
             (SET_EVENT, "DBOS.setEvent"),
             (GET_EVENT, "DBOS.getEvent"),
             (GET_RESULT, "DBOS.getResult"),
+            (GET_STATUS, "DBOS.getStatus"),
             (SELECT_WORKFLOW, "DBOS.selectWorkflow"),
             (SELECT_STEP, "DBOS.selectStep"),
             (RECV, "DBOS.recv"),
@@ -3687,6 +3689,9 @@ pub mod step_names {
     /// [`check_child_result`](crate::sysdb::SystemDatabase::check_child_result), which is the only
     /// reason both of those exist rather than the caller passing a name.
     pub const GET_RESULT: &str = "DBOS.getResult";
+
+    /// What reading a workflow's status through its handle records.
+    pub const GET_STATUS: &str = "DBOS.getStatus";
 
     /// The step name a wait for the *first* of several workflows records, named for the call that
     /// writes it, [`select_workflow`](crate::select_workflow()).

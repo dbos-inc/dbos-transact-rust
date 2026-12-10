@@ -13,10 +13,10 @@
 //! ([`WorkflowHandle::result`](crate::WorkflowHandle::result)) take theirs through
 //! [`StepPlacement::of`] — which is why [`run`](crate::WorkflowRef::run), being the two of them in
 //! sequence, claims two ids where it is written rather than wherever it happens to be driven; and
-//! `sleep`, the events, the messages, the waits and every checkpointed management call take theirs
-//! through [`StepPlacement::of`] at the call and hand it to [`PendingStep::placed`]. Nothing
-//! allocates inside its own `async fn`, so any of these may be built first and driven
-//! concurrently, with steps and with each other.
+//! `sleep`, the events, the messages, the waits, a handle's status read and every checkpointed
+//! management call take theirs through [`StepPlacement::of`] at the call and hand it to
+//! [`PendingStep::placed`]. Nothing allocates inside its own `async fn`, so any of these may be
+//! built first and driven concurrently, with steps and with each other.
 //!
 //! What they share is not the recording but the **decision of whether to record at all**, and that
 //! decision is subtle enough to be worth having in one place:
@@ -314,18 +314,6 @@ impl<'a, T, E> PendingStep<'a, T, E> {
                 then();
                 answer
             }),
-        }
-    }
-
-    /// A call that takes no step id anywhere: `running` is the whole of it, wherever it is polled.
-    pub(crate) fn unplaced(
-        name: impl Into<Arc<str>>,
-        running: impl Future<Output = crate::Result<T, E>> + Send + 'a,
-    ) -> Self {
-        Self {
-            name: name.into(),
-            placement: None,
-            running: Box::pin(running),
         }
     }
 

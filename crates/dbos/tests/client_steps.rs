@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use dbos::sysdb::SystemDatabase;
 use dbos::sysdb::postgres::{PostgresSystemDatabase, Settings};
-use dbos::sysdb::types::{StepRecord, WorkflowFilter, WorkflowStatus};
+use dbos::sysdb::types::{StepRecord, WorkflowFilter, WorkflowRecord, WorkflowStatus};
 use dbos::{
     Change, Children, Client, ClientConfig, Config, CustomSerializer, DBOS, EngineOnly,
     EnqueueOptions, Error, Fork, ForkOptions, Payload, PayloadSlot, PortableWorkflowArgs,
@@ -473,6 +473,71 @@ async fn a_replay_returns_the_recorded_answer_without_calling_again() {
         .await
         .unwrap();
         assert_eq!(sent, 0, "the replay sent the message");
+
+        client.close().await;
+        dbos.shutdown().await;
+    })
+    .await;
+}
+
+/// **A client's status reads record the workflow's record, without its payloads**, and a replay
+/// returns it as the first run read it.
+#[tokio::test]
+async fn a_status_read_replays_the_record_the_first_run_read() {
+    /// What `workflow_status` answered for the target and for no workflow, and what the target's
+    /// handle did.
+    type Seen = (
+        Option<WorkflowRecord>,
+        Option<WorkflowRecord>,
+        WorkflowRecord,
+    );
+
+    bounded(async {
+        let db = test_database().await;
+        let app = "client-steps-status";
+        let dbos = DBOS::new(config(app, &db));
+        let client = client(app, &db).await;
+        let watcher = dbos
+            .register_workflow("cs-watcher", {
+                let client = client.clone();
+                move |target: String| {
+                    let client = client.clone();
+                    async move {
+                        let found = client.workflow_status(&target).await?;
+                        let missing = client.workflow_status("cs-no-such-workflow").await?;
+                        let handle = client.retrieve_workflow::<String, EngineOnly>(&target);
+                        Ok::<Seen, Error>((found, missing, handle.status().await?))
+                    }
+                }
+            })
+            .unwrap();
+        dbos.launch().await.expect("launch failed");
+
+        let target: WorkflowHandle<String> =
+            client.enqueue("cs-target", UNPOLLED, 5u32).await.unwrap();
+        let target = target.workflow_id().to_owned();
+        let first = watcher
+            .run_with(target.clone(), run("cs-watcher-1"))
+            .await
+            .unwrap();
+        let (found, missing, by_handle) = &first;
+        assert_eq!(by_handle.status, WorkflowStatus::Enqueued);
+        assert_eq!(by_handle.queue_name.as_deref(), Some(UNPOLLED));
+        assert_eq!(by_handle.input, None, "the record carries the input");
+        assert_eq!(found.as_ref(), Some(by_handle));
+        assert_eq!(*missing, None);
+        assert_eq!(
+            names(&steps_of(&db, "cs-watcher-1").await),
+            [
+                (0, "DBOSClient.getWorkflow"),
+                (1, "DBOSClient.getWorkflow"),
+                (2, "DBOSClient.getStatus")
+            ]
+        );
+
+        client.cancel(&target).await.unwrap();
+        let replayed: Seen = replay(&dbos, "cs-watcher-1", 3).await.unwrap();
+        assert_eq!(replayed, first, "the replay read the status again");
 
         client.close().await;
         dbos.shutdown().await;

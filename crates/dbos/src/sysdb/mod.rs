@@ -213,6 +213,18 @@ pub trait SystemDatabase: Send + Sync {
     /// Reads one workflow, or `None` if there is no such id.
     async fn get_workflow(&self, workflow_id: &str) -> Result<Option<WorkflowRecord>, Error>;
 
+    /// Reads one workflow without its payloads, or `None` if there is no such id: the record's
+    /// `input`, `output` and `error` are `None` whatever the row holds.
+    ///
+    /// `caller` names the workflow step this runs as, when a workflow is doing it. Given one, the
+    /// read and its step checkpoint **commit together**, and a replay returns the record the first
+    /// run saw, or the `None`, rather than reading again.
+    async fn get_workflow_status(
+        &self,
+        workflow_id: &str,
+        caller: Option<StepCaller<'_>>,
+    ) -> Result<Option<WorkflowRecord>, Error>;
+
     /// Reads the workflows matching a filter, oldest first unless told otherwise.
     ///
     /// This is one query with every filter folded into its `WHERE` clause, not a scan the caller
