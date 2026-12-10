@@ -380,3 +380,15 @@ impl std::fmt::Debug for ExternalStores {
     }
 }
 
+/// The message of [`Error::ExternalStoreNotConfigured`].
+pub(crate) fn not_configured_message(store_id: Option<&str>, configured: &[String]) -> String {
+    match store_id {
+        Some(store_id) if !configured.is_empty() => format!(
+            "External store {store_id} is not configured; the configured stores are {}",
+            configured.join(", ")
+        ),
+        _ => "External objects require external_stores in the Config or the ClientDatabase"
+            .to_owned(),
+    }
+}
+
