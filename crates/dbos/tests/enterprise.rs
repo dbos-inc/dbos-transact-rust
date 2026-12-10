@@ -219,6 +219,55 @@ async fn the_conductor_client_lives_inside_the_executor_s_lifetime() {
     );
 }
 
+/// The connections the registered crate keeps raise the smallest pool a launch accepts, and only
+/// when Conductor is configured.
+#[dbos_test_support::test]
+async fn the_connections_a_crate_keeps_raise_the_smallest_pool() {
+    struct KeepsOne(FakeEnterprise);
+
+    impl EnterpriseProvider for KeepsOne {
+        fn kept_connections(&self) -> u32 {
+            1
+        }
+
+        fn conductor(
+            &self,
+            engine: EnterpriseEngine,
+            options: ConductorOptions,
+        ) -> dbos::Result<Box<dyn ConductorConnection>> {
+            self.0.conductor(engine, options)
+        }
+    }
+
+    let db = test_database().await;
+    let seen = Arc::new(Seen::default());
+    let dbos = |max_connections, conductor_key: Option<&str>| {
+        DBOS::new(Config {
+            max_connections,
+            conductor_key: conductor_key.map(str::to_owned),
+            conductor_url: Some("wss://conductor.invalid/conductor/v1alpha1".to_owned()),
+            enterprise: Some(Enterprise::new(KeepsOne(FakeEnterprise {
+                seen: Arc::clone(&seen),
+                hangs_on_stop: false,
+            }))),
+            ..config("enterprise-pool-app", &db)
+        })
+    };
+
+    let error = dbos(3, Some("conductor-key"))
+        .launch()
+        .await
+        .expect_err("a pool of 3 has none to spare");
+    assert!(matches!(error, Error::Config(_)), "{error}");
+    assert!(error.to_string().contains("must be at least 4"), "{error}");
+    assert!(seen.events().is_empty(), "the client was built");
+
+    for accepted in [dbos(4, Some("conductor-key")), dbos(3, None)] {
+        accepted.launch().await.expect("launch failed");
+        accepted.shutdown().await;
+    }
+}
+
 /// A Conductor key fails the launch when the registered crate has no Conductor connection.
 #[dbos_test_support::test]
 async fn a_crate_with_no_conductor_connection_refuses_a_conductor_key() {

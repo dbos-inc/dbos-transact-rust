@@ -172,6 +172,9 @@ pub struct ClientDatabase {
     ///
     /// Smaller than an application's default: a client runs no workflows, so its pool serves the
     /// calls its caller makes rather than a fleet of executing bodies.
+    ///
+    /// At least 1, or 2 with [`use_listen_notify`](Self::use_listen_notify) on, which keeps one for
+    /// the listener. [`Client::connect`](crate::Client::connect) refuses fewer.
     pub max_connections: u32,
 
     /// Schema holding the DBOS tables.
@@ -398,9 +401,11 @@ impl ClientConfig {
                 if database.schema.is_empty() {
                     return Err(Error::Config("`schema` cannot be empty".to_owned()));
                 }
-                if database.max_connections == 0 {
-                    return Err(Error::Config("`max_connections` cannot be zero".to_owned()));
-                }
+                crate::config::validate_max_connections(
+                    database.max_connections,
+                    0,
+                    database.use_listen_notify,
+                )?;
                 self.validate_shared()?;
                 database
                     .idle_transaction_timeout

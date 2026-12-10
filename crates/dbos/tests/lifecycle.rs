@@ -8,7 +8,7 @@
 #![deny(clippy::disallowed_methods, clippy::disallowed_types)]
 
 use dbos::sysdb::{SystemDatabase, postgres::PostgresSystemDatabase, postgres::Settings};
-use dbos::{Config, DBOS, Error};
+use dbos::{Config, DBOS, Error, QueueConflict, QueueOptions, QueueRequest, StartOptions};
 use std::borrow::Cow;
 use std::time::Duration;
 
@@ -388,4 +388,52 @@ async fn a_failed_launch_can_be_followed_by_a_good_one() {
     dbos.launch().await.expect("launch failed");
     assert!(dbos.is_launched());
     dbos.shutdown().await;
+}
+
+/// The smallest pools a launch accepts are enough to run on: the background jobs, which run while
+/// their lock keeps a connection, release a delayed workflow, and it runs.
+#[dbos_test_support::test]
+async fn the_smallest_pool_a_launch_accepts_runs_a_delayed_workflow() {
+    for (use_listen_notify, max_connections) in [(true, 3), (false, 2)] {
+        let db = test_database().await;
+        let dbos = DBOS::new(Config {
+            use_listen_notify,
+            max_connections,
+            ..config("small-pool-app", &db)
+        });
+        let workflow = dbos
+            .register_workflow("delayed", |_: ()| async { Ok::<u32, Error>(7) })
+            .expect("registration failed");
+        dbos.launch().await.expect("launch failed");
+        dbos.register_queue(
+            "demo-queue",
+            QueueOptions::default(),
+            QueueConflict::UpdateIfLatestVersion,
+        )
+        .await
+        .expect("registration failed");
+
+        let run = async {
+            let handle = workflow
+                .start_with(
+                    (),
+                    StartOptions {
+                        queue: Some(QueueRequest {
+                            delay: Some(Duration::from_secs(2)),
+                            ..QueueRequest::new("demo-queue")
+                        }),
+                        ..StartOptions::default()
+                    },
+                )
+                .await?;
+            handle.result().await
+        };
+        let result = dbos::__rt::timeout(Duration::from_secs(30), run)
+            .await
+            .unwrap_or_else(|_| panic!("a pool of {max_connections} hung"))
+            .expect("the workflow failed");
+        assert_eq!(result, 7);
+
+        dbos.shutdown().await;
+    }
 }

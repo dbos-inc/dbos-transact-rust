@@ -88,6 +88,14 @@ pub trait EnterpriseProvider: Send + Sync + 'static {
         )))
     }
 
+    /// How many connections of the executor's pool this crate may hold at once for longer than a
+    /// transaction. Called during launch, before the system database is connected, if Conductor is
+    /// configured: a pool that leaves the rest of the executor none beside them fails the launch.
+    /// The default keeps none.
+    fn kept_connections(&self) -> u32 {
+        0
+    }
+
     /// Builds the connection a [`Client`](crate::Client) created with a Conductor key makes its
     /// requests on, without waiting for it to open. The default has none.
     fn conductor_client(

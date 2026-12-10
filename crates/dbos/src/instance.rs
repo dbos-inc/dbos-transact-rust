@@ -94,6 +94,11 @@ impl Executor {
         } = crate::identity::resolve(config, env)?;
         // Before connecting, so a missing enterprise crate fails fast.
         let conductor = crate::enterprise::resolve_conductor(config, conductor_target)?;
+        // Also before connecting: a pool this small can hang the connect itself.
+        config.validate_pool(match &conductor {
+            Some((enterprise, _)) => enterprise.provider().kept_connections(),
+            None => 0,
+        })?;
         let auto_upgrade_workflows: Arc<[QualifiedWorkflowName]> =
             crate::auto_upgrade::enrolled(&workflows, config.auto_upgrade).into();
         let mut features = crate::entitlements::enabled_features(config);
