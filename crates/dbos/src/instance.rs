@@ -12,7 +12,6 @@ use crate::db_connection::{ApplicationConnection, DbConnection};
 use crate::enterprise::{
     AutoUpgradeOptions, AutoUpgradePass, ConductorConnection, EnterpriseEngine,
 };
-use crate::external_storage::ExternalStorageOptions;
 use crate::identity::{Environment, Identity};
 use crate::registry::{QualifiedWorkflowName, Registry, RegistrySnapshot};
 use crate::serialization::Serializer;
@@ -113,29 +112,15 @@ impl Executor {
         let background_lease = Arc::new(BackgroundLease::default());
         let active_workflows = Arc::new(ActiveWorkflows::default());
 
-        let ApplicationConnection {
-            mut db_conn,
-            postgres,
-        } = DbConnection::for_application(config, &executor_id, &app_name).await?;
-        if let Some(enterprise) = storage_enterprise {
-            let active = Arc::clone(&active_workflows);
-            let built = enterprise.provider().external_storage(
-                postgres.clone(),
-                ExternalStorageOptions {
-                    stores: config.external_stores.shared(),
-                    is_active_workflow: Some(Arc::new(move |workflow_id: &str| {
-                        active.is_active(workflow_id)
-                    })),
-                },
-            );
-            match built {
-                Ok(storage) => db_conn.set_external_storage(storage),
-                Err(error) => {
-                    db_conn.close().await;
-                    return Err(error);
-                }
-            }
-        }
+        let active = Arc::clone(&active_workflows);
+        let ApplicationConnection { db_conn, postgres } = DbConnection::for_application(
+            config,
+            &executor_id,
+            &app_name,
+            storage_enterprise,
+            Arc::new(move |workflow_id: &str| active.is_active(workflow_id)),
+        )
+        .await?;
         let db_conn = Arc::new(db_conn);
 
         // Everything that can fail after the connect goes through this one block, so there is one

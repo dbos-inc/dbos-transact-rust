@@ -39,8 +39,8 @@ use std::time::Duration;
 
 use crate::checkpoint::StepWriter;
 use crate::config::Config;
-use crate::enterprise::PostgresAccess;
-use crate::external_storage::{ExternalStorage, ExternalStorageOptions};
+use crate::enterprise::{Enterprise, PostgresAccess};
+use crate::external_storage::{ExternalStorage, ExternalStorageOptions, IsActiveWorkflow};
 use crate::serialization::Serializer;
 use crate::sysdb::types::StepCaller;
 use crate::sysdb::{SystemDatabase, postgres};
@@ -78,6 +78,21 @@ pub(crate) enum Owner {
     Client,
 }
 
+/// Builds the external storage over `sysdb`, which is closed if the enterprise crate refuses.
+async fn build_external_storage(
+    sysdb: &postgres::PostgresSystemDatabase,
+    enterprise: &Enterprise,
+    options: ExternalStorageOptions,
+) -> Result<Arc<dyn ExternalStorage>> {
+    let built = enterprise
+        .provider()
+        .external_storage(PostgresAccess::of(sysdb), options);
+    if built.is_err() {
+        sysdb.close().await;
+    }
+    built
+}
+
 /// What [`DbConnection::for_application`] opens.
 pub(crate) struct ApplicationConnection {
     /// The connection the executor runs everything through.
@@ -103,6 +118,8 @@ impl DbConnection {
         config: &Config,
         executor_id: &str,
         app_name: &str,
+        storage_enterprise: Option<Enterprise>,
+        is_active_workflow: IsActiveWorkflow,
     ) -> Result<ApplicationConnection> {
         let sysdb = postgres::PostgresSystemDatabase::connect(&postgres::Config {
             url: &config.database_url,
@@ -122,6 +139,17 @@ impl DbConnection {
         .await
         .map_err(Error::from_sysdb)?;
 
+        let external_storage = match storage_enterprise {
+            Some(enterprise) => {
+                let options = ExternalStorageOptions {
+                    stores: config.external_stores.shared(),
+                    is_active_workflow: Some(is_active_workflow),
+                };
+                Some(build_external_storage(&sysdb, &enterprise, options).await?)
+            }
+            None => None,
+        };
+
         Ok(ApplicationConnection {
             postgres: PostgresAccess::of(&sysdb),
             db_conn: Self {
@@ -130,7 +158,7 @@ impl DbConnection {
                 app_name: Some(app_name.to_owned()),
                 outcome_poll_interval: config.outcome_poll_interval(),
                 owner: Owner::Application,
-                external_storage: None,
+                external_storage,
             },
         })
     }
@@ -184,20 +212,11 @@ impl DbConnection {
 
         let external_storage = match &database.enterprise {
             Some(enterprise) if !database.external_stores.is_empty() => {
-                let built = enterprise.provider().external_storage(
-                    PostgresAccess::of(&sysdb),
-                    ExternalStorageOptions {
-                        stores: database.external_stores.shared(),
-                        is_active_workflow: None,
-                    },
-                );
-                match built {
-                    Ok(storage) => Some(storage),
-                    Err(error) => {
-                        sysdb.close().await;
-                        return Err(error);
-                    }
-                }
+                let options = ExternalStorageOptions {
+                    stores: database.external_stores.shared(),
+                    is_active_workflow: None,
+                };
+                Some(build_external_storage(&sysdb, enterprise, options).await?)
             }
             _ => None,
         };
@@ -262,11 +281,6 @@ impl DbConnection {
     /// The external storage, when external stores are configured.
     pub(crate) fn external_storage(&self) -> Option<&Arc<dyn ExternalStorage>> {
         self.external_storage.as_ref()
-    }
-
-    /// Installs the application's external storage, built once the connection is open.
-    pub(crate) fn set_external_storage(&mut self, storage: Arc<dyn ExternalStorage>) {
-        self.external_storage = Some(storage);
     }
 
     /// Which surface this connection was opened for. See [`Owner`].
