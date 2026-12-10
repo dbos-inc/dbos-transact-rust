@@ -14,7 +14,7 @@ use serde::de::DeserializeOwned;
 
 use crate::checkpoint::{PendingStep, StepPlacement, StepPosition, StepWriter};
 use crate::client::Transport;
-use crate::client_step::{AsValue, names as client_names, placed_client_step};
+use crate::client_step::{AsValue, client_step, names as client_names};
 use crate::db_connection::{DbConnection, Owner};
 use crate::error::EngineOnly;
 use crate::error::{DurableError, EncodedError, Error, Failure, Result};
@@ -157,29 +157,37 @@ impl<R, E> WorkflowHandle<R, E> {
     /// where the workflow exists by then. A handle from another *instance*, used in a workflow
     /// body, is [`Error::WrongInstance`], as it is for [`result`](Self::result).
     pub fn status(&self) -> PendingStep<'_, WorkflowRecord> {
-        let placement = match &self.transport {
-            Transport::Database(db_conn) => {
-                StepPlacement::through(db_conn, "read a workflow's status")
-            }
-            Transport::Conductor(_) => Ok(StepPlacement::here()),
-        };
-        let name = match self.owner() {
-            Owner::Client => client_names::GET_STATUS,
-            Owner::Application => step_names::GET_STATUS,
-        };
-        let transport = self.transport.clone();
         let workflow_id = self.workflow_id.clone();
-        placed_client_step(
-            name,
-            placement.map(|placement| (transport, placement)),
-            |transport| async move {
-                transport
-                    .workflow_status(&workflow_id)
-                    .await?
-                    .ok_or(Error::WorkflowNotFound { workflow_id })
-            },
-            AsValue,
-        )
+        match &self.transport {
+            Transport::Database(db_conn) if db_conn.owner() == Owner::Application => {
+                PendingStep::placed(
+                    step_names::GET_STATUS,
+                    DbConnection::placed(db_conn, "read a workflow's status"),
+                    |db_conn, placement| async move {
+                        db_conn
+                            .workflow_status(&workflow_id, placement.step_writer())
+                            .await?
+                            .ok_or(Error::WorkflowNotFound { workflow_id })
+                    },
+                )
+            }
+            // A client's handle, through either transport. Its connection may not be the calling
+            // workflow's, so the step cannot commit with the read.
+            transport => {
+                let transport = transport.clone();
+                client_step(
+                    client_names::GET_STATUS,
+                    Ok(()),
+                    |()| async move {
+                        transport
+                            .workflow_status(&workflow_id)
+                            .await?
+                            .ok_or(Error::WorkflowNotFound { workflow_id })
+                    },
+                    AsValue,
+                )
+            }
+        }
     }
 }
 
