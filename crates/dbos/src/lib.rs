@@ -389,6 +389,13 @@ pub use error::{DurableError, EngineOnly, Error, Result};
 #[cfg(feature = "engine")]
 pub use event::{SetEventOptions, get_event, set_event, set_event_with};
 #[cfg(feature = "engine")]
+pub use external_storage::{
+    ClientStoreExternalObjectOptions, ExternalBytes, ExternalObject, ExternalObjectRef,
+    ExternalStore, ExternalStores, LoadExternalObjectOptions, Loadable, StoreExternalObjectOptions,
+    load_external_object, load_external_object_with, store_external_object,
+    store_external_object_with,
+};
+#[cfg(feature = "engine")]
 pub use handle::WorkflowHandle;
 #[cfg(feature = "engine")]
 pub use identity::{APP_ID_ENV, APP_VERSION_ENV, CLOUD_APP_NAME_ENV, CLOUD_ENV, EXECUTOR_ID_ENV};
