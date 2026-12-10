@@ -1068,3 +1068,64 @@ async fn migration_123_adds_the_creator_token_column() {
         .await
         .expect("applying migration 123 again failed");
 }
+
+/// Asserts `external_objects` is there with its columns, its primary key on the store and the
+/// object key, and its index on the store and the creation time.
+async fn assert_external_objects(pool: &PgPool, schema: &str) {
+    assert_eq!(
+        columns_of(pool, schema, "external_objects").await,
+        ["created_at", "object_key", "store_id", "workflow_uuid"]
+    );
+    let insert = format!(
+        "INSERT INTO {}.external_objects (object_key, store_id, workflow_uuid, created_at) \
+         VALUES ($1, $2, $3, 1)",
+        dbos::sysdb::migrations::quote_identifier(schema)
+    );
+    let row = |key: &'static str, store: &'static str| {
+        sqlx::query(sqlx::AssertSqlSafe(insert.clone()))
+            .bind(key)
+            .bind(store)
+            .bind("owner")
+            .execute(pool)
+    };
+    row("k", "a").await.expect("a first row is accepted");
+    row("k", "b").await.expect("the same key in another store");
+    row("k", "a")
+        .await
+        .expect_err("a second row with the same store and key is refused");
+    let definition: String = sqlx::query_scalar(
+        "SELECT indexdef FROM pg_indexes WHERE schemaname = $1 \
+         AND indexname = 'idx_external_objects_store_created_at'",
+    )
+    .bind(schema)
+    .fetch_one(pool)
+    .await
+    .expect("the index is missing");
+    let (keys, _) = index_columns(&definition);
+    assert_eq!(keys, ["store_id", "created_at"], "{definition}");
+}
+
+/// Migration 131 creates `external_objects`, on a new database and on one migrated up from 130.
+#[tokio::test]
+async fn migration_131_creates_the_external_objects_table() {
+    let db = raw_database().await;
+    let pool = db.pool().await;
+    let schema = dbos::sysdb::DEFAULT_SCHEMA;
+    dbos::sysdb::migrations::runner::run(&pool, schema, true)
+        .await
+        .expect("migration failed");
+    assert_external_objects(&pool, schema).await;
+
+    let quoted = dbos::sysdb::migrations::quote_identifier(schema);
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "DROP TABLE {quoted}.external_objects; UPDATE {quoted}.dbos_migrations SET version = 130"
+    )))
+    .execute(&pool)
+    .await
+    .unwrap();
+    let outcome = dbos::sysdb::migrations::runner::run(&pool, schema, true)
+        .await
+        .expect("migrating from 130 failed");
+    assert_eq!(outcome.applied, [131]);
+    assert_external_objects(&pool, schema).await;
+}
