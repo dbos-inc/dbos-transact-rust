@@ -12,11 +12,12 @@ use crate::db_connection::{ApplicationConnection, DbConnection};
 use crate::enterprise::{
     AutoUpgradeOptions, AutoUpgradePass, ConductorConnection, EnterpriseEngine,
 };
+use crate::external_storage::ExternalStorageOptions;
 use crate::identity::{Environment, Identity};
 use crate::registry::{QualifiedWorkflowName, Registry, RegistrySnapshot};
 use crate::serialization::Serializer;
 use crate::sysdb::SystemDatabase;
-use crate::workflow::{Role, Tasks};
+use crate::workflow::{ActiveWorkflows, Role, Tasks};
 use crate::{Error, Result};
 
 /// The running half of DBOS, created by [`DBOS::launch`] and dropped by [`DBOS::shutdown`].
@@ -43,6 +44,8 @@ pub struct Executor {
     producer_tasks: Tasks,
     workflow_tasks: Tasks,
     monitor_tasks: Tasks,
+    /// How many executions of each workflow run here, for external storage's cache.
+    active_workflows: Arc<ActiveWorkflows>,
     /// Cancelled when shutdown begins, which is what the producers' loops watch to stop.
     stopping: CancellationToken,
     /// Whether this process holds its version's background-jobs lock.
@@ -106,10 +109,37 @@ impl Executor {
         // Checked before anything is connected, so a refusal fails launch cleanly.
         crate::entitlements::require(&features, config, env).await?;
         let auto_upgrade = crate::auto_upgrade::enterprise(config, &auto_upgrade_workflows)?;
+        let storage_enterprise = match &config.enterprise {
+            _ if config.external_stores.is_empty() => None,
+            Some(enterprise) => Some(enterprise.clone()),
+            None => return Err(crate::enterprise::missing_crate("external storage")),
+        };
         let background_lease = Arc::new(BackgroundLease::default());
+        let active_workflows = Arc::new(ActiveWorkflows::default());
 
-        let ApplicationConnection { db_conn, postgres } =
-            DbConnection::for_application(config, &executor_id, &app_name).await?;
+        let ApplicationConnection {
+            mut db_conn,
+            postgres,
+        } = DbConnection::for_application(config, &executor_id, &app_name).await?;
+        if let Some(enterprise) = storage_enterprise {
+            let active = Arc::clone(&active_workflows);
+            let built = enterprise.provider().external_storage(
+                postgres.clone(),
+                ExternalStorageOptions {
+                    stores: config.external_stores.shared(),
+                    is_active_workflow: Some(Arc::new(move |workflow_id: &str| {
+                        active.is_active(workflow_id)
+                    })),
+                },
+            );
+            match built {
+                Ok(storage) => db_conn.set_external_storage(storage),
+                Err(error) => {
+                    db_conn.close().await;
+                    return Err(error);
+                }
+            }
+        }
         let db_conn = Arc::new(db_conn);
 
         // Everything that can fail after the connect goes through this one block, so there is one
@@ -132,6 +162,7 @@ impl Executor {
                     &app_name,
                     &app_version,
                     alert_handler.clone(),
+                    &config.external_stores,
                 )
             };
             let auto_upgrade = match auto_upgrade {
@@ -184,6 +215,7 @@ impl Executor {
             producer_tasks: Tasks::default(),
             workflow_tasks: Tasks::default(),
             monitor_tasks: Tasks::default(),
+            active_workflows,
             stopping: CancellationToken::new(),
             background_lease,
             auto_upgrade,
@@ -238,6 +270,11 @@ impl Executor {
     /// fact of the type instead of an invariant each caller has to remember.
     pub fn app_name(&self) -> &str {
         &self.app_name
+    }
+
+    /// How many executions of each workflow run here.
+    pub(crate) fn active_workflows(&self) -> &ActiveWorkflows {
+        &self.active_workflows
     }
 
     /// The tasks of one role this executor started and has not seen finish.
