@@ -935,7 +935,7 @@ impl Error<EngineOnly> {
     /// would wrap the whole error as the application's. This is the conversion written out:
     ///
     /// ```ignore
-    /// let status = child.status().await.map_err(Error::lift)?;
+    /// let record = child.status().await.map_err(Error::lift)?;
     /// ```
     ///
     /// The workflow's own calls do not need it: [`step`](crate::step()),

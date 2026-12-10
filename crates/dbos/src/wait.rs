@@ -687,10 +687,11 @@ fn summarize(workflow_ids: &[&str]) -> String {
 }
 
 impl DbConnection {
-    /// The connection the first-wait goes through, paired with where that wait stands.
+    /// The connection a call goes through, paired with where that call stands: the first-wait, a
+    /// management call or a handle's status read.
     ///
-    /// **The set is not looked at here**, which is the point rather than an omission: which slot a
-    /// wait occupies must depend on where it was written, never on what it was passed. A set
+    /// **A wait's set is not looked at here**, which is the point rather than an omission: which
+    /// slot a wait occupies must depend on where it was written, never on what it was passed. A set
     /// computed from state can be empty on one execution and not on the next, and a call that took
     /// an id in one and none in the other shifts every later step of that workflow onto a slot it
     /// did not record. So an empty set is placed like any other and refused by the run, with the

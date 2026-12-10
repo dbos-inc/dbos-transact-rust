@@ -893,7 +893,8 @@ async fn a_client_reads_workflow_status() {
         client
             .workflow_status(handle.workflow_id())
             .await
-            .expect("read failed"),
+            .expect("read failed")
+            .map(|row| row.status),
         Some(WorkflowStatus::Enqueued)
     );
     assert_eq!(

@@ -10,8 +10,8 @@ use std::time::Duration;
 
 use dbos::sysdb::SystemDatabase;
 use dbos::sysdb::postgres::{PostgresSystemDatabase, Settings};
-use dbos::sysdb::types::WorkflowStatus;
-use dbos::{Config, DBOS, Error, RunOptions, StartOptions};
+use dbos::sysdb::types::{WorkflowRecord, WorkflowStatus};
+use dbos::{Config, DBOS, EngineOnly, Error, RewindOptions, RunOptions, StartOptions};
 
 use dbos_test_support::{TestDatabase, test_database};
 
@@ -64,7 +64,7 @@ async fn starting_a_taken_id_joins_the_existing_run() {
     // Returns at once, before the workflow finishes: it is blocked at the gate.
     let first = slow.start_with((), options()).await.expect("start failed");
     assert_eq!(first.workflow_id(), "task-42", "the id is the caller's");
-    assert_eq!(first.status().await.expect("status failed"), {
+    assert_eq!(first.status().await.expect("status failed").status, {
         WorkflowStatus::Pending
     });
 
@@ -142,7 +142,7 @@ async fn a_polling_handle_returns_the_typed_error_the_run_recorded() {
         .await
         .expect("start failed");
     assert_eq!(
-        joined.status().await.expect("status failed"),
+        joined.status().await.expect("status failed").status,
         WorkflowStatus::Error
     );
     let err = joined
@@ -248,6 +248,149 @@ async fn a_handle_over_a_row_this_process_read_reports_its_deletion() {
     // rather than this test's subject.
     release.notify_one();
     let _ = dbos::__rt::timeout(DEADLINE, running.result()).await;
+
+    dbos.shutdown().await;
+}
+
+/// **A handle's status read in a workflow body is a step**, which takes its id where the call is
+/// written: a replay returns the record the first run read, which carries no payloads, and a
+/// workflow found missing is missing again. Read inside a step it is part of that step.
+#[dbos_test_support::test]
+async fn a_status_read_in_a_workflow_replays_what_the_first_run_read() {
+    /// The target's record and the status a step read, `None` where there was no target.
+    type Seen = (Option<WorkflowRecord>, Option<WorkflowStatus>);
+
+    fn unless_missing<T>(read: Result<T, Error>) -> Result<Option<T>, Error> {
+        match read {
+            Ok(found) => Ok(Some(found)),
+            Err(Error::WorkflowNotFound { .. }) => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    let release = Arc::new(tokio::sync::Notify::new());
+    let db = test_database().await;
+    let dbos = DBOS::new(config("status-app", &db));
+    let target = {
+        let release = Arc::clone(&release);
+        dbos.register_workflow("target", move |input: u32| {
+            let release = Arc::clone(&release);
+            async move {
+                release.notified().await;
+                Ok::<_, Error>(input)
+            }
+        })
+        .unwrap()
+    };
+    let watcher = dbos
+        .register_workflow("watcher", |target_id: String| async move {
+            let handle = dbos::retrieve_workflow::<u32, EngineOnly>(&target_id)?;
+            // Built before the step and awaited after it, so it is step 0 only if the call takes
+            // the id.
+            let read = handle.status();
+            let in_step = dbos::step("look again", || async {
+                let handle = dbos::retrieve_workflow::<u32, EngineOnly>(&target_id)?;
+                Ok::<_, Error>(unless_missing(handle.status().await)?.map(|row| row.status))
+            })
+            .await?;
+            Ok::<Seen, Error>((unless_missing(read.await)?, in_step))
+        })
+        .unwrap();
+    dbos.launch().await.expect("launch failed");
+
+    let named = |workflow_id| RunOptions {
+        workflow_id: Some(workflow_id),
+        ..Default::default()
+    };
+    let started = |workflow_id| StartOptions {
+        workflow_id: Some(workflow_id),
+        ..Default::default()
+    };
+    let running = target
+        .start_with(5, started("target-1"))
+        .await
+        .expect("start failed");
+    let first = watcher
+        .run_with("target-1".to_owned(), named("watcher-1"))
+        .await
+        .expect("the watcher failed");
+    let (record, in_step) = first;
+    let record = record.expect("the target is there");
+    assert_eq!(record.workflow_id, "target-1");
+    assert_eq!(record.status, WorkflowStatus::Pending);
+    assert_eq!(record.name.as_deref(), Some("target"));
+    assert_eq!(record.input, None, "the record carries the input");
+    assert_eq!(in_step, Some(WorkflowStatus::Pending));
+    let missing = watcher
+        .run_with("target-2".to_owned(), named("watcher-2"))
+        .await
+        .expect("the watcher failed");
+    assert_eq!(missing, (None, None));
+
+    let reader = reader(&db).await;
+    let steps_of = async |workflow_id| {
+        reader
+            .list_workflow_steps(workflow_id, true, None, None, None)
+            .await
+            .expect("read failed")
+            .into_iter()
+            .map(|step| (step.step_id, step.step_name, step.error))
+            .collect::<Vec<_>>()
+    };
+    for watcher_id in ["watcher-1", "watcher-2"] {
+        assert_eq!(
+            steps_of(watcher_id).await,
+            [
+                (0, "DBOS.getStatus".to_owned(), None),
+                (1, "look again".to_owned(), None)
+            ],
+            "{watcher_id}"
+        );
+    }
+
+    release.notify_one();
+    assert_eq!(running.result().await.expect("the target failed"), 5);
+    release.notify_one();
+    target
+        .run_with(6, named("target-2"))
+        .await
+        .expect("the target failed");
+    let now = dbos
+        .retrieve_workflow::<u32, EngineOnly>("target-1")
+        .expect("retrieve failed")
+        .status()
+        .await
+        .expect("status failed");
+    assert_eq!(now.status, WorkflowStatus::Success);
+    assert_eq!((now.input, now.output), (None, None));
+
+    // Step 0 replays, and whatever follows it runs again.
+    let replay = async |workflow_id| {
+        let rerun = dbos
+            .rewind_with::<Seen, EngineOnly>(
+                workflow_id,
+                RewindOptions {
+                    start_step: 1,
+                    ..RewindOptions::default()
+                },
+            )
+            .await
+            .expect("rewind failed");
+        dbos::__rt::timeout(DEADLINE, rerun.result())
+            .await
+            .expect("the replay did not finish")
+            .expect("the replay failed")
+    };
+    assert_eq!(
+        replay("watcher-1").await,
+        (Some(record), Some(WorkflowStatus::Success)),
+        "only the step reads again"
+    );
+    assert_eq!(
+        replay("watcher-2").await,
+        (None, Some(WorkflowStatus::Success)),
+        "only the step finds the workflow"
+    );
 
     dbos.shutdown().await;
 }

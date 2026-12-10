@@ -23,7 +23,7 @@ use crate::rt::JoinHandle;
 use crate::serialization::{
     EncodedOutput, PayloadEncoding, Serializer, decode_tagged, encode_error,
 };
-use crate::sysdb::types::{Outcome, StepRecord, StepTiming, Timestamp, WorkflowStatus, step_names};
+use crate::sysdb::types::{Outcome, StepRecord, StepTiming, Timestamp, WorkflowRecord, step_names};
 
 /// A running — or finished — workflow, by id.
 ///
@@ -143,32 +143,49 @@ impl<R, E> WorkflowHandle<R, E> {
         &self.workflow_id
     }
 
-    /// The workflow's status, as its row records it right now.
+    /// The workflow's record, without its payloads.
     ///
-    /// A plain read, except for a [`Client`](crate::Client)'s handle read from a workflow body:
-    /// that read is a step of the workflow, recorded as `DBOSClient.getStatus`.
-    pub fn status(&self) -> PendingStep<'_, WorkflowStatus> {
-        let transport = self.transport.clone();
+    /// The record [`list_workflows`](crate::DBOS::list_workflows) returns, except that `input`,
+    /// `output` and `error` are always `None`. [`result`](Self::result) answers with what the
+    /// workflow returned, and a listing naming the id reads all three.
+    ///
+    /// **Called from a workflow body this is a step**, recorded as `DBOS.getStatus`, so a replay
+    /// returns the record the first run read. A [`Client`](crate::Client)'s handle records
+    /// `DBOSClient.getStatus` instead. Anywhere else, inside a step included, it is a plain read.
+    ///
+    /// An id that names no workflow is [`Error::WorkflowNotFound`], and is on a replay too, even
+    /// where the workflow exists by then. A handle from another
+    /// *instance*, used in a workflow body, is [`Error::WrongInstance`], as it is for
+    /// [`result`](Self::result).
+    pub fn status(&self) -> PendingStep<'_, WorkflowRecord> {
         let workflow_id = self.workflow_id.clone();
-        let read = async move {
-            let row = match transport {
-                Transport::Database(db_conn) => db_conn
-                    .sysdb()
-                    .get_workflow(&workflow_id)
-                    .await
-                    .map_err(Error::from_sysdb)?
-                    .map(|row| row.status),
-                Transport::Conductor(remote) => remote
-                    .workflow(&workflow_id, false)
-                    .await?
-                    .map(|row| row.status),
-            };
-            row.ok_or(Error::WorkflowNotFound { workflow_id })
+        let application = match &self.transport {
+            Transport::Database(db_conn) if db_conn.owner() == Owner::Application => db_conn,
+            client => {
+                let client = client.clone();
+                return client_step(
+                    client_names::GET_STATUS,
+                    Ok(()),
+                    |()| async move {
+                        client
+                            .workflow_status(&workflow_id)
+                            .await?
+                            .ok_or(Error::WorkflowNotFound { workflow_id })
+                    },
+                    AsValue,
+                );
+            }
         };
-        match self.owner() {
-            Owner::Client => client_step(client_names::GET_STATUS, Ok(()), |()| read, AsValue),
-            Owner::Application => PendingStep::unplaced("WorkflowHandle::status", read),
-        }
+        PendingStep::placed(
+            step_names::GET_STATUS,
+            DbConnection::placed(application, "read a workflow's status"),
+            |db_conn, placement| async move {
+                db_conn
+                    .workflow_status(&workflow_id, placement.step_writer())
+                    .await?
+                    .ok_or(Error::WorkflowNotFound { workflow_id })
+            },
+        )
     }
 }
 
