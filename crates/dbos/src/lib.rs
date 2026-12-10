@@ -315,6 +315,8 @@ mod error;
 #[cfg(feature = "engine")]
 mod event;
 #[cfg(feature = "engine")]
+mod external_storage;
+#[cfg(feature = "engine")]
 mod handle;
 #[cfg(feature = "engine")]
 mod identity;
@@ -362,6 +364,12 @@ mod workflow;
 // because it *is* the brand — nobody writes `tokio::TOKIO`.
 #[cfg(feature = "engine")]
 pub use alert::Alert;
+/// The attribute an [`ExternalStore`] is implemented with.
+#[cfg(feature = "engine")]
+pub use async_trait::async_trait;
+/// What an [`ExternalStore`] reads and writes.
+#[cfg(feature = "engine")]
+pub use bytes::Bytes;
 #[cfg(feature = "engine")]
 pub use checkpoint::PendingStep;
 #[cfg(feature = "engine")]

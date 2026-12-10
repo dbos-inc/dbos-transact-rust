@@ -608,9 +608,14 @@ pub(crate) fn resolve_conductor(
 
 /// The launch error for `what`, which needs the enterprise crate when none is registered.
 pub(crate) fn missing_crate(what: &str) -> Error {
+    missing_crate_in(what, "Config")
+}
+
+/// [`missing_crate`], for a crate registered on `holder` rather than on the Config.
+pub(crate) fn missing_crate_in(what: &str, holder: &str) -> Error {
     Error::Config(format!(
         "{what} needs the {ENTERPRISE_CRATE} crate: add it to Cargo.toml and register it with \
-         `enterprise: Some({}::enterprise())` in the Config",
+         `enterprise: Some({}::enterprise())` in the {holder}",
         ENTERPRISE_CRATE.replace('-', "_"),
     ))
 }

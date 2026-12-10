@@ -219,6 +219,15 @@ pub struct ClientDatabase {
     ///
     /// Sixty seconds by default; see [`IdleTransactionTimeout`](crate::IdleTransactionTimeout).
     pub idle_transaction_timeout: crate::IdleTransactionTimeout,
+
+    /// Where the client stores and loads external objects; see
+    /// [`Client::store_external_object`]. None by default. Needs
+    /// [`enterprise`](Self::enterprise).
+    pub external_stores: crate::ExternalStores,
+
+    /// The enterprise crate, as `Some(dbos_enterprise::enterprise())`. Connecting fails without it
+    /// when [`external_stores`](Self::external_stores) are set.
+    pub enterprise: Option<crate::Enterprise>,
 }
 
 /// Hand-written rather than derived, so that the database URL's passwords are never printed.
@@ -232,6 +241,8 @@ impl std::fmt::Debug for ClientDatabase {
             polling_concurrency,
             notification_coalesce,
             idle_transaction_timeout,
+            external_stores,
+            enterprise,
         } = self;
         f.debug_struct("ClientDatabase")
             .field("url", &crate::sysdb::masked_url(url))
@@ -241,6 +252,8 @@ impl std::fmt::Debug for ClientDatabase {
             .field("polling_concurrency", polling_concurrency)
             .field("notification_coalesce", notification_coalesce)
             .field("idle_transaction_timeout", idle_transaction_timeout)
+            .field("external_stores", external_stores)
+            .field("enterprise", enterprise)
             .finish()
     }
 }
@@ -256,6 +269,8 @@ impl ClientDatabase {
             polling_concurrency: crate::PollingConcurrency::Default,
             notification_coalesce: None,
             idle_transaction_timeout: crate::IdleTransactionTimeout::Default,
+            external_stores: crate::ExternalStores::default(),
+            enterprise: None,
         }
     }
 }
@@ -402,6 +417,13 @@ impl ClientConfig {
                     return Err(Error::Config("`max_connections` cannot be zero".to_owned()));
                 }
                 self.validate_shared()?;
+                database.external_stores.validate()?;
+                if !database.external_stores.is_empty() && database.enterprise.is_none() {
+                    return Err(crate::enterprise::missing_crate_in(
+                        "external storage",
+                        "ClientDatabase",
+                    ));
+                }
                 database
                     .idle_transaction_timeout
                     .validate()

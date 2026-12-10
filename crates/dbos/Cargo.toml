@@ -33,7 +33,14 @@ default = ["engine", "macros", "runtime-tokio"]
 # which is what keeps the gate meaningful: `task_local!`, which `tokio/rt` gates though it needs
 # no scheduler, and the `tokio::select!` the step supervisor races a body against its timeout with
 # are the engine's, and a core-only build has no business pulling them in.
-engine = ["tokio/rt", "tokio/macros", "dep:croner", "dep:jiff", "dep:erased-serde"]
+engine = [
+    "tokio/rt",
+    "tokio/macros",
+    "dep:croner",
+    "dep:jiff",
+    "dep:erased-serde",
+    "dep:bytes",
+]
 # Re-exports `select_step!` from `dbos-macros`. Implies `engine`, because the expansion is engine
 # code — it names the race's checkpoint through `dbos::__private`.
 #
@@ -124,6 +131,9 @@ jiff = { version = "0.2", optional = true }
 # lets an application's serializer see each value's real type, without the engine monomorphizing
 # its code. Engine-only, like the serializer it serves; never named in this crate's public API.
 erased-serde = { version = "0.4", default-features = false, features = ["std"], optional = true }
+# What an `ExternalStore` reads and writes, so a store hands over its buffer without a copy.
+# Already in the tree through `sqlx`. Engine-only, like external storage.
+bytes = { version = "1", optional = true }
 # The non-tokio runtimes, each behind its `runtime-*` feature, at the versions `sqlx` asks for on
 # them so that the build carries one copy of each.
 smol = { version = "2", default-features = false, optional = true }
