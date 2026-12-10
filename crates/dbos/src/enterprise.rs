@@ -15,6 +15,9 @@ use crate::alert::AlertHandler;
 use crate::background_jobs::BackgroundLease;
 use crate::config::Config;
 use crate::db_connection::DbConnection;
+use crate::external_storage::{
+    ExternalStorage, ExternalStorageOptions, ExternalStore, ExternalStores,
+};
 use crate::identity::ConductorTarget;
 use crate::registry::RegistrySnapshot;
 use crate::remote::{ConductorClient, ConductorClientOptions};
@@ -125,6 +128,20 @@ pub trait EnterpriseProvider: Send + Sync + 'static {
     ) -> std::result::Result<EntitlementAnswer, EntitlementFailure> {
         let _ = request;
         Err(EntitlementFailure::NotSent)
+    }
+
+    /// Builds the external storage of an executor or a client, over the system database
+    /// `postgres`. Called during launch, or when a client connects, when external stores are
+    /// configured. An error fails the launch or the connect. The default has none.
+    fn external_storage(
+        &self,
+        postgres: PostgresAccess,
+        options: ExternalStorageOptions,
+    ) -> Result<Arc<dyn ExternalStorage>> {
+        let _ = (postgres, options);
+        Err(Error::Config(format!(
+            "this {ENTERPRISE_CRATE} crate has no external storage"
+        )))
     }
 
     /// Builds the auto-upgrade pass. Called during launch, after the system database is migrated,
@@ -284,6 +301,7 @@ pub struct EnterpriseEngine {
     app_name: String,
     app_version: String,
     alert_handler: Option<AlertHandler>,
+    external_stores: ExternalStores,
 }
 
 impl EnterpriseEngine {
@@ -298,6 +316,7 @@ impl EnterpriseEngine {
         app_name: &str,
         app_version: &str,
         alert_handler: Option<AlertHandler>,
+        external_stores: &ExternalStores,
     ) -> Self {
         Self {
             db_conn: Arc::clone(db_conn),
@@ -309,6 +328,7 @@ impl EnterpriseEngine {
             app_name: app_name.to_owned(),
             app_version: app_version.to_owned(),
             alert_handler,
+            external_stores: external_stores.clone(),
         }
     }
 
@@ -351,6 +371,11 @@ impl EnterpriseEngine {
     /// This `dbos` crate's version, which Conductor's `executor_info` reports.
     pub fn dbos_version(&self) -> &'static str {
         env!("CARGO_PKG_VERSION")
+    }
+
+    /// The external stores the application is configured with, which retention collects from.
+    pub fn external_stores(&self) -> &[Arc<dyn ExternalStore>] {
+        self.external_stores.as_slice()
     }
 
     /// The handler the application set with
@@ -539,6 +564,20 @@ impl PostgresAccess {
     /// The database's clock in epoch milliseconds, as an SQL expression.
     pub fn now_ms(&self) -> &'static str {
         crate::sysdb::postgres::NOW_MS_SQL
+    }
+
+    /// Refuses unless `owner` still owns its workflow, on `conn`, inside the caller's transaction:
+    /// locks the workflow's row, so the work that follows commits only under its owner. A cancelled
+    /// workflow is [`WorkflowCancelled`](crate::sysdb::Error::WorkflowCancelled); any other owner,
+    /// or none, is [`WorkflowConflict`](crate::sysdb::Error::WorkflowConflict).
+    pub async fn check_owner(
+        &self,
+        conn: &mut sqlx::PgConnection,
+        owner: crate::sysdb::types::WorkflowOwner<'_>,
+    ) -> std::result::Result<(), crate::sysdb::Error> {
+        crate::sysdb::postgres::check_owner_in(conn, &self.table("workflow_status"), owner)
+            .await
+            .map(drop)
     }
 
     /// Runs `work` until it succeeds or fails for a reason that will not pass, under the system

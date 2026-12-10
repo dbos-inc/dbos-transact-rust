@@ -380,6 +380,89 @@ impl std::fmt::Debug for ExternalStores {
     }
 }
 
+/// The workflow execution a call is made from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExternalObjectCaller {
+    /// The calling workflow, whose cache keeps the bytes.
+    pub workflow_id: String,
+    /// The token its execution owns it by: a store is refused once the execution has lost it.
+    pub owner_xid: String,
+}
+
+/// One object to store: its bytes, already serialized.
+#[derive(Debug, Clone)]
+pub struct ExternalObjectStoreInput {
+    /// The bytes to store.
+    pub data: Bytes,
+    /// How the value was serialized.
+    pub serialization: String,
+    /// How the serialized value is stored.
+    pub encoding: &'static str,
+    /// The workflow the object is kept for.
+    pub owner_workflow_id: String,
+    /// The caller's key, or `None` for a random one.
+    pub key: Option<String>,
+    /// The store the caller named, if it named one.
+    pub store_id: Option<String>,
+    /// Whether to cache the bytes for the caller.
+    pub cache: bool,
+    /// The calling execution, or `None` outside a workflow and for a client.
+    pub caller: Option<ExternalObjectCaller>,
+}
+
+/// One object to load.
+pub struct ExternalObjectLoadInput<'a> {
+    /// The object's ref.
+    pub object: ExternalObjectRef,
+    /// Whether to cache the bytes for the caller.
+    pub cache: bool,
+    /// The calling workflow, which caches the bytes; `None` outside a workflow and for a client.
+    pub caller_workflow_id: Option<String>,
+    /// Called on the verified bytes, cached or downloaded, before they are cached.
+    pub decode: &'a mut (dyn FnMut(&[u8]) -> Result<()> + Send),
+}
+
+/// Stores and loads external objects' bytes, for one executor or client.
+#[async_trait::async_trait]
+pub trait ExternalStorage: Send + Sync + 'static {
+    /// Claims the object's key for its owner, uploads its bytes and returns its ref.
+    async fn store(&self, input: ExternalObjectStoreInput) -> Result<ExternalObjectRef>;
+
+    /// Fetches the object, verifies it against its ref and hands it to `input.decode`.
+    async fn load(&self, input: ExternalObjectLoadInput<'_>) -> Result<()>;
+
+    /// Drops what is kept for a workflow whose last execution in this process has ended.
+    fn release_workflow(&self, workflow_id: &str);
+}
+
+/// Whether a workflow has an execution running in this process.
+pub type IsActiveWorkflow = Arc<dyn Fn(&str) -> bool + Send + Sync>;
+
+/// What the enterprise crate builds an [`ExternalStorage`] from.
+#[derive(Clone)]
+pub struct ExternalStorageOptions {
+    /// The configured stores, each with its own ID, in the order they were given.
+    pub stores: Arc<[Arc<dyn ExternalStore>]>,
+    /// Whether a workflow still runs here; `None` for a client, which caches nothing.
+    pub is_active_workflow: Option<IsActiveWorkflow>,
+}
+
+impl std::fmt::Debug for ExternalStorageOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ExternalStorageOptions")
+            .field(
+                "stores",
+                &self
+                    .stores
+                    .iter()
+                    .map(|store| store.store_id())
+                    .collect::<Vec<_>>(),
+            )
+            .field("is_active_workflow", &self.is_active_workflow.is_some())
+            .finish()
+    }
+}
+
 /// The message of [`Error::ExternalStoreNotConfigured`].
 pub(crate) fn not_configured_message(store_id: Option<&str>, configured: &[String]) -> String {
     match store_id {

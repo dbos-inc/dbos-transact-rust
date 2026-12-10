@@ -652,6 +652,10 @@ pub mod __enterprise {
         EnterpriseEngine, EnterpriseProvider, EntitlementAnswer, EntitlementFailure,
         EntitlementRequest, PostgresAccess, RequestHeader,
     };
+    pub use crate::external_storage::{
+        EXTERNAL_OBJECT_REF_VERSION, ExternalObjectCaller, ExternalObjectLoadInput,
+        ExternalObjectStoreInput, ExternalStorage, ExternalStorageOptions, IsActiveWorkflow,
+    };
     pub use crate::remote::{ConductorClient, ConductorClientOptions};
     // The key the enterprise crate's advisory locks take, derived as the queue claims' keys are.
     pub use crate::sysdb::lock_keys::advisory_lock_key;
