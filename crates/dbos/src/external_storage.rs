@@ -30,8 +30,10 @@ use crate::client::Client;
 use crate::client_step::{
     AsValue, client_step, names as client_names, not_through_conductor, refuse_in_workflow_body,
 };
+use crate::config::Config;
 use crate::context::Ctx;
 use crate::db_connection::DbConnection;
+use crate::enterprise::Enterprise;
 use crate::error::{DurableError, EngineOnly, Error, Result};
 use crate::instance::DBOS;
 use crate::serialization::{PayloadEncoding, SerializationFormat, Serializer};
@@ -886,6 +888,17 @@ impl Client {
         )
         .await
     }
+}
+
+/// The enterprise crate that builds the storage, when any store is configured.
+pub(crate) fn enterprise(config: &Config) -> Result<Option<Enterprise>> {
+    if config.external_stores.is_empty() {
+        return Ok(None);
+    }
+    // The entitlement check passes on DBOS Cloud without the crate.
+    config.enterprise.clone().map(Some).ok_or_else(|| {
+        crate::enterprise::missing_crate(crate::entitlements::EXTERNAL_STORAGE.description)
+    })
 }
 
 /// The connection's external storage, or the error for none configured.

@@ -109,11 +109,7 @@ impl Executor {
         // Checked before anything is connected, so a refusal fails launch cleanly.
         crate::entitlements::require(&features, config, env).await?;
         let auto_upgrade = crate::auto_upgrade::enterprise(config, &auto_upgrade_workflows)?;
-        let storage_enterprise = match &config.enterprise {
-            _ if config.external_stores.is_empty() => None,
-            Some(enterprise) => Some(enterprise.clone()),
-            None => return Err(crate::enterprise::missing_crate("external storage")),
-        };
+        let storage_enterprise = crate::external_storage::enterprise(config)?;
         let background_lease = Arc::new(BackgroundLease::default());
         let active_workflows = Arc::new(ActiveWorkflows::default());
 
