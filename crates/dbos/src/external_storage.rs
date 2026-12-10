@@ -14,6 +14,10 @@
 //! ref is its recorded output. A load is not checkpointed, so it is refused in a workflow body:
 //! call it from a step and use the value there.
 //!
+//! A fork does not own its original's objects: the stores it replays hand back refs to objects the
+//! original owns. Once retention has deleted the original, a load of one in the fork is
+//! [`Error::ExternalObjectMissing`].
+//!
 //! The stores go on [`Config::external_stores`](crate::Config::external_stores), or on
 //! [`ClientDatabase::external_stores`](crate::ClientDatabase::external_stores), and need the
 //! enterprise crate.
