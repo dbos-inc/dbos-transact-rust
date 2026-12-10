@@ -4950,6 +4950,38 @@ impl SystemDatabase for PostgresSystemDatabase {
         .await
     }
 
+    async fn get_workflow_status(
+        &self,
+        workflow_id: &str,
+        caller: Option<StepCaller<'_>>,
+    ) -> Result<Option<WorkflowRecord>, Error> {
+        let workflow_table = &self.tables.workflow_status;
+        let select = format!(
+            "SELECT {WORKFLOW_COLUMNS}, {} FROM {workflow_table} WHERE workflow_uuid = $1",
+            workflow_payloads(&self.tables, false, false)
+        );
+        let select = select.as_str();
+        let started_at = Timestamp::now();
+
+        with_retry(&self.retry, "get_workflow_status", move || async move {
+            self.run_single_statement_step(
+                caller,
+                step_names::GET_STATUS,
+                started_at,
+                |mut conn| async move {
+                    let row = sqlx::query(AssertSqlSafe(select))
+                        .bind(workflow_id)
+                        .fetch_optional(&mut *conn)
+                        .await?;
+                    let workflow = row.as_ref().map(workflow_from_row).transpose()?;
+                    Ok((conn, workflow))
+                },
+            )
+            .await
+        })
+        .await
+    }
+
     async fn list_workflows(
         &self,
         filter: &WorkflowFilter<'_>,

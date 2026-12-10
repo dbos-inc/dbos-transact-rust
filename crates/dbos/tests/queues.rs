@@ -1779,7 +1779,7 @@ async fn a_delayed_enqueue_waits_before_it_is_dequeued() {
         .expect("enqueue failed");
 
     assert_eq!(
-        handle.status().await.expect("status failed"),
+        handle.status().await.expect("status failed").status,
         WorkflowStatus::Delayed,
         "a delayed enqueue must not be ENQUEUED yet"
     );

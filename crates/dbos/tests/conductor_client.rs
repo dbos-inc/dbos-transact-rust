@@ -391,7 +391,10 @@ async fn the_connection_is_dropped_with_the_client_and_the_last_handle_made_from
             !script.dropped.load(Ordering::SeqCst),
             "dropped while a handle holds it"
         );
-        assert_eq!(handle.status().await.unwrap(), WorkflowStatus::Pending);
+        assert_eq!(
+            handle.status().await.unwrap().status,
+            WorkflowStatus::Pending
+        );
         assert_eq!(script.calls().len(), 1);
         drop(handle);
         assert!(script.dropped.load(Ordering::SeqCst), "left behind");
@@ -627,10 +630,12 @@ async fn a_handle_polls_until_its_workflow_settles_and_decodes_the_outcome() {
             vec![succeeded],
         ]);
         let handle: WorkflowHandle<String> = client.retrieve_workflow("wf-ok");
-        assert_eq!(handle.status().await.unwrap(), WorkflowStatus::Pending);
+        assert_eq!(handle.status().await.unwrap().status, WorkflowStatus::Pending);
         assert_eq!(handle.result().await.unwrap(), "done");
         let polls = script.calls();
         assert_eq!(polls.len(), 3, "{polls:?}");
+        assert_eq!(polls[0]["load_input"], false, "a status read lists no payload");
+        assert_eq!(polls[0]["load_output"], false);
         for poll in &polls[1..] {
             assert_eq!(poll["load_input"], false, "a result poll lists without input");
             assert_eq!(poll["load_output"], true);

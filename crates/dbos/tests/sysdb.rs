@@ -8892,6 +8892,73 @@ async fn a_listing_replays_the_rows_it_recorded() {
     );
 }
 
+/// **A status read leaves the payloads out, and a replay answers with what the first read
+/// found**: the record as it was, or that there was none, whatever the table holds by then.
+#[tokio::test]
+async fn a_status_read_replays_the_record_it_recorded_without_its_payloads() {
+    let (sys, _db) = sysdb().await;
+    for id in ["wf-read", "wf-operator"] {
+        sys.init_workflow(&workflow(id), None, WorkflowIdReusePolicy::ReturnExisting)
+            .await
+            .unwrap();
+    }
+    let operator = owner_token(&sys, "wf-operator").await;
+    let read_at = |step_id| Some(support::step_caller("wf-operator", step_id, &operator));
+
+    let first = sys
+        .get_workflow_status("wf-read", read_at(0))
+        .await
+        .unwrap()
+        .expect("the workflow is there");
+    let whole = sys.get_workflow("wf-read").await.unwrap().unwrap();
+    assert!(whole.input.is_some());
+    assert_eq!(
+        first,
+        WorkflowRecord {
+            input: None,
+            ..whole
+        }
+    );
+    let missing = sys
+        .get_workflow_status("wf-later", read_at(1))
+        .await
+        .unwrap();
+    assert_eq!(missing, None);
+
+    sys.record_workflow_outcome(
+        "wf-read",
+        Outcome::Output(Some("\"done\"")),
+        &owner_token(&sys, "wf-read").await,
+    )
+    .await
+    .unwrap();
+    sys.init_workflow(
+        &workflow("wf-later"),
+        None,
+        WorkflowIdReusePolicy::ReturnExisting,
+    )
+    .await
+    .unwrap();
+
+    let fresh = sys
+        .get_workflow_status("wf-read", None)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(fresh.status, WorkflowStatus::Success);
+    assert_eq!((fresh.input, fresh.output, fresh.error), (None, None, None));
+    let replayed = sys
+        .get_workflow_status("wf-read", read_at(0))
+        .await
+        .unwrap();
+    assert_eq!(replayed, Some(first), "the replay read the table again");
+    let replayed = sys
+        .get_workflow_status("wf-later", read_at(1))
+        .await
+        .unwrap();
+    assert_eq!(replayed, None, "the replay read the table again");
+}
+
 /// A replayed `fork_from` resolves nothing, because the resolve is inside the transaction.
 ///
 /// Proved by making a fresh resolve impossible: the source's steps are deleted between the two

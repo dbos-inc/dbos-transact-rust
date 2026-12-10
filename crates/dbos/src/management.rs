@@ -1002,7 +1002,7 @@ impl DBOS {
     /// ```no_run
     /// # async fn f(dbos: &dbos::DBOS) -> dbos::Result<()> {
     /// let handle = dbos.retrieve_workflow::<u32, dbos::EngineOnly>("started-elsewhere")?;
-    /// let status = handle.status().await?;
+    /// let status = handle.status().await?.status;
     /// # Ok(()) }
     /// ```
     pub fn retrieve_workflow<R, E>(&self, workflow_id: &str) -> Result<WorkflowHandle<R, E>> {
@@ -2517,6 +2517,18 @@ impl DbConnection {
     ) -> Result<Vec<WorkflowRecord>> {
         self.sysdb()
             .list_workflows(filter, self.step_caller(caller))
+            .await
+            .map_err(Error::from_sysdb)
+    }
+
+    /// Reads one workflow's row, without its payloads.
+    pub(crate) async fn workflow_status(
+        &self,
+        workflow_id: &str,
+        caller: Option<StepWriter<'_>>,
+    ) -> Result<Option<WorkflowRecord>> {
+        self.sysdb()
+            .get_workflow_status(workflow_id, self.step_caller(caller))
             .await
             .map_err(Error::from_sysdb)
     }

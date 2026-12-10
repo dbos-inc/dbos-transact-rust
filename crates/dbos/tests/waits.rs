@@ -137,7 +137,7 @@ async fn select_workflow_reports_the_first_to_settle() {
     // The others are still going, which is what makes the answer meaningful.
     for other in [0, 2] {
         assert_eq!(
-            handles[other].status().await.expect("status failed"),
+            handles[other].status().await.expect("status failed").status,
             WorkflowStatus::Pending,
             "workflow {other} settled when only 1 was released"
         );
