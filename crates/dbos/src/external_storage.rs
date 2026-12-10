@@ -173,13 +173,25 @@ impl<T: ?Sized> Eq for ExternalObjectRef<T> {}
 /// Bytes to store as they are, without serialization: the fastest way to store a large object.
 /// They load as a `Vec<u8>`.
 ///
+/// Owned bytes are stored without a copy, borrowed ones are copied; see [`IntoExternalBytes`].
+///
 /// ```no_run
 /// # async fn f(data: Vec<u8>) -> dbos::Result<()> {
 /// let stored = dbos::store_external_object(dbos::ExternalBytes(data)).await?;
 /// # Ok(()) }
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ExternalBytes<B: AsRef<[u8]>>(pub B);
+pub struct ExternalBytes<B: IntoExternalBytes>(pub B);
+
+/// What [`ExternalBytes`] holds.
+///
+/// Sealed. `Vec<u8>`, `Box<[u8]>`, `String`, [`Bytes`] and `BytesMut` are stored without a copy,
+/// and `&Bytes` shares its buffer; `&[u8]`, `&[u8; N]`, `&Vec<u8>`, `&str` and `&String` are
+/// copied. Any other owner of bytes, a memory map for one, goes in without a copy as
+/// [`Bytes::from_owner`].
+pub trait IntoExternalBytes: sealed::IntoBytes {}
+
+impl<B: sealed::IntoBytes> IntoExternalBytes for B {}
 
 /// What [`store_external_object`] stores: a reference to a serializable value, or
 /// [`ExternalBytes`].
@@ -194,7 +206,7 @@ impl<T: Serialize + ?Sized> ExternalObject for &T {
     type Stored = T;
 }
 
-impl<B: AsRef<[u8]>> ExternalObject for ExternalBytes<B> {
+impl<B: IntoExternalBytes> ExternalObject for ExternalBytes<B> {
     type Stored = Vec<u8>;
 }
 
@@ -219,6 +231,8 @@ impl<T: DeserializeOwned + Send + 'static> Loadable for [T] {
 }
 
 mod sealed {
+    use bytes::Bytes;
+
     use crate::serialization::PayloadEncoding;
 
     /// The encoding a value is serialized in.
@@ -239,20 +253,60 @@ mod sealed {
         fn encode(self, encoder: Encoder<'_>) -> crate::Result<Encoded> {
             let text = crate::serialization::encode(&self, encoder.0, "external object")?;
             Ok(Encoded {
-                data: bytes::Bytes::from(text),
+                data: Bytes::from(text),
                 serialization: encoder.0.name().to_owned(),
                 encoding: super::EXTERNAL_OBJECT_UTF8,
             })
         }
     }
 
-    impl<B: AsRef<[u8]>> Encode for super::ExternalBytes<B> {
+    impl<B: super::IntoExternalBytes> Encode for super::ExternalBytes<B> {
         fn encode(self, _: Encoder<'_>) -> crate::Result<Encoded> {
             Ok(Encoded {
-                data: bytes::Bytes::copy_from_slice(self.0.as_ref()),
+                data: self.0.into_bytes(),
                 serialization: super::EXTERNAL_OBJECT_BYTES.to_owned(),
                 encoding: super::EXTERNAL_OBJECT_RAW,
             })
+        }
+    }
+
+    pub trait IntoBytes {
+        fn into_bytes(self) -> Bytes;
+    }
+
+    /// Owned: the buffer moves into the `Bytes`.
+    macro_rules! moved {
+        ($($owned:ty),*) => {$(
+            impl IntoBytes for $owned {
+                fn into_bytes(self) -> Bytes {
+                    Bytes::from(self)
+                }
+            }
+        )*};
+    }
+    moved!(Vec<u8>, Box<[u8]>, String, Bytes, bytes::BytesMut);
+
+    /// Borrowed: copied, since the store outlives the borrow.
+    macro_rules! copied {
+        ($($borrowed:ty),*) => {$(
+            impl IntoBytes for &$borrowed {
+                fn into_bytes(self) -> Bytes {
+                    Bytes::copy_from_slice(AsRef::<[u8]>::as_ref(self))
+                }
+            }
+        )*};
+    }
+    copied!([u8], Vec<u8>, str, String);
+
+    impl<const N: usize> IntoBytes for &[u8; N] {
+        fn into_bytes(self) -> Bytes {
+            Bytes::copy_from_slice(self)
+        }
+    }
+
+    impl IntoBytes for &Bytes {
+        fn into_bytes(self) -> Bytes {
+            self.clone()
         }
     }
 
@@ -1064,6 +1118,41 @@ pub(crate) mod tests {
         assert_eq!(raw.serialization, EXTERNAL_OBJECT_BYTES);
         assert_eq!(raw.encoding, EXTERNAL_OBJECT_RAW);
         assert_eq!(&raw.data[..], &[0u8, 255]);
+    }
+
+    #[test]
+    fn owned_bytes_are_stored_without_a_copy_and_borrowed_ones_copied() {
+        let encoding = PayloadEncoding::Portable;
+        let vec = vec![7u8; 64];
+        let at = vec.as_ptr();
+        assert_eq!(encoded(ExternalBytes(vec), &encoding).data.as_ptr(), at);
+        let mut spare = Vec::with_capacity(128);
+        spare.extend_from_slice(&[7u8; 64]);
+        let at = spare.as_ptr();
+        assert_eq!(encoded(ExternalBytes(spare), &encoding).data.as_ptr(), at);
+        let shared = Bytes::from(vec![7u8; 64]);
+        assert_eq!(
+            encoded(ExternalBytes(shared.clone()), &encoding)
+                .data
+                .as_ptr(),
+            shared.as_ptr()
+        );
+        assert_eq!(
+            encoded(ExternalBytes(&shared), &encoding).data.as_ptr(),
+            shared.as_ptr()
+        );
+        let text = String::from("text");
+        let at = text.as_ptr();
+        assert_eq!(encoded(ExternalBytes(text), &encoding).data.as_ptr(), at);
+
+        let borrowed = vec![7u8; 64];
+        let copy = encoded(ExternalBytes(&borrowed), &encoding).data;
+        assert_ne!(copy.as_ptr(), borrowed.as_ptr());
+        assert_eq!(copy, borrowed);
+        let copy = encoded(ExternalBytes(&borrowed[..]), &encoding).data;
+        assert_ne!(copy.as_ptr(), borrowed.as_ptr());
+        assert_eq!(&encoded(ExternalBytes(b"raw"), &encoding).data[..], b"raw");
+        assert_eq!(&encoded(ExternalBytes("str"), &encoding).data[..], b"str");
     }
 
     #[test]

@@ -391,9 +391,9 @@ pub use event::{SetEventOptions, get_event, set_event, set_event_with};
 #[cfg(feature = "engine")]
 pub use external_storage::{
     ClientStoreExternalObjectOptions, ExternalBytes, ExternalObject, ExternalObjectRef,
-    ExternalStore, ExternalStores, LoadExternalObjectOptions, Loadable, StoreExternalObjectOptions,
-    load_external_object, load_external_object_with, store_external_object,
-    store_external_object_with,
+    ExternalStore, ExternalStores, IntoExternalBytes, LoadExternalObjectOptions, Loadable,
+    StoreExternalObjectOptions, load_external_object, load_external_object_with,
+    store_external_object, store_external_object_with,
 };
 #[cfg(feature = "engine")]
 pub use handle::WorkflowHandle;
