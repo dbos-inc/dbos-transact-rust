@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 
 use dbos::sysdb::SystemDatabase;
 use dbos::sysdb::postgres::{PostgresSystemDatabase, Settings};
-use dbos::sysdb::types::{WorkflowRecord, WorkflowStatus};
+use dbos::sysdb::types::{WorkflowState, WorkflowStatus};
 use dbos::{
     Config, DBOS, Error, QueueConflict, QueueOptions, QueueRequest, RunOptions, ShutdownOptions,
     StartOptions,
@@ -48,8 +48,8 @@ async fn reader(db: &TestDatabase) -> PostgresSystemDatabase {
 async fn await_status(
     reader: &PostgresSystemDatabase,
     workflow_id: &str,
-    status: WorkflowStatus,
-) -> WorkflowRecord {
+    status: WorkflowState,
+) -> WorkflowStatus {
     dbos::__rt::timeout(DEADLINE, async {
         loop {
             let row = reader
@@ -163,14 +163,14 @@ async fn a_draining_shutdown_lets_a_running_workflow_finish() {
         .await
         .expect("read failed")
         .expect("the row exists");
-    assert_eq!(row.status, WorkflowStatus::Success);
+    assert_eq!(row.status, WorkflowState::Success);
     assert_eq!(row.output.as_deref(), Some("4"));
     let child_row = reader
         .get_workflow(&format!("{id}-2"))
         .await
         .expect("read failed")
         .expect("the child's row exists");
-    assert_eq!(child_row.status, WorkflowStatus::Success);
+    assert_eq!(child_row.status, WorkflowState::Success);
 }
 
 /// Once shutdown has begun, a workflow put on a queue stays there: the dequeue loop has stopped,
@@ -270,7 +270,7 @@ async fn nothing_is_dequeued_once_shutdown_begins() {
         .expect("the row exists");
     assert_eq!(
         row.status,
-        WorkflowStatus::Enqueued,
+        WorkflowState::Enqueued,
         "dequeued during shutdown"
     );
 
@@ -292,7 +292,7 @@ async fn nothing_is_dequeued_once_shutdown_begins() {
         .expect("the row exists");
     assert_eq!(
         row.status,
-        WorkflowStatus::Enqueued,
+        WorkflowState::Enqueued,
         "dequeued during shutdown"
     );
 }
@@ -364,14 +364,14 @@ async fn a_workflow_that_outlasts_the_timeout_is_cancelled_and_recovered() {
         .await
         .expect("read failed")
         .expect("the row exists");
-    assert_eq!(row.status, WorkflowStatus::Pending, "cancelled, not marked");
+    assert_eq!(row.status, WorkflowState::Pending, "cancelled, not marked");
 
     dbos.launch().await.expect("relaunch failed");
     dbos::__rt::timeout(DEADLINE, reached_gate.notified())
         .await
         .expect("the recovered workflow never reached its gate again");
     release_gate.notify_one();
-    let row = await_status(&reader, id, WorkflowStatus::Success).await;
+    let row = await_status(&reader, id, WorkflowState::Success).await;
     assert_eq!(row.output.as_deref(), Some("\"finished after recovery\""));
     assert_eq!(
         steps_run.load(Ordering::SeqCst),

@@ -520,7 +520,7 @@ impl DBOS {
     /// `self` and its step id from the ambient context.
     ///
     /// **"Finishes" means terminal, not succeeded**: a workflow counts once its status is
-    /// [terminal](crate::sysdb::types::WorkflowStatus::is_terminal), so a cancelled or
+    /// [terminal](crate::sysdb::types::WorkflowState::is_terminal), so a cancelled or
     /// dead-lettered member ends the wait like any other, and a suspended one, or one in a status
     /// this build does not know, does not. What a workflow *returned* comes back through its own
     /// [`WorkflowHandle::result`](crate::WorkflowHandle::result), typed — this answers *when*, and

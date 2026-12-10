@@ -10,7 +10,7 @@ use dbos::__enterprise::{
     ConductorClient, ConductorClientOptions, EncodedEnqueue, EnterpriseProvider, async_trait,
 };
 use dbos::sysdb::types::{
-    EncodedValue, Message, ScheduleFilter, StepRecord, Timestamp, WorkflowFilter, WorkflowRecord,
+    EncodedValue, Message, ScheduleFilter, StepRecord, Timestamp, WorkflowFilter, WorkflowState,
     WorkflowStatus,
 };
 use dbos::{
@@ -34,7 +34,7 @@ struct Script {
     /// Every request, in order.
     calls: Mutex<Vec<Value>>,
     /// The workflows each listing answers with, one answer per listing; the last stays.
-    listings: Mutex<VecDeque<Vec<WorkflowRecord>>>,
+    listings: Mutex<VecDeque<Vec<WorkflowStatus>>>,
     /// The values successive event reads answer with; `None` once they run out.
     events: Mutex<VecDeque<EncodedValue>>,
     /// Errors the next requests fail with, in order.
@@ -59,7 +59,7 @@ impl Script {
         self.calls.lock().unwrap().clone()
     }
 
-    fn listing(&self) -> Vec<WorkflowRecord> {
+    fn listing(&self) -> Vec<WorkflowStatus> {
         let mut listings = self.listings.lock().unwrap();
         if listings.len() > 1 {
             listings.pop_front().unwrap()
@@ -93,7 +93,7 @@ impl ConductorClient for Fake {
     async fn list_workflows(
         &self,
         filter: &WorkflowFilter<'_>,
-    ) -> dbos::Result<Vec<WorkflowRecord>> {
+    ) -> dbos::Result<Vec<WorkflowStatus>> {
         self.0.request(json!({
             "list_workflows": filter.workflow_ids,
             "load_input": filter.load_input,
@@ -296,8 +296,8 @@ async fn connected() -> (Client, Arc<Script>) {
 }
 
 /// A workflow row as a listing returns it.
-fn row(workflow_id: &str, status: WorkflowStatus) -> WorkflowRecord {
-    WorkflowRecord {
+fn row(workflow_id: &str, status: WorkflowState) -> WorkflowStatus {
+    WorkflowStatus {
         workflow_id: workflow_id.to_owned(),
         status,
         name: Some("w".to_owned()),
@@ -384,7 +384,7 @@ async fn the_connection_is_dropped_with_the_client_and_the_last_handle_made_from
             .listings
             .lock()
             .unwrap()
-            .push_back(vec![row("wf", WorkflowStatus::Pending)]);
+            .push_back(vec![row("wf", WorkflowState::Pending)]);
         let handle: WorkflowHandle<String> = client.retrieve_workflow("wf");
         drop(client);
         assert!(
@@ -393,7 +393,7 @@ async fn the_connection_is_dropped_with_the_client_and_the_last_handle_made_from
         );
         assert_eq!(
             handle.status().await.unwrap().status,
-            WorkflowStatus::Pending
+            WorkflowState::Pending
         );
         assert_eq!(script.calls().len(), 1);
         drop(handle);
@@ -620,17 +620,17 @@ async fn what_the_mode_cannot_serve_is_refused_before_anything_is_sent() {
 async fn a_handle_polls_until_its_workflow_settles_and_decodes_the_outcome() {
     bounded(async {
         let (client, script) = connected().await;
-        let succeeded = WorkflowRecord {
+        let succeeded = WorkflowStatus {
             output: Some(serde_json::to_string("done").unwrap()),
-            ..row("wf-ok", WorkflowStatus::Success)
+            ..row("wf-ok", WorkflowState::Success)
         };
         script.listings.lock().unwrap().extend([
-            vec![row("wf-ok", WorkflowStatus::Pending)],
-            vec![row("wf-ok", WorkflowStatus::Pending)],
+            vec![row("wf-ok", WorkflowState::Pending)],
+            vec![row("wf-ok", WorkflowState::Pending)],
             vec![succeeded],
         ]);
         let handle: WorkflowHandle<String> = client.retrieve_workflow("wf-ok");
-        assert_eq!(handle.status().await.unwrap().status, WorkflowStatus::Pending);
+        assert_eq!(handle.status().await.unwrap().status, WorkflowState::Pending);
         assert_eq!(handle.result().await.unwrap(), "done");
         let polls = script.calls();
         assert_eq!(polls.len(), 3, "{polls:?}");
@@ -641,16 +641,16 @@ async fn a_handle_polls_until_its_workflow_settles_and_decodes_the_outcome() {
             assert_eq!(poll["load_output"], true);
         }
 
-        let failed = WorkflowRecord {
+        let failed = WorkflowStatus {
             error: Some(
                 serde_json::to_string(&Error::<EngineOnly>::Config("boom".to_owned())).unwrap(),
             ),
-            ..row("wf-err", WorkflowStatus::Error)
+            ..row("wf-err", WorkflowState::Error)
         };
         *script.listings.lock().unwrap() = VecDeque::from([vec![
             failed,
-            row("wf-cancelled", WorkflowStatus::Cancelled),
-            row("wf-withheld", WorkflowStatus::Success),
+            row("wf-cancelled", WorkflowState::Cancelled),
+            row("wf-withheld", WorkflowState::Success),
         ]]);
         let error = client
             .retrieve_workflow::<String, EngineOnly>("wf-err")
@@ -696,16 +696,16 @@ async fn waits_poll_without_payloads_and_a_join_stops_asking_for_what_settled() 
         let (client, script) = connected().await;
         script.listings.lock().unwrap().extend([
             vec![
-                row("a", WorkflowStatus::Pending),
-                row("b", WorkflowStatus::Pending),
+                row("a", WorkflowState::Pending),
+                row("b", WorkflowState::Pending),
             ],
             vec![
-                row("a", WorkflowStatus::Success),
-                row("b", WorkflowStatus::Pending),
+                row("a", WorkflowState::Success),
+                row("b", WorkflowState::Pending),
             ],
             vec![
-                row("a", WorkflowStatus::Success),
-                row("b", WorkflowStatus::Error),
+                row("a", WorkflowState::Success),
+                row("b", WorkflowState::Error),
             ],
         ]);
         client.join_workflows(&["a", "b", "a"]).await.unwrap();
@@ -724,10 +724,10 @@ async fn waits_poll_without_payloads_and_a_join_stops_asking_for_what_settled() 
         );
 
         *script.listings.lock().unwrap() = VecDeque::from([
-            vec![row("c", WorkflowStatus::Enqueued)],
+            vec![row("c", WorkflowState::Enqueued)],
             vec![
-                row("c", WorkflowStatus::Enqueued),
-                row("d", WorkflowStatus::Cancelled),
+                row("c", WorkflowState::Enqueued),
+                row("d", WorkflowState::Cancelled),
             ],
         ]);
         assert_eq!(client.select_workflow(&["c", "d"]).await.unwrap(), "d");
@@ -744,10 +744,10 @@ async fn waits_poll_without_payloads_and_a_join_stops_asking_for_what_settled() 
 async fn a_workflow_listed_with_no_status_has_not_finished() {
     bounded(async {
         let (client, script) = connected().await;
-        let no_status = || row("a", WorkflowStatus::from(""));
+        let no_status = || row("a", WorkflowState::from(""));
         script.listings.lock().unwrap().extend([
-            vec![no_status(), row("b", WorkflowStatus::Pending)],
-            vec![no_status(), row("b", WorkflowStatus::Success)],
+            vec![no_status(), row("b", WorkflowState::Pending)],
+            vec![no_status(), row("b", WorkflowState::Success)],
         ]);
         assert_eq!(client.select_workflow(&["a", "b"]).await.unwrap(), "b");
         assert_eq!(script.calls().len(), 2, "{:?}", script.calls());
@@ -755,7 +755,7 @@ async fn a_workflow_listed_with_no_status_has_not_finished() {
         *script.listings.lock().unwrap() = VecDeque::from([
             vec![no_status()],
             vec![no_status()],
-            vec![row("a", WorkflowStatus::Error)],
+            vec![row("a", WorkflowState::Error)],
         ]);
         client.join_workflows(&["a"]).await.unwrap();
         assert_eq!(script.calls().len(), 2 + 3, "{:?}", script.calls());
@@ -906,9 +906,9 @@ async fn an_enqueue_s_handle_reports_a_workflow_no_longer_listed_and_a_retrieved
         );
 
         // An id taken on faith may name a workflow not enqueued yet, so its handle waits.
-        let succeeded = WorkflowRecord {
+        let succeeded = WorkflowStatus {
             output: Some(serde_json::to_string("done").unwrap()),
-            ..row("later", WorkflowStatus::Success)
+            ..row("later", WorkflowState::Success)
         };
         script
             .listings
@@ -1370,11 +1370,11 @@ async fn a_result_awaited_in_a_workflow_body_is_its_step_and_a_replay_polls_noth
         let db = test_database().await;
         let (client, script) = connected().await;
         script.listings.lock().unwrap().push_back(vec![
-            WorkflowRecord {
+            WorkflowStatus {
                 output: Some(serde_json::to_string("done").unwrap()),
-                ..row("wf-ok", WorkflowStatus::Success)
+                ..row("wf-ok", WorkflowState::Success)
             },
-            row("wf-cancelled", WorkflowStatus::Cancelled),
+            row("wf-cancelled", WorkflowState::Cancelled),
         ]);
         let dbos = DBOS::new(config("conductor-await", &db));
         let awaiter = dbos

@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use dbos::sysdb::SystemDatabase;
 use dbos::sysdb::postgres::{PostgresSystemDatabase, Settings};
-use dbos::sysdb::types::WorkflowStatus;
+use dbos::sysdb::types::WorkflowState;
 use dbos::{Client, ClientConfig, Config, DBOS, EngineOnly, Error, StartOptions, WorkflowHandle};
 
 use dbos_test_support::{TestDatabase, test_database};
@@ -138,7 +138,7 @@ async fn select_workflow_reports_the_first_to_settle() {
     for other in [0, 2] {
         assert_eq!(
             handles[other].status().await.expect("status failed").status,
-            WorkflowStatus::Pending,
+            WorkflowState::Pending,
             "workflow {other} settled when only 1 was released"
         );
     }
@@ -549,7 +549,7 @@ async fn a_first_wait_whose_poll_fails_records_the_failure() {
         .await
         .expect("read failed")
         .expect("the workflow exists");
-    assert_eq!(row.status, WorkflowStatus::Error);
+    assert_eq!(row.status, WorkflowState::Error);
     let steps = reader
         .list_workflow_steps(&id, true, None, None, None)
         .await

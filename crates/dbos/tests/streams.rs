@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use dbos::sysdb::SystemDatabase;
 use dbos::sysdb::postgres::{PostgresSystemDatabase, Settings};
-use dbos::sysdb::types::{WorkflowStatus, WrittenBy};
+use dbos::sysdb::types::{WorkflowState, WrittenBy};
 use dbos::{
     Client, ClientConfig, Config, DBOS, EngineOnly, Error, ReadStreamOptions, StartOptions,
 };
@@ -58,7 +58,7 @@ async fn drain<T: serde::de::DeserializeOwned>(
 }
 
 /// Waits until the workflow's row reaches `status`.
-async fn until_status(reader: &PostgresSystemDatabase, workflow_id: &str, status: WorkflowStatus) {
+async fn until_status(reader: &PostgresSystemDatabase, workflow_id: &str, status: WorkflowState) {
     tokio::time::timeout(DEADLINE, async {
         loop {
             let row = reader.get_workflow(workflow_id).await.expect("read failed");
@@ -606,7 +606,7 @@ async fn a_workflows_read_replays_its_recorded_values() {
         .await
         .expect("the recovered consumer never reached its gate");
     release.notify_one();
-    until_status(&reader, "wf-consumer", WorkflowStatus::Success).await;
+    until_status(&reader, "wf-consumer", WorkflowState::Success).await;
     let (read, ended): (Vec<String>, bool) = client
         .retrieve_workflow::<_, EngineOnly>("wf-consumer")
         .result()
@@ -712,7 +712,7 @@ async fn a_workflows_timed_out_read_replays_as_a_timeout() {
         .await
         .expect("the recovered consumer never reached its gate");
     release.notify_one();
-    until_status(&reader, "wf-impatient", WorkflowStatus::Success).await;
+    until_status(&reader, "wf-impatient", WorkflowState::Success).await;
     let client = client(&db).await;
     let timed_out: bool = client
         .retrieve_workflow::<_, EngineOnly>("wf-impatient")
@@ -886,7 +886,7 @@ async fn a_read_of_a_missing_workflow_replays_as_missing() {
         .await
         .expect("the recovered consumer never reached its gate");
     release.notify_one();
-    until_status(&reader, "wf-too-early", WorkflowStatus::Success).await;
+    until_status(&reader, "wf-too-early", WorkflowState::Success).await;
     let missing: bool = client(&db)
         .await
         .retrieve_workflow::<_, EngineOnly>("wf-too-early")

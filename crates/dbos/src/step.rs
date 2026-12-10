@@ -1276,7 +1276,7 @@ mod tests {
     /// A step built in the workflow proper while a sibling's body is in flight is still a step.
     ///
     /// What the per-call-stack marker buys, at the only altitude that shows it: were the answer
-    /// kept on the shared workflow state, `held` being mid-body would make `beside` read *itself*
+    /// kept on the shared execution state, `held` being mid-body would make `beside` read *itself*
     /// as nested, so `beside` would run plainly and write no row — and every replay of this
     /// workflow would run it again.
     ///

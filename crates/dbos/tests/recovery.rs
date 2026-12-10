@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
 use dbos::sysdb::postgres::{PostgresSystemDatabase, Settings};
-use dbos::sysdb::types::{WorkflowRecord, WorkflowStatus};
+use dbos::sysdb::types::{WorkflowState, WorkflowStatus};
 use dbos::sysdb::{INTERNAL_QUEUE, SystemDatabase};
 use dbos::{
     Config, DBOS, EngineOnly, Error, QueueConflict, QueueOptions, QueueRequest, StartOptions,
@@ -48,8 +48,8 @@ async fn reader(db: &TestDatabase) -> PostgresSystemDatabase {
 async fn await_status(
     reader: &PostgresSystemDatabase,
     workflow_id: &str,
-    status: WorkflowStatus,
-) -> WorkflowRecord {
+    status: WorkflowState,
+) -> WorkflowStatus {
     dbos::__rt::timeout(DEADLINE, async {
         loop {
             let row = reader
@@ -130,7 +130,7 @@ async fn a_relaunch_resumes_at_the_step_after_the_last_one_recorded() {
     let [row] = &rows[..] else {
         panic!("expected exactly one workflow, got {}", rows.len())
     };
-    assert_eq!(row.status, WorkflowStatus::Pending, "abandoned, not failed");
+    assert_eq!(row.status, WorkflowState::Pending, "abandoned, not failed");
     let workflow_id = row.workflow_id.clone();
     let steps = reader
         .list_workflow_steps(&workflow_id, true, None, None, None)
@@ -150,7 +150,7 @@ async fn a_relaunch_resumes_at_the_step_after_the_last_one_recorded() {
         .expect("the recovered workflow never reached its gate again");
     release_gate.notify_one();
 
-    let row = await_status(&reader, &workflow_id, WorkflowStatus::Success).await;
+    let row = await_status(&reader, &workflow_id, WorkflowState::Success).await;
     assert_eq!(row.output.as_deref(), Some("\"resumed to completion\""));
     assert!(
         row.recovery_attempts >= 1,
@@ -297,7 +297,7 @@ async fn a_history_under_the_0_5_step_names_replays() {
         .expect("the recovered workflow never reached its gate again");
     release_gate.notify_one();
 
-    let row = await_status(&reader, parent_id, WorkflowStatus::Success).await;
+    let row = await_status(&reader, parent_id, WorkflowState::Success).await;
     assert_eq!(row.output.as_deref(), Some("42"));
     assert_eq!(child_runs.load(Ordering::SeqCst), 1, "the child ran once");
     let replayed = recorded(
@@ -377,7 +377,7 @@ async fn an_unregistered_workflow_is_skipped_and_the_rest_recover() {
             .clone()
     };
 
-    await_status(&reader, &id_of("keeper"), WorkflowStatus::Success).await;
+    await_status(&reader, &id_of("keeper"), WorkflowState::Success).await;
     let ghost_row = reader
         .get_workflow(&id_of("ghost"))
         .await
@@ -385,7 +385,7 @@ async fn an_unregistered_workflow_is_skipped_and_the_rest_recover() {
         .expect("the ghost row exists");
     assert_eq!(
         ghost_row.status,
-        WorkflowStatus::Pending,
+        WorkflowState::Pending,
         "skipped, not failed: it waits for a launch that knows its code"
     );
 
@@ -442,7 +442,7 @@ async fn a_recovered_workflow_comes_back_through_the_internal_queue() {
     dbos::__rt::timeout(DEADLINE, reached_gate.notified())
         .await
         .expect("the workflow never entered its body");
-    await_status(&reader, id, WorkflowStatus::Pending).await;
+    await_status(&reader, id, WorkflowState::Pending).await;
     // Aborts the task without writing anything durable, so the row stays PENDING.
     first.shutdown().await;
     assert_eq!(entered.load(Ordering::SeqCst), 1);
@@ -455,7 +455,7 @@ async fn a_recovered_workflow_comes_back_through_the_internal_queue() {
         .await
         .expect("the workflow did not run again after being recovered");
     assert_eq!(entered.load(Ordering::SeqCst), 2);
-    let row = await_status(&reader, id, WorkflowStatus::Pending).await;
+    let row = await_status(&reader, id, WorkflowState::Pending).await;
     assert_eq!(
         row.queue_name.as_deref(),
         Some(INTERNAL_QUEUE),
@@ -541,7 +541,7 @@ async fn the_loser_of_a_step_checkpoint_race_returns_the_winners_outcome() {
     // Same executor id, so this launch recovers the workflow the first instance is still running.
     let (second, _workflow) = build(&db);
     second.launch().await.expect("second launch failed");
-    let row = await_status(&reader, id, WorkflowStatus::Success).await;
+    let row = await_status(&reader, id, WorkflowState::Success).await;
     assert_eq!(row.output.as_deref(), Some("\"second\""));
 
     release_gate.notify_one();
@@ -564,7 +564,7 @@ async fn the_loser_of_a_step_checkpoint_race_returns_the_winners_outcome() {
         .await
         .expect("read failed")
         .expect("the row exists");
-    assert_eq!(row.status, WorkflowStatus::Success);
+    assert_eq!(row.status, WorkflowState::Success);
     assert_eq!(
         row.output.as_deref(),
         Some("\"second\""),
@@ -683,7 +683,7 @@ async fn a_superseded_execution_releases_its_queue_slot_while_it_waits() {
     // The second instance's one slot is held by the winner, so only the first can run this.
     dbos::__rt::timeout(
         Duration::from_secs(20),
-        await_status(&reader, "next-1", WorkflowStatus::Success),
+        await_status(&reader, "next-1", WorkflowState::Success),
     )
     .await
     .expect("the next workflow never ran: the superseded execution kept its slot");
@@ -694,12 +694,12 @@ async fn a_superseded_execution_releases_its_queue_slot_while_it_waits() {
         .expect("the row exists");
     assert_eq!(
         racy_row.status,
-        WorkflowStatus::Pending,
+        WorkflowState::Pending,
         "the winner is still holding the racing workflow open"
     );
 
     release_winner.notify_one();
-    let row = await_status(&reader, "racy-1", WorkflowStatus::Success).await;
+    let row = await_status(&reader, "racy-1", WorkflowState::Success).await;
     assert_eq!(row.output.as_deref(), Some("\"second\""));
     assert_eq!(
         entered.load(Ordering::SeqCst),
@@ -784,18 +784,18 @@ async fn a_workflow_whose_result_cannot_be_encoded_is_not_recovered() {
         .await
         .expect("read failed")
         .expect("the row exists");
-    assert_eq!(row.status, WorkflowStatus::Error, "finished, not abandoned");
+    assert_eq!(row.status, WorkflowState::Error, "finished, not abandoned");
     let attempts = row.recovery_attempts;
 
     dbos.launch().await.expect("relaunch failed");
-    await_status(&reader, &witness_id, WorkflowStatus::Success).await;
+    await_status(&reader, &witness_id, WorkflowState::Success).await;
 
     let row = reader
         .get_workflow(&workflow_id)
         .await
         .expect("read failed")
         .expect("the row exists");
-    assert_eq!(row.status, WorkflowStatus::Error);
+    assert_eq!(row.status, WorkflowState::Error);
     assert_eq!(
         row.recovery_attempts, attempts,
         "the relaunch never claimed it"
@@ -867,7 +867,7 @@ async fn a_step_whose_result_cannot_be_encoded_is_not_run_again_on_recovery() {
     let [row] = &rows[..] else {
         panic!("expected exactly one workflow, got {}", rows.len())
     };
-    assert_eq!(row.status, WorkflowStatus::Pending, "abandoned, not failed");
+    assert_eq!(row.status, WorkflowState::Pending, "abandoned, not failed");
     let workflow_id = row.workflow_id.clone();
     let steps = reader
         .list_workflow_steps(&workflow_id, true, None, None, None)
@@ -884,7 +884,7 @@ async fn a_step_whose_result_cannot_be_encoded_is_not_run_again_on_recovery() {
         .expect("the recovered workflow never reached its gate again");
     release_gate.notify_one();
 
-    let row = await_status(&reader, &workflow_id, WorkflowStatus::Success).await;
+    let row = await_status(&reader, &workflow_id, WorkflowState::Success).await;
     assert_eq!(row.output.as_deref(), Some("\"step result\""));
     assert_eq!(runs.load(Ordering::SeqCst), 1, "the step ran again");
 
@@ -1020,7 +1020,7 @@ async fn recover_workflows_re_enqueues_the_named_executors_workflows() {
         "{err}"
     );
     let row = reader.get_workflow(id).await.unwrap().unwrap();
-    assert_eq!(row.status, WorkflowStatus::Pending);
+    assert_eq!(row.status, WorkflowState::Pending);
     assert_eq!(row.executor_id.as_deref(), Some("dead-executor"));
     assert_eq!(runs.load(Ordering::SeqCst), 2);
 
@@ -1108,7 +1108,7 @@ async fn recover_workflows_reaches_every_application_version() {
         .expect("the v2 workflow failed");
     assert_eq!(output, "v2");
     let row = reader.get_workflow(id).await.unwrap().unwrap();
-    assert_eq!(row.status, WorkflowStatus::Enqueued);
+    assert_eq!(row.status, WorkflowState::Enqueued);
     assert_eq!(row.app_version.as_deref(), Some("v1"));
     v2.shutdown().await;
 

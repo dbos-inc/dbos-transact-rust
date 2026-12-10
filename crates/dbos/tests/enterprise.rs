@@ -14,7 +14,7 @@ use dbos::__enterprise::{
     EntitlementAnswer, EntitlementFailure, EntitlementRequest, async_trait,
 };
 use dbos::sysdb::postgres::{PostgresSystemDatabase, Settings};
-use dbos::sysdb::types::WorkflowStatus;
+use dbos::sysdb::types::WorkflowState;
 use dbos::sysdb::{BackendError, BackendErrorKind, SystemDatabase};
 use dbos::{
     Config, CustomSerializer, DBOS, EnqueueOptions, Enterprise, Error, Payload, PayloadSlot,
@@ -363,7 +363,7 @@ async fn the_engine_recovers_workflows_of_every_application_version() {
     let (relaunched, _workflow) = build("v2", executor());
     relaunched.launch().await.expect("relaunch failed");
     let row = reader.get_workflow(id).await.unwrap().unwrap();
-    assert_eq!(row.status, WorkflowStatus::Pending);
+    assert_eq!(row.status, WorkflowState::Pending);
     assert_eq!(row.executor_id.as_deref(), Some("versioned-executor"));
     relaunched.shutdown().await;
 
@@ -381,7 +381,7 @@ async fn the_engine_recovers_workflows_of_every_application_version() {
         .expect("recovery failed");
     assert_eq!(recovered, [id]);
     let row = reader.get_workflow(id).await.unwrap().unwrap();
-    assert_eq!(row.status, WorkflowStatus::Enqueued);
+    assert_eq!(row.status, WorkflowState::Enqueued);
     assert_eq!(row.app_version.as_deref(), Some("v1"));
 
     survivor.shutdown().await;
@@ -539,7 +539,7 @@ async fn the_engine_backfills_and_triggers_a_schedule() {
     // A tick enqueued again would reuse its id, so it shows as a row no longer finished.
     assert!(
         rows.iter()
-            .all(|row| row.status == dbos::sysdb::types::WorkflowStatus::Success),
+            .all(|row| row.status == dbos::sysdb::types::WorkflowState::Success),
         "a second backfill ran a tick again: {rows:?}"
     );
     // The workflow's registration decides how a run's input is written, for a backfill and a
