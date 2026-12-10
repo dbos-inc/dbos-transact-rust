@@ -664,9 +664,11 @@ const LOAD: &str = "load_external_object";
 /// A step of the calling workflow, recorded as `DBOS.storeExternalObject` with the ref as its
 /// output, so a replay hands back the ref without storing again. An execution that stops before
 /// the step is recorded stores again when it is recovered: under a new random key, unless
-/// [`StoreExternalObjectOptions::key`] names one, which the second store overwrites. Inside a step
-/// it is plain, so a retry of the step stores again. Outside a workflow it is
-/// [`Error::NotInWorkflow`]: use [`DBOS::store_external_object`].
+/// [`StoreExternalObjectOptions::key`] names one, which the second store overwrites. With no store
+/// configured the step records [`Error::ExternalStoreNotConfigured`]; a refused argument is
+/// returned before the step and records nothing. Inside a step it is plain, so a retry of the step
+/// stores again. Outside a workflow it is [`Error::NotInWorkflow`]: use
+/// [`DBOS::store_external_object`].
 ///
 /// ```no_run
 /// # #[derive(serde::Serialize, serde::Deserialize)] struct Report;
@@ -898,7 +900,8 @@ fn storage(db_conn: &DbConnection) -> Result<&Arc<dyn ExternalStorage>> {
 
 /// An application's store, ready to run as a step.
 struct PreparedStore {
-    storage: Arc<dyn ExternalStorage>,
+    /// Looked up after the replay check, so its absence is the step's error.
+    storage: Result<Arc<dyn ExternalStorage>>,
     input: ExternalObjectStoreInput,
 }
 
@@ -909,7 +912,6 @@ fn prepare_store<V: ExternalObject>(
     value: V,
     options: StoreExternalObjectOptions,
 ) -> Result<PreparedStore> {
-    let storage = Arc::clone(storage(db_conn)?);
     let caller = Ctx::with_current(|ctx| {
         ctx.map(|ctx| ExternalObjectCaller {
             workflow_id: ctx.workflow_id().to_owned(),
@@ -937,8 +939,8 @@ fn prepare_store<V: ExternalObject>(
         caller,
     };
     Ok(PreparedStore {
-        storage,
         input: arguments.input(value, &encoding)?,
+        storage: storage(db_conn).cloned(),
     })
 }
 
@@ -953,11 +955,11 @@ fn pending_store<T: ?Sized + 'static, E: DurableError>(
                 return Ok(replayed);
             }
             let started_at = Timestamp::now();
-            let answer = prepared
-                .storage
-                .store(prepared.input)
-                .await
-                .map_err(engine_terms);
+            let answer = async {
+                let storage = prepared.storage?;
+                storage.store(prepared.input).await.map_err(engine_terms)
+            }
+            .await;
             placement.settle(name, &AsValue, started_at, answer).await
         }
         .await;

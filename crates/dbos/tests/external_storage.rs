@@ -206,6 +206,15 @@ fn config(db: &TestDatabase, provider: Provider) -> Config {
     }
 }
 
+/// An application with no store configured.
+fn config_without_stores(db: &TestDatabase) -> Config {
+    Config {
+        migrate: false,
+        app_version: Some("1.0.0".to_owned()),
+        ..Config::new("external-app", db.url())
+    }
+}
+
 fn client_config(
     url: &str,
     external_stores: ExternalStores,
@@ -402,11 +411,7 @@ async fn stores_need_their_own_ids_at_launch_and_connect() {
 #[dbos_test_support::test]
 async fn without_stores_external_objects_are_not_configured() {
     let db = test_database().await;
-    let dbos = DBOS::new(Config {
-        migrate: false,
-        app_version: Some("1.0.0".to_owned()),
-        ..Config::new("external-app", db.url())
-    });
+    let dbos = DBOS::new(config_without_stores(&db));
     dbos.launch().await.unwrap();
     let stored = dbos
         .store_external_object_with(
@@ -573,6 +578,141 @@ async fn a_workflow_abandoned_after_its_store_is_recovered_at_launch() {
     assert_eq!(seen.stored().len(), 1, "the recovery stored again");
     assert_eq!(*seen.loads.lock().unwrap(), [Some(workflow_id)]);
     dbos.shutdown().await;
+}
+
+/// With no store configured, a workflow's store is still its `DBOS.storeExternalObject` step, which
+/// records the refusal as its error. Recovered by an application that has a store, the step
+/// replays the refusal without storing, and the step after it keeps its ID.
+#[dbos_test_support::test]
+async fn a_workflow_s_store_without_a_store_is_its_step_s_error() {
+    let db = test_database().await;
+    let seen = Arc::new(Seen::default());
+    let reached_gate = Arc::new(tokio::sync::Notify::new());
+    let release_gate = Arc::new(tokio::sync::Notify::new());
+    let register = |dbos: &DBOS| {
+        let (reached, release) = (Arc::clone(&reached_gate), Arc::clone(&release_gate));
+        dbos.register_workflow("unconfigured", move |()| {
+            let (reached, release) = (Arc::clone(&reached), Arc::clone(&release));
+            async move {
+                let refused: Result<_, Error> = dbos::store_external_object("value").await;
+                dbos::step("after", || async { Ok::<_, Error>(1) }).await?;
+                reached.notify_one();
+                release.notified().await;
+                Ok::<_, Error>(match refused {
+                    Ok(_) => "stored".to_owned(),
+                    Err(error) => format!("{error:?}"),
+                })
+            }
+        })
+        .unwrap()
+    };
+    let assert_recorded = |recorded: Vec<(i32, String, Option<String>)>| {
+        assert_eq!(
+            recorded
+                .iter()
+                .map(|(id, name, error)| (*id, name.as_str(), error.is_some()))
+                .collect::<Vec<_>>(),
+            [(0, "DBOS.storeExternalObject", true), (1, "after", false)]
+        );
+        let error = recorded[0].2.as_deref().unwrap();
+        assert!(error.contains("ExternalStoreNotConfigured"), "{error}");
+    };
+
+    let without_stores = DBOS::new(config_without_stores(&db));
+    let workflow = register(&without_stores);
+    without_stores.launch().await.unwrap();
+    let handle = workflow.start(()).await.unwrap();
+    let workflow_id = handle.workflow_id().to_owned();
+    let recorded = || async {
+        PostgresSystemDatabase::from_pool(db.pool().await, &Settings::default())
+            .list_workflow_steps(&workflow_id, true, None, None, None)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|step| (step.step_id, step.step_name, step.error))
+            .collect::<Vec<_>>()
+    };
+    dbos::__rt::timeout(DEADLINE, reached_gate.notified())
+        .await
+        .expect("the workflow never reached its gate");
+    without_stores.shutdown().await;
+    assert_recorded(recorded().await);
+
+    let dbos = DBOS::new(config(&db, Provider::new(&seen)));
+    register(&dbos);
+    dbos.launch().await.unwrap();
+    dbos::__rt::timeout(DEADLINE, reached_gate.notified())
+        .await
+        .expect("the recovered workflow never reached its gate");
+    release_gate.notify_one();
+    let outcome = dbos::__rt::timeout(
+        DEADLINE,
+        dbos.retrieve_workflow::<String, Error>(&workflow_id)
+            .unwrap()
+            .result(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(outcome.contains("ExternalStoreNotConfigured"), "{outcome}");
+    assert!(seen.stored().is_empty(), "the recovery stored");
+    assert_recorded(recorded().await);
+    dbos.shutdown().await;
+}
+
+/// A workflow whose store is recorded replays its ref when it is recovered by an application
+/// with no store configured.
+#[dbos_test_support::test]
+async fn a_recorded_store_replays_without_a_store() {
+    let db = test_database().await;
+    let seen = Arc::new(Seen::default());
+    let reached_gate = Arc::new(tokio::sync::Notify::new());
+    let release_gate = Arc::new(tokio::sync::Notify::new());
+    let register = |dbos: &DBOS| {
+        let (reached, release) = (Arc::clone(&reached_gate), Arc::clone(&release_gate));
+        dbos.register_workflow("stored-before", move |()| {
+            let (reached, release) = (Arc::clone(&reached), Arc::clone(&release));
+            async move {
+                let object = dbos::store_external_object("payload").await?;
+                reached.notify_one();
+                release.notified().await;
+                Ok::<_, Error>(object.key.clone())
+            }
+        })
+        .unwrap()
+    };
+
+    let dbos = DBOS::new(config(&db, Provider::new(&seen)));
+    let workflow = register(&dbos);
+    dbos.launch().await.unwrap();
+    let handle = workflow.start(()).await.unwrap();
+    let workflow_id = handle.workflow_id().to_owned();
+    dbos::__rt::timeout(DEADLINE, reached_gate.notified())
+        .await
+        .expect("the workflow never reached its gate");
+    dbos.shutdown().await;
+    assert_eq!(seen.stored().len(), 1);
+
+    let without_stores = DBOS::new(config_without_stores(&db));
+    register(&without_stores);
+    without_stores.launch().await.unwrap();
+    dbos::__rt::timeout(DEADLINE, reached_gate.notified())
+        .await
+        .expect("the recovered workflow never reached its gate");
+    release_gate.notify_one();
+    let key = dbos::__rt::timeout(
+        DEADLINE,
+        without_stores
+            .retrieve_workflow::<String, Error>(&workflow_id)
+            .unwrap()
+            .result(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(key, "object-0");
+    assert_eq!(seen.stored().len(), 1);
+    without_stores.shutdown().await;
 }
 
 /// An empty owner or store ID is refused before anything reaches the storage, in a workflow too,
