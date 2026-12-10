@@ -604,8 +604,8 @@ pub use workflow::{
 #[doc(hidden)]
 pub mod __rt {
     pub use crate::rt::{
-        AbortHandle, Elapsed, JoinError, JoinHandle, fallback, sleep, sleep_until, spawn, timeout,
-        timeout_at,
+        AbortHandle, Elapsed, JoinError, JoinHandle, fallback, sleep, sleep_until, spawn,
+        spawn_blocking, timeout, timeout_at,
     };
 }
 
