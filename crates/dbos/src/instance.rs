@@ -94,7 +94,7 @@ impl Executor {
         } = crate::identity::resolve(config, env)?;
         // Before connecting, so a missing enterprise crate fails fast.
         let conductor = crate::enterprise::resolve_conductor(config, conductor_target)?;
-        // Also before connecting: a pool this small can hang the connect itself.
+        // Also before connecting, so a refused pool touches no server.
         config.validate_pool(match &conductor {
             Some((enterprise, _)) => enterprise.provider().kept_connections(),
             None => 0,

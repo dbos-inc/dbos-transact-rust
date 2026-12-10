@@ -390,30 +390,44 @@ async fn a_failed_launch_can_be_followed_by_a_good_one() {
     dbos.shutdown().await;
 }
 
+/// A pool too small to run on is refused before launch connects to anything.
+#[dbos_test_support::test]
+async fn a_pool_too_small_is_refused_before_connecting() {
+    let dbos = DBOS::new(Config {
+        max_connections: 2,
+        app_version: Some("1.0.0".to_owned()),
+        // Nothing listens there, so connecting would fail with an error of its own.
+        ..Config::new("small-pool-app", "postgres://127.0.0.1:1/nothing")
+    });
+    let err = dbos.launch().await.unwrap_err();
+    assert!(matches!(err, Error::Config(_)), "{err}");
+    assert!(err.to_string().contains("`max_connections` is 2"), "{err}");
+}
+
 /// The smallest pools a launch accepts are enough to run on: the background jobs, which run while
 /// their lock keeps a connection, release a delayed workflow, and it runs.
 #[dbos_test_support::test]
 async fn the_smallest_pool_a_launch_accepts_runs_a_delayed_workflow() {
     for (use_listen_notify, max_connections) in [(true, 3), (false, 2)] {
         let db = test_database().await;
-        let dbos = DBOS::new(Config {
-            use_listen_notify,
-            max_connections,
-            ..config("small-pool-app", &db)
-        });
-        let workflow = dbos
-            .register_workflow("delayed", |_: ()| async { Ok::<u32, Error>(7) })
-            .expect("registration failed");
-        dbos.launch().await.expect("launch failed");
-        dbos.register_queue(
-            "demo-queue",
-            QueueOptions::default(),
-            QueueConflict::UpdateIfLatestVersion,
-        )
-        .await
-        .expect("registration failed");
-
         let run = async {
+            let dbos = DBOS::new(Config {
+                use_listen_notify,
+                max_connections,
+                ..config("small-pool-app", &db)
+            });
+            let workflow = dbos
+                .register_workflow("delayed", |_: ()| async { Ok::<u32, Error>(7) })
+                .expect("registration failed");
+            dbos.launch().await.expect("launch failed");
+            dbos.register_queue(
+                "demo-queue",
+                QueueOptions::default(),
+                QueueConflict::UpdateIfLatestVersion,
+            )
+            .await
+            .expect("registration failed");
+
             let handle = workflow
                 .start_with(
                     (),
@@ -425,15 +439,15 @@ async fn the_smallest_pool_a_launch_accepts_runs_a_delayed_workflow() {
                         ..StartOptions::default()
                     },
                 )
-                .await?;
-            handle.result().await
+                .await
+                .expect("start failed");
+            assert_eq!(handle.result().await.expect("the workflow failed"), 7);
+            dbos.shutdown().await;
         };
-        let result = dbos::__rt::timeout(Duration::from_secs(30), run)
+        // Every wait for a connection retries without limit, so a hang would otherwise last as
+        // long as the test run.
+        dbos::__rt::timeout(Duration::from_secs(60), run)
             .await
-            .unwrap_or_else(|_| panic!("a pool of {max_connections} hung"))
-            .expect("the workflow failed");
-        assert_eq!(result, 7);
-
-        dbos.shutdown().await;
+            .unwrap_or_else(|_| panic!("a pool of {max_connections} hung"));
     }
 }

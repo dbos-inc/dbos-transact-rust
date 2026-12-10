@@ -87,6 +87,12 @@ pub struct Config {
 
     /// Whether to use LISTEN/NOTIFY rather than polling.
     ///
+    /// Set it alike in every executor sharing the database. One with it off doesn't announce the
+    /// events it sets, so a [`get_event`](crate::get_event) in one with it on can take up to a
+    /// minute to see them. Whether messages are announced, which slows [`recv`](crate::recv) the
+    /// same way when they aren't, is fixed by the setting of whichever process first migrates the
+    /// database.
+    ///
     /// CockroachDB has no LISTEN/NOTIFY and forces polling whatever this says.
     pub use_listen_notify: bool,
 
@@ -398,30 +404,24 @@ impl Config {
 /// that is never given back, and a wait that times out reads as a connection failure, which is
 /// retried without limit.
 ///
-/// The same for every database, though CockroachDB takes neither connection: which one it is isn't
-/// known until the pool has connected, and by then the listener may have the only connection.
+/// The same for every database, though CockroachDB takes neither connection, so that a
+/// configuration that works on one works on the other.
 pub(crate) fn validate_max_connections(
     max_connections: u32,
     kept: u32,
     use_listen_notify: bool,
 ) -> crate::Result<()> {
-    let without_listener = kept + 1;
-    let minimum = without_listener + u32::from(use_listen_notify);
+    let minimum = kept + u32::from(use_listen_notify) + 1;
     if max_connections >= minimum {
         return Ok(());
     }
-    let alternative = if use_listen_notify {
-        format!(", or {without_listener} with `use_listen_notify` off")
-    } else {
-        String::new()
-    };
     let reason = if minimum > 1 {
         ": DBOS keeps connections open for itself, and needs one to spare"
     } else {
         ""
     };
     Err(crate::Error::Config(format!(
-        "`max_connections` is {max_connections}, and must be at least {minimum}{alternative}{reason}"
+        "`max_connections` is {max_connections}, and must be at least {minimum}{reason}"
     )))
 }
 
@@ -659,9 +659,8 @@ mod tests {
         let err = validate(2, true).unwrap_err();
         assert!(matches!(err, crate::Error::Config(_)), "{err}");
         assert!(
-            err.to_string().contains(
-                "`max_connections` is 2, and must be at least 3, or 2 with `use_listen_notify` off"
-            ),
+            err.to_string()
+                .contains("`max_connections` is 2, and must be at least 3:"),
             "{err}"
         );
         validate(3, true).unwrap();
@@ -680,7 +679,7 @@ mod tests {
 
         let err = validate_with(3, true, 1).unwrap_err();
         assert!(
-            err.to_string().contains("at least 4, or 3 with"),
+            err.to_string().contains("at least 4:"),
             "the enterprise crate's connection is not counted: {err}"
         );
         validate_with(4, true, 1).unwrap();
