@@ -98,7 +98,7 @@ use types::{
     QueueUpdate, RenameBatching, RenameFrom, Rewind, RewindOptions, ScheduleFilter, ScheduleRecord,
     ScheduleStatus, ScheduleUpdate, StepCaller, StepRecord, StepTiming, StreamRead, StreamRecord,
     Timestamp, UpdatedQueue, UpsertedQueue, VersionInfo, WakeTime, WorkflowDelay, WorkflowFilter,
-    WorkflowIdReusePolicy, WorkflowInitResult, WorkflowOwner, WorkflowRecord, WrittenBy,
+    WorkflowIdReusePolicy, WorkflowInitResult, WorkflowOwner, WorkflowStatus, WrittenBy,
 };
 
 /// Everything the engine needs from the system database.
@@ -211,19 +211,19 @@ pub trait SystemDatabase: Send + Sync {
     async fn database_time(&self) -> Result<DatabaseTime, Error>;
 
     /// Reads one workflow, or `None` if there is no such id.
-    async fn get_workflow(&self, workflow_id: &str) -> Result<Option<WorkflowRecord>, Error>;
+    async fn get_workflow(&self, workflow_id: &str) -> Result<Option<WorkflowStatus>, Error>;
 
-    /// Reads one workflow without its payloads, or `None` if there is no such id: the record's
+    /// Reads one workflow without its payloads, or `None` if there is no such id: the status's
     /// `input`, `output` and `error` are `None` whatever the row holds.
     ///
     /// `caller` names the workflow step this runs as, when a workflow is doing it. Given one, the
-    /// read and its step checkpoint **commit together**, and a replay returns the record the first
+    /// read and its step checkpoint **commit together**, and a replay returns the status the first
     /// run saw, or the `None`, rather than reading again.
     async fn get_workflow_status(
         &self,
         workflow_id: &str,
         caller: Option<StepCaller<'_>>,
-    ) -> Result<Option<WorkflowRecord>, Error>;
+    ) -> Result<Option<WorkflowStatus>, Error>;
 
     /// Reads the workflows matching a filter, oldest first unless told otherwise.
     ///
@@ -238,7 +238,7 @@ pub trait SystemDatabase: Send + Sync {
         &self,
         filter: &WorkflowFilter<'_>,
         caller: Option<StepCaller<'_>>,
-    ) -> Result<Vec<WorkflowRecord>, Error>;
+    ) -> Result<Vec<WorkflowStatus>, Error>;
 
     /// Every workflow descended from this one, at any depth.
     ///
@@ -339,7 +339,7 @@ pub trait SystemDatabase: Send + Sync {
         fail_if_missing: bool,
     ) -> Result<AwaitedOutcome, Error>;
 
-    /// Waits until one of these workflows is [terminal](types::WorkflowStatus::is_terminal), and
+    /// Waits until one of these workflows is [terminal](types::WorkflowState::is_terminal), and
     /// reports which.
     ///
     /// Terminal is the *status*: `SUCCESS`, `ERROR`, `CANCELLED` or
@@ -838,7 +838,7 @@ pub trait SystemDatabase: Send + Sync {
     /// before the database is asked anything.
     ///
     /// **`MAX_RECOVERY_ATTEMPTS_EXCEEDED` is rewindable**, because it is
-    /// [terminal](types::WorkflowStatus::is_terminal). Re-running a workflow that kept dying is one
+    /// [terminal](types::WorkflowState::is_terminal). Re-running a workflow that kept dying is one
     /// of the things a rewind is for, and the line drawn here is the one a wait draws: the refused
     /// statuses are the ones a workflow result is still waited for in.
     ///
@@ -1331,7 +1331,7 @@ pub trait SystemDatabase: Send + Sync {
     /// - [`AwaitedStream::Values`] as soon as a look finds a value at `offset`, with up to `limit`
     ///   values from there;
     /// - [`AwaitedStream::Ended`] once the producer's status is
-    ///   [terminal](types::WorkflowStatus::is_terminal), not merely one this build does not know,
+    ///   [terminal](types::WorkflowState::is_terminal), not merely one this build does not know,
     ///   and **one more look** still finds nothing. Cancelling a workflow and timing
     ///   one out set its status from outside while it may still be committing a write, so a status
     ///   read beside an empty offset is not taken alone as the end. The extra look narrows that

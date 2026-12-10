@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use dbos::sysdb::SystemDatabase;
 use dbos::sysdb::postgres::{PostgresSystemDatabase, Settings};
-use dbos::sysdb::types::{NewWorkflow, Outcome, Timestamp, WorkflowIdReusePolicy, WorkflowStatus};
+use dbos::sysdb::types::{NewWorkflow, Outcome, Timestamp, WorkflowIdReusePolicy, WorkflowState};
 use dbos::{
     Config, DBOS, Error, QueueConflict, QueueOptions, QueueRequest, RunOptions, StartOptions,
     Timeout,
@@ -68,7 +68,7 @@ async fn a_workflow_past_its_deadline_is_cancelled() {
         .await
         .expect("read failed")
         .expect("the row is missing");
-    assert_eq!(row.status, WorkflowStatus::Cancelled);
+    assert_eq!(row.status, WorkflowState::Cancelled);
 
     dbos.shutdown().await;
 }
@@ -103,7 +103,7 @@ async fn a_workflow_within_its_deadline_is_unaffected() {
         .await
         .expect("read failed")
         .expect("the row is missing");
-    assert_eq!(row.status, WorkflowStatus::Success);
+    assert_eq!(row.status, WorkflowState::Success);
 
     dbos.shutdown().await;
 }
@@ -151,7 +151,7 @@ async fn a_recovered_workflow_keeps_the_deadline_it_already_had() {
         .expect("the row is missing");
     assert_eq!(
         row.status,
-        WorkflowStatus::Pending,
+        WorkflowState::Pending,
         "shutdown left it PENDING"
     );
     let stored = row.deadline.expect("the deadline is stored on the row");
@@ -175,7 +175,7 @@ async fn a_recovered_workflow_keeps_the_deadline_it_already_had() {
             .await
             .expect("read failed")
             .expect("the row is missing");
-        if row.status == WorkflowStatus::Cancelled {
+        if row.status == WorkflowState::Cancelled {
             assert_eq!(
                 row.deadline,
                 Some(stored),
@@ -243,7 +243,7 @@ async fn shutdown_does_not_durably_cancel_a_workflow_that_has_a_deadline() {
         .expect("the row is missing");
     assert_eq!(
         row.status,
-        WorkflowStatus::Pending,
+        WorkflowState::Pending,
         "shutdown durably cancelled a workflow it should have left for recovery"
     );
 }
@@ -308,7 +308,7 @@ async fn a_deadline_that_loses_to_a_recorded_outcome_reports_that_outcome() {
         .expect("the row is missing");
     assert_eq!(
         row.status,
-        WorkflowStatus::Success,
+        WorkflowState::Success,
         "the deadline overwrote a terminal row"
     );
 
@@ -354,7 +354,7 @@ async fn insert_expired(sys: &PostgresSystemDatabase, id: &str, queue: Option<&s
 }
 
 /// Waits up to five seconds for `id` to reach `status`, and says what it held if it never does.
-async fn wait_for_status(reader: &PostgresSystemDatabase, id: &str, status: WorkflowStatus) {
+async fn wait_for_status(reader: &PostgresSystemDatabase, id: &str, status: WorkflowState) {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     loop {
         let row = reader.get_workflow(id).await.unwrap().expect("row missing");
@@ -385,7 +385,7 @@ async fn the_sweep_cancels_expired_workflows_nobody_is_running() {
 
     let reader = reader(&db).await;
     for id in ["queued-nowhere", "orphaned"] {
-        wait_for_status(&reader, id, WorkflowStatus::Cancelled).await;
+        wait_for_status(&reader, id, WorkflowState::Cancelled).await;
     }
     let queued = reader
         .get_workflow("queued-nowhere")
@@ -404,7 +404,7 @@ async fn the_sweep_cancels_expired_workflows_nobody_is_running() {
             .unwrap()
             .unwrap()
             .status,
-        WorkflowStatus::Pending,
+        WorkflowState::Pending,
         "another application's workflow is its own sweep's to cancel"
     );
 
@@ -455,7 +455,7 @@ async fn a_failed_sweep_pass_does_not_stop_the_sweep() {
     wait_for_status(
         &reader(&db).await,
         "after-the-failure",
-        WorkflowStatus::Cancelled,
+        WorkflowState::Cancelled,
     )
     .await;
 
@@ -481,12 +481,12 @@ async fn the_sweep_stops_at_shutdown_and_restarts_on_relaunch() {
             .unwrap()
             .unwrap()
             .status,
-        WorkflowStatus::Pending,
+        WorkflowState::Pending,
         "nothing sweeps once the executor is shut down"
     );
 
     dbos.launch().await.expect("relaunch failed");
-    wait_for_status(&reader, "while-down", WorkflowStatus::Cancelled).await;
+    wait_for_status(&reader, "while-down", WorkflowState::Cancelled).await;
     dbos.shutdown().await;
 }
 
@@ -545,7 +545,7 @@ async fn a_timed_out_run_cancels_its_own_row_where_the_sweep_does_not_reach() {
         "expected a cancellation, got {error:?}"
     );
     let row = reader(&db).await.get_workflow(id).await.unwrap().unwrap();
-    assert_eq!(row.status, WorkflowStatus::Cancelled);
+    assert_eq!(row.status, WorkflowState::Cancelled);
     assert_eq!(
         row.app_name.as_deref(),
         Some("another-app"),
@@ -631,7 +631,7 @@ async fn starting_a_timed_out_workflow_again_does_not_rerun_it() {
         )
         .await
         .expect("insert failed");
-    wait_for_status(&reader, "swept", WorkflowStatus::Cancelled).await;
+    wait_for_status(&reader, "swept", WorkflowState::Cancelled).await;
     let error = rerun("swept").await;
     assert!(
         matches!(error, Error::WorkflowCancelled { .. }),
@@ -768,7 +768,7 @@ async fn timeouts_hold_with_the_database_clock_off_by(seconds: i64) {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(row.status, WorkflowStatus::Cancelled, "{label}");
+        assert_eq!(row.status, WorkflowState::Cancelled, "{label}");
         let deadline = row.deadline.expect("the deadline is on the row");
         if direct {
             // Set by the insert, on the clock that stamped the row.
@@ -875,7 +875,7 @@ async fn a_timeout_near_the_largest_gives_a_deadline_that_never_elapses() {
         .await
         .expect("read failed")
         .expect("the workflow was written");
-    assert_eq!(row.status, WorkflowStatus::Success);
+    assert_eq!(row.status, WorkflowState::Success);
     assert_eq!(row.deadline, Some(Timestamp::from_epoch_ms(i64::MAX)));
 
     dbos.shutdown().await;

@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use dbos::sysdb::postgres::{PostgresSystemDatabase, Settings};
 use dbos::sysdb::types::{
-    Rewind, RewindOptions as SysRewindOptions, WorkflowRecord, WorkflowStatus,
+    Rewind, RewindOptions as SysRewindOptions, WorkflowState, WorkflowStatus,
 };
 use dbos::sysdb::{INTERNAL_QUEUE, SystemDatabase};
 use dbos::{
@@ -58,7 +58,7 @@ async fn reader(db: &TestDatabase) -> PostgresSystemDatabase {
     PostgresSystemDatabase::from_pool(db.pool().await, &Settings::default())
 }
 
-async fn row(reader: &PostgresSystemDatabase, workflow_id: &str) -> WorkflowRecord {
+async fn row(reader: &PostgresSystemDatabase, workflow_id: &str) -> WorkflowStatus {
     reader
         .get_workflow(workflow_id)
         .await
@@ -70,8 +70,8 @@ async fn row(reader: &PostgresSystemDatabase, workflow_id: &str) -> WorkflowReco
 async fn await_status(
     reader: &PostgresSystemDatabase,
     workflow_id: &str,
-    status: WorkflowStatus,
-) -> WorkflowRecord {
+    status: WorkflowState,
+) -> WorkflowStatus {
     tokio::time::timeout(DEADLINE, async {
         loop {
             let row = row(reader, workflow_id).await;
@@ -157,7 +157,7 @@ async fn a_rewound_workflow_runs_again_under_the_same_id() {
     assert_eq!(runs.load(Ordering::SeqCst), 2);
 
     let after = row(&reader, id).await;
-    assert_eq!(after.status, WorkflowStatus::Success);
+    assert_eq!(after.status, WorkflowState::Success);
     assert_eq!(
         after.app_version, before.app_version,
         "a rewind with no version keeps the one the workflow had"
@@ -300,7 +300,7 @@ async fn a_rewind_resets_the_row_and_discards_the_history() {
     .expect("rewind failed");
 
     let after = row(&reader, id).await;
-    assert_eq!(after.status, WorkflowStatus::Enqueued);
+    assert_eq!(after.status, WorkflowState::Enqueued);
     assert_eq!(after.queue_name.as_deref(), Some(PARKING));
     assert_eq!(after.queue_partition_key.as_deref(), Some("new-key"));
     assert_eq!(after.recovery_attempts, 0);
@@ -401,7 +401,7 @@ async fn a_rewind_clears_an_outcome_held_only_in_the_legacy_columns() {
     .expect("seeding the legacy outcome failed");
     let reader = reader(&db).await;
     let before = row(&reader, id).await;
-    assert_eq!(before.status, WorkflowStatus::Error);
+    assert_eq!(before.status, WorkflowState::Error);
     assert_eq!(
         before.error.as_deref(),
         Some("\"failed before the payload tables\""),
@@ -418,7 +418,7 @@ async fn a_rewind_clears_an_outcome_held_only_in_the_legacy_columns() {
     .await
     .expect("rewind failed");
     let parked = row(&reader, id).await;
-    assert_eq!(parked.status, WorkflowStatus::Enqueued);
+    assert_eq!(parked.status, WorkflowState::Enqueued);
     assert_eq!(parked.output, None);
     assert_eq!(parked.error, None, "the legacy error survived the rewind");
 
@@ -693,7 +693,7 @@ async fn a_rewind_chooses_the_queue_and_version_the_rerun_gets() {
 
     // The internal queue is polled here, but only for this executor's version.
     tokio::time::sleep(Duration::from_secs(2)).await;
-    assert_eq!(row(&reader, id).await.status, WorkflowStatus::Enqueued);
+    assert_eq!(row(&reader, id).await.status, WorkflowState::Enqueued);
     assert_eq!(runs.load(Ordering::SeqCst), 1);
 
     dbos.cancel(id).await.expect("cancel failed");
@@ -913,7 +913,7 @@ async fn a_failed_child_is_repaired_by_rewinding_it_and_then_its_parent() {
     );
     let reader = reader(&db).await;
     let child_id = format!("{id}-0");
-    assert_eq!(row(&reader, &child_id).await.status, WorkflowStatus::Error);
+    assert_eq!(row(&reader, &child_id).await.status, WorkflowState::Error);
 
     broken.store(false, Ordering::SeqCst);
     let repaired = dbos
@@ -1062,7 +1062,7 @@ async fn a_rewind_is_refused_for_a_workflow_that_has_not_finished() {
     let finished = row(&reader, pending).await;
     assert_eq!(
         finished.status,
-        WorkflowStatus::Success,
+        WorkflowState::Success,
         "nothing was written"
     );
     assert_eq!(step_ids(&reader, pending).await, [0]);
@@ -1168,7 +1168,7 @@ async fn a_recovered_caller_does_not_rewind_its_target_again() {
         .await
         .expect("the recovered operator never reached its gate");
     release.notify_one();
-    let done = await_status(&reader, operator_id, WorkflowStatus::Success).await;
+    let done = await_status(&reader, operator_id, WorkflowState::Success).await;
     assert_eq!(done.output.as_deref(), Some("2"));
     assert_eq!(
         target_runs.load(Ordering::SeqCst),
@@ -1518,10 +1518,7 @@ async fn a_batch_with_an_unfinished_workflow_is_refused() {
         );
 
         // Nothing changed, not even for the finished workflow.
-        assert_eq!(
-            row(&reader, &finished).await.status,
-            WorkflowStatus::Success
-        );
+        assert_eq!(row(&reader, &finished).await.status, WorkflowState::Success);
         assert_eq!(step_ids(&reader, &finished).await, [0, 1, 2]);
         assert_eq!(runs.of(&format!("{finished}.a")), 1);
         assert_eq!(
@@ -1583,7 +1580,7 @@ async fn a_batch_with_a_missing_workflow_is_refused() {
         "{refused:?}"
     );
 
-    assert_eq!(row(&reader, finished).await.status, WorkflowStatus::Success);
+    assert_eq!(row(&reader, finished).await.status, WorkflowState::Success);
     assert_eq!(step_ids(&reader, finished).await, [0, 1, 2]);
     assert_eq!(runs.of("finished-missing.b"), 1);
 
@@ -1647,11 +1644,11 @@ async fn a_batch_is_one_transaction() {
     assert_eq!(refused, injected(), "{refused:?}");
 
     // The first workflow's rewind was rolled back with the rest.
-    assert_eq!(row(&reader, &first).await.status, WorkflowStatus::Success);
+    assert_eq!(row(&reader, &first).await.status, WorkflowState::Success);
     assert_eq!(step_ids(&reader, &first).await, [0, 1, 2]);
     assert_eq!(result_of(&dbos, &first).await, [1, 1, 1]);
     assert_eq!(runs.of("txn-first.b"), 1);
-    assert_eq!(row(&reader, &second).await.status, WorkflowStatus::Success);
+    assert_eq!(row(&reader, &second).await.status, WorkflowState::Success);
     assert_eq!(step_ids(&reader, &second).await, [0, 1, 2]);
 
     dbos.shutdown().await;
@@ -1697,7 +1694,7 @@ async fn a_batch_keeps_or_overrides_version_and_queue() {
     assert_eq!(result_of(&dbos, here).await, [1, 1, 2]);
     let parked = row(&reader, elsewhere).await;
     assert_eq!(parked.app_version.as_deref(), Some("not-this-deployment"));
-    assert_eq!(parked.status, WorkflowStatus::Enqueued);
+    assert_eq!(parked.status, WorkflowState::Enqueued);
     dbos.cancel(elsewhere).await.expect("cancel failed");
 
     // A version and a queue given apply to every workflow of the batch.
@@ -1757,7 +1754,7 @@ async fn a_batch_validates_and_dedupes_its_inputs() {
             "{refused:?}"
         );
     }
-    assert_eq!(row(&reader, id).await.status, WorkflowStatus::Success);
+    assert_eq!(row(&reader, id).await.status, WorkflowState::Success);
     assert_eq!(step_ids(&reader, id).await, [0, 1, 2]);
     assert_eq!(runs.of("inputs.a"), 1);
 
@@ -1811,7 +1808,7 @@ async fn a_batch_rewinds_a_legacy_row() {
         .await
         .expect("the batch was refused");
     let parked = row(&reader, id).await;
-    assert_eq!(parked.status, WorkflowStatus::Enqueued);
+    assert_eq!(parked.status, WorkflowState::Enqueued);
     assert_eq!(parked.queue_name.as_deref(), Some(INTERNAL_QUEUE));
     let legacy: (Option<String>, Option<String>) =
         sqlx::query_as("SELECT output, error FROM dbos.workflow_status WHERE workflow_uuid = $1")

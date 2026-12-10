@@ -452,7 +452,7 @@ mod tests {
 
     use super::*;
     use crate::Config;
-    use crate::sysdb::types::WorkflowRecord;
+    use crate::sysdb::types::WorkflowStatus;
 
     fn dbos() -> DBOS {
         DBOS::new(Config::new("registry-test", "postgres://unused"))
@@ -674,7 +674,7 @@ mod tests {
 
     #[test]
     fn a_record_yields_its_key_and_a_nameless_record_none() {
-        let record = |row: serde_json::Value| -> WorkflowRecord {
+        let record = |row: serde_json::Value| -> WorkflowStatus {
             let mut fields = serde_json::json!({ "workflow_id": "w", "status": "PENDING" });
             fields
                 .as_object_mut()

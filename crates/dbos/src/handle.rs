@@ -23,7 +23,7 @@ use crate::rt::JoinHandle;
 use crate::serialization::{
     EncodedOutput, PayloadEncoding, Serializer, decode_tagged, encode_error,
 };
-use crate::sysdb::types::{Outcome, StepRecord, StepTiming, Timestamp, WorkflowRecord, step_names};
+use crate::sysdb::types::{Outcome, StepRecord, StepTiming, Timestamp, WorkflowStatus, step_names};
 
 /// A running — or finished — workflow, by id.
 ///
@@ -143,20 +143,20 @@ impl<R, E> WorkflowHandle<R, E> {
         &self.workflow_id
     }
 
-    /// The workflow's record, without its payloads.
+    /// The workflow's status, without its payloads.
     ///
-    /// The record [`list_workflows`](crate::DBOS::list_workflows) returns, except that `input`,
-    /// `output` and `error` are always `None`. [`result`](Self::result) answers with what the
-    /// workflow returned, and a listing naming the id reads all three.
+    /// The same [`WorkflowStatus`] that [`list_workflows`](crate::DBOS::list_workflows) returns,
+    /// except that `input`, `output` and `error` are always `None`. [`result`](Self::result)
+    /// answers with what the workflow returned, and a listing naming the id reads all three.
     ///
     /// **Called from a workflow body this is a step**, recorded as `DBOS.getStatus`, so a replay
-    /// returns the record the first run read. A [`Client`](crate::Client)'s handle records
+    /// returns the status the first run read. A [`Client`](crate::Client)'s handle records
     /// `DBOSClient.getStatus` instead. Anywhere else, inside a step included, it is a plain read.
     ///
     /// An id that names no workflow is [`Error::WorkflowNotFound`], and is on a replay too, even
     /// where the workflow exists by then. A handle from another *instance*, used in a workflow
     /// body, is [`Error::WrongInstance`], as it is for [`result`](Self::result).
-    pub fn status(&self) -> PendingStep<'_, WorkflowRecord> {
+    pub fn status(&self) -> PendingStep<'_, WorkflowStatus> {
         let workflow_id = self.workflow_id.clone();
         match &self.transport {
             Transport::Database(db_conn) if db_conn.owner() == Owner::Application => {

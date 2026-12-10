@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use dbos::sysdb::postgres::{PostgresSystemDatabase, Settings};
 use dbos::sysdb::types::WorkflowFilter;
-use dbos::sysdb::types::WorkflowStatus;
+use dbos::sysdb::types::WorkflowState;
 use dbos::sysdb::{Error as SysdbError, SystemDatabase};
 use dbos::{
     Change, Children, Client, ClientConfig, ClientConnection, ClientDatabase, Config, DBOS,
@@ -184,7 +184,7 @@ async fn an_enqueue_writes_a_row_nothing_here_could_run() {
         .await
         .expect("read failed")
         .expect("the row is missing");
-    assert_eq!(row.status, WorkflowStatus::Enqueued);
+    assert_eq!(row.status, WorkflowState::Enqueued);
     assert_eq!(row.name.as_deref(), Some("never_registered"));
     assert_eq!(row.queue_name.as_deref(), Some("work"));
     assert_eq!(row.input.as_deref(), Some("\"payload\""));
@@ -334,7 +334,7 @@ async fn a_delayed_enqueue_is_held_back() {
         .await
         .expect("read failed")
         .expect("the row is missing");
-    assert_eq!(row.status, WorkflowStatus::Delayed);
+    assert_eq!(row.status, WorkflowState::Delayed);
     assert!(row.delay_until.is_some(), "the database stamped the moment");
 
     client.close().await;
@@ -589,7 +589,7 @@ async fn a_rejecting_client_enqueue_refuses_a_taken_id() {
             &refused,
             Err(Error::SystemDatabase(SysdbError::WorkflowIdInUse {
                 workflow_id,
-                status: WorkflowStatus::Enqueued,
+                status: WorkflowState::Enqueued,
                 name: Some(name),
             })) if workflow_id == id && name == "never_registered"
         ),
@@ -895,7 +895,7 @@ async fn a_client_reads_workflow_status() {
             .await
             .expect("read failed")
             .map(|row| row.status),
-        Some(WorkflowStatus::Enqueued)
+        Some(WorkflowState::Enqueued)
     );
     assert_eq!(
         client
@@ -1443,7 +1443,7 @@ async fn a_client_cancels_and_resumes_a_workflow_it_did_not_start() {
             .expect("read failed")
             .expect("the row is missing")
             .status,
-        WorkflowStatus::Cancelled,
+        WorkflowState::Cancelled,
     );
     assert_eq!(ran.load(Ordering::SeqCst), 0, "a cancelled workflow ran");
     assert_eq!(
@@ -1857,7 +1857,7 @@ async fn a_clients_management_call_inside_a_workflow_is_a_step() {
             .expect("read failed")
             .expect("the row is missing")
             .status,
-        WorkflowStatus::Cancelled,
+        WorkflowState::Cancelled,
         "the client's cancel did not reach the row",
     );
     let steps = reader

@@ -173,7 +173,7 @@ async fn a_sleep_that_cannot_be_recorded_is_refused_and_spends_no_step_id() {
 async fn an_unreadable_recorded_sleep_ends_the_workflow() {
     use std::sync::Arc;
 
-    use dbos::sysdb::types::{Outcome, WorkflowStatus};
+    use dbos::sysdb::types::{Outcome, WorkflowState};
     use tokio::sync::Notify;
 
     let db = test_database().await;
@@ -238,7 +238,7 @@ async fn an_unreadable_recorded_sleep_ends_the_workflow() {
         .expect("read failed")
         .expect("the workflow exists")
         .status;
-    assert_eq!(status, WorkflowStatus::Error);
+    assert_eq!(status, WorkflowState::Error);
 
     dbos.shutdown().await;
 }

@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use dbos::sysdb::SystemDatabase;
 use dbos::sysdb::postgres::{PostgresSystemDatabase, Settings};
-use dbos::sysdb::types::{Outcome, WorkflowStatus};
+use dbos::sysdb::types::{Outcome, WorkflowState};
 use dbos::{
     Config, DBOS, Debouncer, DuplicationPolicy, Error, QueueConflict, QueueOptions, QueueRequest,
     RunOptions, StartOptions, Timeout, WorkflowIdReusePolicy,
@@ -85,7 +85,7 @@ async fn a_child_is_named_for_its_parent_and_the_step_that_started_it() {
             .await
             .expect("read failed")
             .unwrap_or_else(|| panic!("no row for {expected}"));
-        assert_eq!(row.status, WorkflowStatus::Success);
+        assert_eq!(row.status, WorkflowState::Success);
         assert_eq!(
             row.parent_workflow_id.as_deref(),
             Some(id),
@@ -202,7 +202,7 @@ async fn a_start_dropped_after_it_begins_still_starts_the_child() {
     let deadline = std::time::Instant::now() + Duration::from_secs(30);
     loop {
         if let Some(row) = reader.get_workflow(&child_id).await.expect("read failed")
-            && row.status == WorkflowStatus::Success
+            && row.status == WorkflowState::Success
         {
             assert_eq!(
                 row.parent_workflow_id.as_deref(),
@@ -322,7 +322,7 @@ async fn a_start_dropped_by_a_parent_that_then_finishes_still_starts_the_child()
         let row = reader.get_workflow(id).await.expect("read failed");
         assert_ne!(
             row.map(|row| row.status),
-            Some(WorkflowStatus::Success),
+            Some(WorkflowState::Success),
             "the parent recorded its outcome while its start was still in flight",
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -334,7 +334,7 @@ async fn a_start_dropped_by_a_parent_that_then_finishes_still_starts_the_child()
     let deadline = std::time::Instant::now() + Duration::from_secs(30);
     loop {
         if let Some(row) = reader.get_workflow(&child_id).await.expect("read failed")
-            && row.status == WorkflowStatus::Success
+            && row.status == WorkflowState::Success
         {
             break;
         }
@@ -853,7 +853,7 @@ async fn a_child_id_taken_by_another_function_replays_its_error_after_the_row_is
             .expect("read failed")
             .expect("the parent is missing")
             .status,
-        WorkflowStatus::Error,
+        WorkflowState::Error,
         "a recorded start error returned with `?` is the workflow's outcome"
     );
 
@@ -879,7 +879,7 @@ async fn a_child_id_taken_by_another_function_replays_its_error_after_the_row_is
             .expect("read failed")
             .expect("the fork is missing")
             .status,
-        WorkflowStatus::Error,
+        WorkflowState::Error,
         "the replay's recorded start error is its outcome too"
     );
     assert!(
@@ -1070,7 +1070,7 @@ async fn a_recovered_parent_adopts_the_children_it_already_started() {
             .expect("read failed")
             .expect("the row is missing")
             .status,
-        WorkflowStatus::Pending,
+        WorkflowState::Pending,
         "shutdown left the parent for recovery"
     );
     let ran_before = bodies.load(Ordering::SeqCst);
@@ -1115,7 +1115,7 @@ async fn a_recovered_parent_adopts_the_children_it_already_started() {
             .await
             .expect("read failed")
             .expect("the row is missing");
-        if row.status == WorkflowStatus::Success {
+        if row.status == WorkflowState::Success {
             break;
         }
         assert!(
@@ -1450,7 +1450,7 @@ async fn a_child_that_is_never_awaited_is_still_recorded() {
             .await
             .expect("read failed")
             .expect("the child has no row");
-        if row.status == WorkflowStatus::Success {
+        if row.status == WorkflowState::Success {
             break;
         }
         assert!(
@@ -1748,7 +1748,7 @@ async fn a_replayed_parent_reads_the_recorded_outcome_rather_than_waiting_again(
             .await
             .expect("read failed")
             .expect("the row is missing");
-        if row.status == WorkflowStatus::Success {
+        if row.status == WorkflowState::Success {
             assert_eq!(row.output.as_deref(), Some("5"), "from the recorded await");
             break;
         }
@@ -1838,7 +1838,7 @@ async fn a_cancelled_child_is_an_awaited_cancellation_in_the_parent() {
         .expect("the row is missing");
     assert_eq!(
         row.status,
-        WorkflowStatus::Error,
+        WorkflowState::Error,
         "the parent failed; it was not itself cancelled"
     );
 
@@ -2106,7 +2106,7 @@ async fn a_parent_and_its_child_hit_an_inherited_deadline_independently() {
             .await
             .expect("read failed")
             .expect("the child has no row");
-        if row.status == WorkflowStatus::Cancelled {
+        if row.status == WorkflowState::Cancelled {
             break;
         }
         assert!(
@@ -2900,7 +2900,7 @@ async fn an_unexpected_step_winning_a_select_step_records_no_winner() {
         .await
         .expect("read failed")
         .expect("the workflow exists");
-    assert_eq!(row.status, WorkflowStatus::Error);
+    assert_eq!(row.status, WorkflowState::Error);
 
     dbos.shutdown().await;
 }
@@ -2967,7 +2967,7 @@ async fn a_child_start_whose_work_fails_records_the_failure() {
         .await
         .expect("read failed")
         .expect("the parent exists");
-    assert_eq!(row.status, WorkflowStatus::Error);
+    assert_eq!(row.status, WorkflowState::Error);
     let steps = reader
         .list_workflow_steps(&id, true, None, None, None)
         .await
@@ -3072,7 +3072,7 @@ async fn a_child_start_whose_commit_fails_leaves_the_parent_for_recovery() {
         .await
         .expect("read failed")
         .expect("the parent exists");
-    assert_eq!(row.status, WorkflowStatus::Pending);
+    assert_eq!(row.status, WorkflowState::Pending);
 
     dbos.shutdown().await;
 }
@@ -3163,7 +3163,7 @@ async fn a_retried_child_start_that_fails_after_its_commit_keeps_the_record() {
         .await
         .expect("read failed")
         .expect("the parent exists");
-    assert_eq!(row.status, WorkflowStatus::Pending);
+    assert_eq!(row.status, WorkflowState::Pending);
     let steps = reader
         .list_workflow_steps(&id, false, None, None, None)
         .await
@@ -3243,7 +3243,7 @@ async fn an_await_whose_poll_fails_records_the_failure() {
         .await
         .expect("read failed")
         .expect("the parent exists");
-    assert_eq!(row.status, WorkflowStatus::Error);
+    assert_eq!(row.status, WorkflowState::Error);
     let steps = reader
         .list_workflow_steps(&id, true, None, None, None)
         .await
@@ -3328,8 +3328,8 @@ async fn a_child_that_cannot_record_its_outcome_leaves_its_parent_for_recovery()
 
     let reader = reader(&db).await;
     for (workflow, status) in [
-        (&id, WorkflowStatus::Pending),
-        (&child_id, WorkflowStatus::Pending),
+        (&id, WorkflowState::Pending),
+        (&child_id, WorkflowState::Pending),
     ] {
         let row = reader
             .get_workflow(workflow)
@@ -3437,7 +3437,7 @@ async fn a_child_whose_own_read_fails_is_read_by_its_parent() {
         .await
         .expect("read failed")
         .expect("the parent exists");
-    assert_eq!(row.status, WorkflowStatus::Error);
+    assert_eq!(row.status, WorkflowState::Error);
 
     dbos.shutdown().await;
 }
@@ -3649,7 +3649,7 @@ async fn an_enqueue_by_name_writes_a_clients_row_and_is_refused_inside_a_step() 
 
     let reader = reader(&db).await;
     let own = reader.get_workflow("own-app").await.unwrap().unwrap();
-    assert_eq!(own.status, WorkflowStatus::Enqueued);
+    assert_eq!(own.status, WorkflowState::Enqueued);
     assert_eq!(own.name.as_deref(), Some("remote"));
     assert_eq!(own.app_name.as_deref(), Some("by-name-row-app"));
     assert_eq!(own.app_version, None, "no version unless one is named");

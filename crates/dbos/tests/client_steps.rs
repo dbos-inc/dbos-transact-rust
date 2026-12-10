@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use dbos::sysdb::SystemDatabase;
 use dbos::sysdb::postgres::{PostgresSystemDatabase, Settings};
-use dbos::sysdb::types::{StepRecord, WorkflowFilter, WorkflowRecord, WorkflowStatus};
+use dbos::sysdb::types::{StepRecord, WorkflowFilter, WorkflowState, WorkflowStatus};
 use dbos::{
     Change, Children, Client, ClientConfig, Config, CustomSerializer, DBOS, EngineOnly,
     EnqueueOptions, Error, Fork, ForkOptions, Payload, PayloadSlot, PortableWorkflowArgs,
@@ -487,9 +487,9 @@ async fn a_status_read_replays_the_record_the_first_run_read() {
     /// What `workflow_status` answered for the target and for no workflow, and what the target's
     /// handle did.
     type Seen = (
-        Option<WorkflowRecord>,
-        Option<WorkflowRecord>,
-        WorkflowRecord,
+        Option<WorkflowStatus>,
+        Option<WorkflowStatus>,
+        WorkflowStatus,
     );
 
     bounded(async {
@@ -521,7 +521,7 @@ async fn a_status_read_replays_the_record_the_first_run_read() {
             .await
             .unwrap();
         let (found, missing, by_handle) = &first;
-        assert_eq!(by_handle.status, WorkflowStatus::Enqueued);
+        assert_eq!(by_handle.status, WorkflowState::Enqueued);
         assert_eq!(by_handle.queue_name.as_deref(), Some(UNPOLLED));
         assert_eq!(by_handle.input, None, "the record carries the input");
         assert_eq!(found.as_ref(), Some(by_handle));
@@ -1684,7 +1684,7 @@ async fn a_workflow_that_returns_a_clients_database_error_fails_with_it() {
             let parent = format!("cs-returned-{call}");
             let first = failed(caller.run_with(call.to_owned(), run(&parent)).await);
             assert_eq!(first, "42P01", "{call}");
-            assert_eq!(status(parent).await, WorkflowStatus::Error, "{call}");
+            assert_eq!(status(parent).await, WorkflowState::Error, "{call}");
             firsts.push(first);
         }
         let executor = dbos.executor_id().unwrap();
@@ -1696,7 +1696,7 @@ async fn a_workflow_that_returns_a_clients_database_error_fails_with_it() {
             let parent = format!("cs-returned-{call}");
             let replayed = failed(replay(&dbos, &parent, 1).await);
             assert_eq!(replayed, first, "the replay called the client again");
-            assert_eq!(status(parent).await, WorkflowStatus::Error, "{call}");
+            assert_eq!(status(parent).await, WorkflowState::Error, "{call}");
         }
 
         client.close().await;
@@ -1759,7 +1759,7 @@ async fn a_control_error_from_a_client_call_is_not_recorded() {
                 .expect("the workflow is missing")
                 .status
         };
-        assert_eq!(status().await, WorkflowStatus::Pending);
+        assert_eq!(status().await, WorkflowState::Pending);
 
         let executor = dbos.executor_id().unwrap();
         let recovered = dbos.recover_workflows(&[executor.as_str()]).await.unwrap();
@@ -1776,7 +1776,7 @@ async fn a_control_error_from_a_client_call_is_not_recorded() {
         let steps = steps_of(&db, parent).await;
         assert_eq!(names(&steps), [(0, "DBOSClient.waitFirst")]);
         assert!(steps[0].error.is_none(), "the step recorded an error");
-        assert_eq!(status().await, WorkflowStatus::Success);
+        assert_eq!(status().await, WorkflowState::Success);
 
         client.close().await;
         dbos.shutdown().await;

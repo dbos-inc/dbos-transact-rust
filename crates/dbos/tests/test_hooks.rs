@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use dbos::__test_hooks::{fail_once, on, points};
 use dbos::sysdb::postgres::{PostgresSystemDatabase, Settings};
 use dbos::sysdb::types::{
-    NewWorkflow, Outcome, StepTiming, Timestamp, WorkflowIdReusePolicy, WorkflowStatus,
+    NewWorkflow, Outcome, StepTiming, Timestamp, WorkflowIdReusePolicy, WorkflowState,
 };
 use dbos::sysdb::{BackendError, BackendErrorKind, Error, PORTABLE_JSON, SystemDatabase};
 use dbos_test_support::{TestDatabase, owner_token, test_database};
@@ -81,7 +81,7 @@ async fn a_lost_init_acknowledgement_is_retried_by_the_same_creator() {
             .unwrap()
             .expect("the row is missing")
             .status,
-        WorkflowStatus::Pending
+        WorkflowState::Pending
     );
 }
 
@@ -138,7 +138,7 @@ async fn a_hook_runs_after_the_commit_and_sees_the_row() {
         db.pool().await,
         &Settings::default(),
     ));
-    let seen: Arc<Mutex<Option<WorkflowStatus>>> = Arc::new(Mutex::new(None));
+    let seen: Arc<Mutex<Option<WorkflowState>>> = Arc::new(Mutex::new(None));
     let id = unique("wf-sees-commit");
     let hook = on(points::INIT_WORKFLOW_COMMIT, &id, {
         let (reader, seen, id) = (Arc::clone(&reader), Arc::clone(&seen), id.clone());
@@ -157,7 +157,7 @@ async fn a_hook_runs_after_the_commit_and_sees_the_row() {
         .unwrap();
 
     assert_eq!(hook.fired(), 1);
-    assert_eq!(*seen.lock().unwrap(), Some(WorkflowStatus::Pending));
+    assert_eq!(*seen.lock().unwrap(), Some(WorkflowState::Pending));
 }
 
 /// **A hook is for its scope only, and goes when its guard does.**

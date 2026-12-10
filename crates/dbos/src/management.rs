@@ -174,7 +174,7 @@ use crate::instance::{DBOS, Executor};
 use crate::remote::Remote;
 use crate::sysdb::types::{
     AttributeUpdate, Fork as SysFork, ForkOptions as SysForkOptions, Rewind,
-    RewindOptions as SysRewindOptions, StepRecord, WorkflowDelay, WorkflowFilter, WorkflowRecord,
+    RewindOptions as SysRewindOptions, StepRecord, WorkflowDelay, WorkflowFilter, WorkflowStatus,
     duration_to_ms, step_names,
 };
 use crate::workflow::PendingStart;
@@ -827,10 +827,10 @@ pub fn merge_workflow_attributes<'a, E: DurableError + 'a>(
 ///
 /// ```no_run
 /// # async fn supervise() -> dbos::Result<()> {
-/// use dbos::sysdb::types::{WorkflowFilter, WorkflowStatus};
+/// use dbos::{WorkflowFilter, WorkflowState};
 ///
 /// let filter = WorkflowFilter {
-///     status: vec![WorkflowStatus::Pending],
+///     status: vec![WorkflowState::Pending],
 ///     limit: Some(100),
 ///     ..WorkflowFilter::default()
 /// };
@@ -841,7 +841,7 @@ pub fn merge_workflow_attributes<'a, E: DurableError + 'a>(
 /// ```
 pub fn list_workflows<'a, E: DurableError + 'a>(
     filter: &'a WorkflowFilter<'a>,
-) -> PendingStep<'a, Vec<WorkflowRecord>, E> {
+) -> PendingStep<'a, Vec<WorkflowStatus>, E> {
     pending_list_workflows(
         StepPlacement::ambient_db_connection("list_workflows"),
         filter,
@@ -1636,10 +1636,10 @@ impl DBOS {
     ///
     /// ```no_run
     /// # async fn f(dbos: &dbos::DBOS) -> dbos::Result<()> {
-    /// use dbos::sysdb::types::{WorkflowFilter, WorkflowStatus};
+    /// use dbos::{WorkflowFilter, WorkflowState};
     ///
     /// let stuck = dbos.list_workflows(&WorkflowFilter {
-    ///     status: vec![WorkflowStatus::Pending],
+    ///     status: vec![WorkflowState::Pending],
     ///     limit: Some(100),
     ///     load_input: false,
     ///     ..WorkflowFilter::default()
@@ -1649,7 +1649,7 @@ impl DBOS {
     pub fn list_workflows<'a>(
         &self,
         filter: &'a WorkflowFilter<'a>,
-    ) -> PendingStep<'a, Vec<WorkflowRecord>> {
+    ) -> PendingStep<'a, Vec<WorkflowStatus>> {
         pending_list_workflows(self.db_connection("list workflows"), filter)
     }
 
@@ -2168,11 +2168,11 @@ impl crate::Client {
     ///
     /// ```no_run
     /// # async fn f(client: &dbos::Client) -> dbos::Result<()> {
-    /// use dbos::sysdb::types::{WorkflowFilter, WorkflowStatus};
+    /// use dbos::{WorkflowFilter, WorkflowState};
     ///
     /// let stuck = client
     ///     .list_workflows(&WorkflowFilter {
-    ///         status: vec![WorkflowStatus::Pending],
+    ///         status: vec![WorkflowState::Pending],
     ///         ..WorkflowFilter::default()
     ///     })
     ///     .await?;
@@ -2181,7 +2181,7 @@ impl crate::Client {
     pub fn list_workflows<'a>(
         &self,
         filter: &'a WorkflowFilter<'a>,
-    ) -> PendingStep<'a, Vec<WorkflowRecord>> {
+    ) -> PendingStep<'a, Vec<WorkflowStatus>> {
         let transport = self.transport().clone();
         client_step(
             names::LIST_WORKFLOWS,
@@ -2514,7 +2514,7 @@ impl DbConnection {
         &self,
         filter: &WorkflowFilter<'_>,
         caller: Option<StepWriter<'_>>,
-    ) -> Result<Vec<WorkflowRecord>> {
+    ) -> Result<Vec<WorkflowStatus>> {
         self.sysdb()
             .list_workflows(filter, self.step_caller(caller))
             .await
@@ -2526,7 +2526,7 @@ impl DbConnection {
         &self,
         workflow_id: &str,
         caller: Option<StepWriter<'_>>,
-    ) -> Result<Option<WorkflowRecord>> {
+    ) -> Result<Option<WorkflowStatus>> {
         self.sysdb()
             .get_workflow_status(workflow_id, self.step_caller(caller))
             .await
@@ -2869,7 +2869,7 @@ fn pending_merge_workflow_attributes<'a, E: 'a>(
 fn pending_list_workflows<'a, E: 'a>(
     db_conn: Result<Arc<DbConnection>>,
     filter: &'a WorkflowFilter<'a>,
-) -> PendingStep<'a, Vec<WorkflowRecord>, E> {
+) -> PendingStep<'a, Vec<WorkflowStatus>, E> {
     PendingStep::placed(
         step_names::LIST_WORKFLOWS,
         place(db_conn, "list workflows"),

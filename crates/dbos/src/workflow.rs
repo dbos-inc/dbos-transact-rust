@@ -2652,7 +2652,7 @@ mod tests {
             },
             crate::sysdb::Error::WorkflowIdInUse {
                 workflow_id: "w".to_owned(),
-                status: crate::sysdb::types::WorkflowStatus::Success,
+                status: crate::sysdb::types::WorkflowState::Success,
                 name: Some("n".to_owned()),
             },
             crate::sysdb::Error::Backend(crate::sysdb::BackendError {
