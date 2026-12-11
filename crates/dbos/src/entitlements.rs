@@ -34,6 +34,12 @@ pub(crate) const AUTO_UPGRADE: Feature = Feature {
     description: "Auto-upgrading workflows",
 };
 
+/// Suspend mode, turned on by [`Config::suspend_mode`].
+pub(crate) const SUSPEND: Feature = Feature {
+    entitlement: "suspendWorkflows",
+    description: "Suspending workflows",
+};
+
 /// External storage, turned on by [`Config::external_stores`].
 pub(crate) const EXTERNAL_STORAGE: Feature = Feature {
     entitlement: "externalStorage",
@@ -62,6 +68,9 @@ pub(crate) fn enabled_features(config: &Config) -> Vec<Feature> {
     let mut features = Vec::new();
     if config.auto_upgrade {
         features.push(AUTO_UPGRADE);
+    }
+    if config.suspend_mode {
+        features.push(SUSPEND);
     }
     if !config.external_stores.is_empty() {
         features.push(EXTERNAL_STORAGE);
@@ -1326,6 +1335,16 @@ mod tests {
     }
 
     #[test]
+    fn the_suspend_mode_flag_turns_on_suspend_mode() {
+        let config = Config {
+            suspend_mode: true,
+            ..Config::new("app", "postgres://localhost/app")
+        };
+        assert_eq!(enabled_features(&config), [SUSPEND]);
+        assert_eq!(SUSPEND.entitlement, "suspendWorkflows");
+    }
+
+    #[test]
     fn external_stores_turn_on_external_storage() {
         use crate::external_storage::tests::stores;
 
@@ -1346,8 +1365,11 @@ mod tests {
         assert_eq!(EXTERNAL_STORAGE.entitlement, "externalStorage");
         assert_eq!(EXTERNAL_STORAGE.description, "Using external storage");
         // Every feature has its own entitlement.
-        let all = enabled_features(&config(true, stores(&["store"])));
-        assert_eq!(all, [AUTO_UPGRADE, EXTERNAL_STORAGE]);
+        let all = enabled_features(&Config {
+            suspend_mode: true,
+            ..config(true, stores(&["store"]))
+        });
+        assert_eq!(all, [AUTO_UPGRADE, SUSPEND, EXTERNAL_STORAGE]);
         let names: std::collections::HashSet<_> = all.iter().map(|f| f.entitlement).collect();
         assert_eq!(names.len(), all.len());
     }

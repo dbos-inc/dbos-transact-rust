@@ -3240,7 +3240,13 @@ impl PostgresSystemDatabase {
         conn: &mut sqlx::PgConnection,
         owner: WorkflowOwner<'_>,
     ) -> Result<DatabaseTime, Error> {
-        check_owner_in_table(conn, self.tables.workflow_status.as_str(), owner).await
+        check_owner_in_table(
+            conn,
+            self.tables.workflow_status.as_str(),
+            owner,
+            "FOR NO KEY UPDATE",
+        )
+        .await
     }
 
     /// The one statement behind every recorded step, against a caller's connection.
@@ -3559,10 +3565,9 @@ fn step_from_row(row: &sqlx::postgres::PgRow, workflow_id: &str) -> Result<StepR
 impl PostgresSystemDatabase {
     /// [`record_sleep`](SystemDatabase::record_sleep), for both kinds of caller.
     ///
-    /// The trait exposes only the sleep. The deadline a blocking read registers is the same
-    /// checkpoint — same step name, same recorded wake time, same replay — differing in the
-    /// `completed_at` it is stamped with, and [`SleepKind`] says why that is a distinction worth
-    /// making.
+    /// The deadline a blocking read registers is the same checkpoint — same step name, same
+    /// recorded wake time, same replay — differing in the `completed_at` it is stamped with, and
+    /// [`SleepKind`] says why that is a distinction worth making.
     async fn checkpoint_sleep(
         &self,
         workflow_id: &str,
@@ -6784,6 +6789,35 @@ impl SystemDatabase for PostgresSystemDatabase {
             duration,
             SleepKind::Durable(caller.codec),
             caller.owner_xid,
+        )
+        .await
+    }
+
+    async fn recorded_recv(
+        &self,
+        caller: StepCaller<'_>,
+    ) -> Result<Option<Option<EncodedValue>>, Error> {
+        match self
+            .check_step(caller.workflow_id, caller.step_id, step_names::RECV)
+            .await?
+        {
+            Some(step) => replayed_read(step, caller, step_names::RECV).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    async fn record_recv_deadline(
+        &self,
+        owner: WorkflowOwner<'_>,
+        timeout_step_id: i32,
+        timeout: Duration,
+    ) -> Result<WakeTime, Error> {
+        self.checkpoint_sleep(
+            owner.workflow_id,
+            timeout_step_id,
+            timeout,
+            SleepKind::Deadline,
+            owner.owner_xid,
         )
         .await
     }
@@ -10344,19 +10378,20 @@ impl PostgresSystemDatabase {
 }
 
 /// [`check_owner_on`](PostgresSystemDatabase::check_owner_on), against `workflow_table`: the quoted,
-/// schema-qualified `workflow_status` table.
+/// schema-qualified `workflow_status` table, whose row it locks with `lock`.
 pub(crate) async fn check_owner_in_table(
     conn: &mut sqlx::PgConnection,
     workflow_table: &str,
     owner: WorkflowOwner<'_>,
+    lock: &str,
 ) -> Result<DatabaseTime, Error> {
-    // The clock in the outer select, over the locking one: in a flat `SELECT … FOR NO KEY
-    // UPDATE` PostgreSQL evaluates the select list in the scan, below the lock, so the reading
+    // The clock in the outer select, over the locking one: in a flat locking `SELECT`
+    // PostgreSQL evaluates the select list in the scan, below the lock, so the reading
     // would predate any wait for the lock and fall behind the database's clock by that wait.
     let current: Option<(Option<String>, String, i64)> = sqlx::query_as(AssertSqlSafe(format!(
         "SELECT owner_xid, status, {CLOCK_MS_SQL} FROM ( \
                  SELECT owner_xid, status FROM {workflow_table} \
-                 WHERE workflow_uuid = $1 FOR NO KEY UPDATE \
+                 WHERE workflow_uuid = $1 {lock} \
              ) locked"
     )))
     .bind(owner.workflow_id)

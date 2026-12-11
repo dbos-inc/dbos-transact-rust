@@ -134,8 +134,8 @@ pub enum Error {
     /// This execution no longer owns its workflow, so it must stop and wait for the owner's
     /// outcome.
     ///
-    /// The workflow was handed to another execution (resumed or recovered) and the write that found
-    /// out rolled back. Every write a workflow makes from inside its execution checks first. A
+    /// The workflow was handed to another execution (resumed or recovered) or suspended, and the
+    /// write that found out rolled back. Every write a workflow makes from inside its execution checks first. A
     /// write refused because the workflow was cancelled is
     /// [`WorkflowCancelled`](Self::WorkflowCancelled) instead.
     WorkflowConflict {

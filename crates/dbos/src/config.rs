@@ -190,6 +190,19 @@ pub struct Config {
     /// `PENDING` workflows of older versions. Zero, the default, waits for nothing.
     pub auto_upgrade_grace_period: Duration,
 
+    /// Whether a workflow may suspend while it waits, with
+    /// [`recv_suspend`](crate::recv_suspend) and [`sleep_suspend`](crate::sleep_suspend). A
+    /// Transact Enterprise feature, which needs [`enterprise`](Self::enterprise).
+    ///
+    /// **Turning it off fails the workflows that use it.** With it off, a workflow that reaches one
+    /// of those calls gets [`Error::Config`](crate::Error::Config), on a replay too, even of a wait
+    /// that is over, and returning that ends it `ERROR`.
+    ///
+    /// Set it alike on every executor of an application. One executor of each application version
+    /// re-enqueues the application's suspended workflows, and while every one of those has this off,
+    /// they stay suspended.
+    pub suspend_mode: bool,
+
     /// Where [`store_external_object`](crate::store_external_object) keeps objects, each store
     /// with its own ID. None by default. A Transact Enterprise feature: launch fails without
     /// [`enterprise`](Self::enterprise).
@@ -225,6 +238,7 @@ impl std::fmt::Debug for Config {
             auto_upgrade,
             auto_upgrade_interval,
             auto_upgrade_grace_period,
+            suspend_mode,
             external_stores,
         } = self;
         f.debug_struct("Config")
@@ -263,6 +277,7 @@ impl std::fmt::Debug for Config {
             .field("auto_upgrade", auto_upgrade)
             .field("auto_upgrade_interval", auto_upgrade_interval)
             .field("auto_upgrade_grace_period", auto_upgrade_grace_period)
+            .field("suspend_mode", suspend_mode)
             .field("external_stores", external_stores)
             .finish()
     }
@@ -300,6 +315,7 @@ impl Config {
             auto_upgrade: false,
             auto_upgrade_interval: None,
             auto_upgrade_grace_period: Duration::ZERO,
+            suspend_mode: false,
             external_stores: crate::ExternalStores::default(),
         }
     }
