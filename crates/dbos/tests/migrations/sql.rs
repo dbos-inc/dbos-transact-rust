@@ -1126,6 +1126,275 @@ async fn migration_131_creates_the_external_objects_table() {
     let outcome = dbos::sysdb::migrations::runner::run(&pool, schema, true)
         .await
         .expect("migrating from 130 failed");
-    assert_eq!(outcome.applied, [131]);
+    assert_eq!(outcome.applied, [131, 132, 133, 134, 135, 136]);
     assert_external_objects(&pool, schema).await;
+}
+
+/// How long [`paused_transaction`] waits, in milliseconds: long enough that a stamp taken at its
+/// transaction's start and one taken by a later statement are told apart by more than rounding.
+const PAUSE_MS: i64 = 200;
+
+/// Begins a transaction, reads its start on the transaction clock, `now()`, in epoch milliseconds,
+/// and waits [`PAUSE_MS`] before handing it back.
+async fn paused_transaction(pool: &PgPool) -> (sqlx::Transaction<'static, sqlx::Postgres>, i64) {
+    let mut tx = pool.begin().await.unwrap();
+    let began: i64 = sqlx::query_scalar("SELECT (EXTRACT(epoch FROM now()) * 1000)::bigint")
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query("SELECT pg_sleep($1)")
+        .bind(PAUSE_MS as f64 / 1000.0)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    (tx, began)
+}
+
+/// Asserts that the `workflow_status` row `id` and its `workflow_input` row, written in `tx` after
+/// [`paused_transaction`]'s pause and omitting their stamps, were stamped when they were written:
+/// `created_at`, `updated_at` and `retention_timestamp` each at least [`PAUSE_MS`] past `began`,
+/// the transaction's `now()`. Commits `tx`.
+async fn assert_stamped_at_statement_time(
+    mut tx: sqlx::Transaction<'static, sqlx::Postgres>,
+    began: i64,
+    quoted: &str,
+    id: &str,
+) {
+    let (created_at, updated_at, retention): (i64, i64, i64) =
+        sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT s.created_at, s.updated_at, i.retention_timestamp \
+             FROM {quoted}.workflow_status s \
+             JOIN {quoted}.workflow_input i ON i.workflow_uuid = s.workflow_uuid \
+             WHERE s.workflow_uuid = $1"
+        )))
+        .bind(id)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap_or_else(|e| panic!("{id} was not written with its input: {e}"));
+    tx.commit().await.unwrap();
+    for (column, stamp) in [
+        ("created_at", created_at),
+        ("updated_at", updated_at),
+        ("retention_timestamp", retention),
+    ] {
+        // Less a few milliseconds, for the rounding of the two readings to whole milliseconds.
+        assert!(
+            stamp - began >= PAUSE_MS - 10,
+            "{id}: {column} is {}ms after its transaction began, not the time of the write",
+            stamp - began,
+        );
+    }
+}
+
+/// What migrations 132 to 136 leave behind, on either backend:
+///
+/// - 132 and 133: `workflow_status.created_at` and `updated_at`, and `workflow_input`'s
+///   `retention_timestamp`, default to `clock_timestamp()`, so a row that omits them is stamped
+///   when it is written rather than when its transaction began. `enqueue_workflow` stamps its rows
+///   through those defaults, and on PostgreSQL its `search_path` is pinned again.
+/// - 134 and 136: `archive_pending BOOLEAN` and `result_waiter_ids TEXT[]`, both nullable and
+///   defaulting to NULL.
+/// - 135: `idx_workflow_status_archive_pending`, valid, keyed on the application, the completion
+///   time and the workflow, and partial over rows with `archive_pending` true.
+///
+/// `tag` keeps the rows this writes apart from another call's on the same database.
+async fn assert_migrations_132_to_136(pool: &PgPool, schema: &str, backend: Backend, tag: &str) {
+    let quoted = dbos::sysdb::migrations::quote_identifier(schema);
+
+    // 132 and 133: the defaults read the statement's clock.
+    for (table, column) in [
+        ("workflow_status", "created_at"),
+        ("workflow_status", "updated_at"),
+        ("workflow_input", "retention_timestamp"),
+    ] {
+        let default: Option<String> = sqlx::query_scalar(
+            "SELECT column_default FROM information_schema.columns \
+             WHERE table_schema = $1 AND table_name = $2 AND column_name = $3",
+        )
+        .bind(schema)
+        .bind(table)
+        .bind(column)
+        .fetch_one(pool)
+        .await
+        .unwrap_or_else(|e| panic!("{table}.{column} is missing: {e}"));
+        let default = default.unwrap_or_default();
+        assert!(
+            default.contains("clock_timestamp()"),
+            "{table}.{column} defaults to {default}"
+        );
+    }
+
+    // An insert that omits the stamps gets the time of the write.
+    let direct = format!("{tag}-direct");
+    let (mut tx, began) = paused_transaction(pool).await;
+    for statement in [
+        format!(
+            "INSERT INTO {quoted}.workflow_status (workflow_uuid, status, name) \
+             VALUES ($1, 'PENDING', 'a-workflow')"
+        ),
+        format!("INSERT INTO {quoted}.workflow_input (workflow_uuid, inputs) VALUES ($1, 'in')"),
+    ] {
+        sqlx::query(sqlx::AssertSqlSafe(statement))
+            .bind(&direct)
+            .execute(&mut *tx)
+            .await
+            .expect("an insert omitting the stamps is accepted");
+    }
+    assert_stamped_at_statement_time(tx, began, &quoted, &direct).await;
+
+    // So does a workflow enqueue_workflow writes, which stamps through the same defaults.
+    let enqueued = format!("{tag}-enqueued");
+    let (mut tx, began) = paused_transaction(pool).await;
+    let id: String = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT {quoted}.enqueue_workflow($1::TEXT, $2::TEXT, ARRAY[]::JSON[], '{{}}'::JSON, \
+         NULL, NULL, $3::TEXT)"
+    )))
+    .bind("a-workflow")
+    .bind("a-queue")
+    .bind(&enqueued)
+    .fetch_one(&mut *tx)
+    .await
+    .expect("the enqueue should succeed");
+    assert_eq!(id, enqueued);
+    assert_stamped_at_statement_time(tx, began, &quoted, &enqueued).await;
+
+    // 132's search_path tail, on the backend that takes one. CockroachDB has the function
+    // without it.
+    let functions = function_names(pool, schema).await;
+    assert_eq!(
+        functions
+            .iter()
+            .filter(|f| *f == "enqueue_workflow")
+            .count(),
+        1,
+        "{functions:?}"
+    );
+    if backend == Backend::Postgres {
+        let settings: Option<Vec<String>> = sqlx::query_scalar(
+            "SELECT p.proconfig FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace \
+             WHERE n.nspname = $1 AND p.proname = 'enqueue_workflow'",
+        )
+        .bind(schema)
+        .fetch_one(pool)
+        .await
+        .expect("failed to read enqueue_workflow");
+        assert_eq!(
+            settings.as_deref(),
+            Some(&["search_path=pg_catalog, pg_temp".to_owned()][..]),
+        );
+    }
+
+    // 134 and 136: nullable, NULL by default, and of their types.
+    for (column, data_type) in [
+        ("archive_pending", "boolean"),
+        ("result_waiter_ids", "ARRAY"),
+    ] {
+        let (actual, nullable, default): (String, String, Option<String>) = sqlx::query_as(
+            "SELECT data_type, is_nullable, column_default FROM information_schema.columns \
+             WHERE table_schema = $1 AND table_name = 'workflow_status' AND column_name = $2",
+        )
+        .bind(schema)
+        .bind(column)
+        .fetch_one(pool)
+        .await
+        .unwrap_or_else(|e| panic!("{column} is missing: {e}"));
+        assert_eq!(actual, data_type, "{column}");
+        assert_eq!(nullable, "YES", "{column}");
+        assert!(
+            default
+                .as_deref()
+                .is_none_or(|default| default.eq_ignore_ascii_case("NULL")),
+            "{column} defaults to {default:?}"
+        );
+    }
+    let (pending, waiters): (Option<bool>, Option<Vec<String>>) =
+        sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "UPDATE {quoted}.workflow_status \
+             SET archive_pending = TRUE, result_waiter_ids = ARRAY['a', 'b'] \
+             WHERE workflow_uuid = $1 RETURNING archive_pending, result_waiter_ids"
+        )))
+        .bind(format!("{tag}-direct"))
+        .fetch_one(pool)
+        .await
+        .expect("the new columns take their types");
+    assert_eq!(pending, Some(true));
+    assert_eq!(
+        waiters.as_deref(),
+        Some(&["a".to_owned(), "b".to_owned()][..])
+    );
+
+    // 135: the archiver's index.
+    let definition =
+        valid_workflow_status_index(pool, schema, "idx_workflow_status_archive_pending").await;
+    let (keys, included) = index_columns(&definition);
+    assert_eq!(
+        keys,
+        ["application_name", "completed_at", "workflow_uuid"],
+        "{definition}"
+    );
+    assert!(included.is_empty(), "{definition}");
+    let (_, condition) = definition
+        .split_once(" WHERE ")
+        .unwrap_or_else(|| panic!("the index should be partial: {definition}"));
+    let condition = condition.to_ascii_lowercase();
+    assert!(
+        condition.contains("archive_pending") && condition.contains("true"),
+        "{definition}"
+    );
+    assert!(!condition.contains("not"), "{definition}");
+}
+
+/// Migrations 132 to 136 take effect on a new database, and on one migrated up from 131 with
+/// migration 113's `enqueue_workflow`, the timestamp defaults on the transaction's clock, and none
+/// of the new columns or the index.
+#[tokio::test]
+async fn migrations_132_to_136_stamp_at_statement_time_and_add_the_archive_and_waiter_columns() {
+    let db = raw_database().await;
+    let pool = db.pool().await;
+    let schema = dbos::sysdb::DEFAULT_SCHEMA;
+    dbos::sysdb::migrations::runner::run(&pool, schema, true)
+        .await
+        .expect("migration failed");
+    assert_migrations_132_to_136(&pool, schema, db.backend(), "new").await;
+
+    // Back to the schema 131 left. The statements run one at a time, as CockroachDB applies each
+    // schema change as its own job.
+    let quoted = dbos::sysdb::migrations::quote_identifier(schema);
+    let enqueue_113 = dbos::sysdb::migrations::render(
+        dbos::sysdb::migrations::source("113_enqueue_workflow_input_table.sql")
+            .expect("migration 113 is registered")
+            .sql,
+        dbos::sysdb::migrations::Placeholders {
+            schema: &quoted,
+            concurrently: "",
+        },
+    )
+    .expect("migration 113 renders");
+    for statement in [
+        enqueue_113,
+        format!(
+            "ALTER TABLE {quoted}.workflow_status \
+             ALTER COLUMN created_at SET DEFAULT (EXTRACT(epoch FROM now())::numeric * 1000)::bigint, \
+             ALTER COLUMN updated_at SET DEFAULT (EXTRACT(epoch FROM now())::numeric * 1000)::bigint"
+        ),
+        format!(
+            "ALTER TABLE {quoted}.workflow_input \
+             ALTER COLUMN retention_timestamp SET DEFAULT (EXTRACT(epoch FROM now()) * 1000.0)::bigint"
+        ),
+        format!("DROP INDEX {quoted}.idx_workflow_status_archive_pending"),
+        format!("ALTER TABLE {quoted}.workflow_status DROP COLUMN archive_pending"),
+        format!("ALTER TABLE {quoted}.workflow_status DROP COLUMN result_waiter_ids"),
+        format!("UPDATE {quoted}.dbos_migrations SET version = 131"),
+    ] {
+        sqlx::raw_sql(sqlx::AssertSqlSafe(statement.clone()))
+            .execute(&pool)
+            .await
+            .unwrap_or_else(|e| panic!("reverting to 131 failed: {e}\n---\n{statement}"));
+    }
+
+    let outcome = dbos::sysdb::migrations::runner::run(&pool, schema, true)
+        .await
+        .expect("migrating from 131 failed");
+    assert_eq!(outcome.applied, [132, 133, 134, 135, 136]);
+    assert_migrations_132_to_136(&pool, schema, db.backend(), "upgraded").await;
 }

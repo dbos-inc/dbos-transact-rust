@@ -116,7 +116,8 @@ async fn payloads_are_stored_verbatim() {
 }
 
 /// A start stamps `created_at` and `updated_at` from the database clock, in the same transaction
-/// as the input row, so all three carry the same instant.
+/// as the input row: both at the transaction's start, and the input, through its column default,
+/// when it is written, so never before them.
 ///
 /// The retention sweep depends on it: it spares a payload only while its workflow's `created_at`
 /// is no later than the payload's own stamp, so a `created_at` from a process clock running ahead
@@ -144,12 +145,12 @@ async fn a_start_stamps_its_row_and_input_from_the_database_clock() {
     .await
     .unwrap();
     assert_eq!(
-        created_at, input_stamp,
-        "created_at should be the input's instant"
+        updated_at, created_at,
+        "updated_at should be created_at's instant"
     );
-    assert_eq!(
-        updated_at, input_stamp,
-        "updated_at should be the input's instant"
+    assert!(
+        created_at <= input_stamp,
+        "the input is stamped at {input_stamp}, before its workflow's created_at {created_at}"
     );
 }
 
