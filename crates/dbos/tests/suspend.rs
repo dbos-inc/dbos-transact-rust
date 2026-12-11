@@ -629,6 +629,242 @@ async fn a_suspending_call_is_refused_on_replay_with_suspend_mode_off() {
     dbos.shutdown().await;
 }
 
+/// What the workflow recorded at `step_id`.
+async fn output_at(reader: &PostgresSystemDatabase, workflow_id: &str, step_id: i32) -> String {
+    reader
+        .list_workflow_steps(workflow_id, true, None, None, None)
+        .await
+        .expect("read failed")
+        .into_iter()
+        .find(|step| step.step_id == step_id)
+        .and_then(|step| step.output)
+        .unwrap_or_else(|| panic!("nothing recorded at step {step_id}"))
+}
+
+/// Waits for the workflow to record its step `step_id`, and returns what it recorded.
+async fn await_output_at(
+    reader: &PostgresSystemDatabase,
+    workflow_id: &str,
+    step_id: i32,
+) -> String {
+    dbos::__rt::timeout(DEADLINE, async {
+        loop {
+            let steps = reader
+                .list_workflow_steps(workflow_id, true, None, None, None)
+                .await
+                .expect("read failed");
+            if let Some(output) = steps
+                .into_iter()
+                .find(|step| step.step_id == step_id)
+                .and_then(|step| step.output)
+            {
+                return output;
+            }
+            dbos::__rt::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the step was never recorded")
+}
+
+/// The time a suspended workflow is due, on the database's clock.
+async fn due_at(db: &TestDatabase, workflow_id: &str) -> String {
+    let due: Option<i64> = sqlx::query_scalar(
+        "SELECT delay_until_epoch_ms FROM dbos.workflow_status WHERE workflow_uuid = $1",
+    )
+    .bind(workflow_id)
+    .fetch_one(&db.pool().await)
+    .await
+    .expect("read failed");
+    due.expect("no due time").to_string()
+}
+
+/// Registers "waits", which receives on [`TOPIC`] for an hour, with [`dbos::recv_suspend`] if
+/// `suspends` and with [`dbos::recv`] if not.
+fn register_receive(dbos: &DBOS, suspends: bool) -> WorkflowRef<(), Option<String>> {
+    dbos.register_workflow("waits", move |()| async move {
+        let found: Option<String> = if suspends {
+            dbos::recv_suspend(Some(TOPIC), HOUR).await?
+        } else {
+            dbos::recv(Some(TOPIC), HOUR).await?
+        };
+        Ok::<_, Error>(found)
+    })
+    .unwrap()
+}
+
+/// Registers "waits", which sleeps for `duration`, with [`dbos::sleep_suspend`] if `suspends` and
+/// with [`dbos::sleep`] if not.
+fn register_sleep(dbos: &DBOS, suspends: bool, duration: Duration) -> WorkflowRef<(), ()> {
+    dbos.register_workflow("waits", move |()| async move {
+        if suspends {
+            dbos::sleep_suspend(duration).await
+        } else {
+            dbos::sleep(duration).await
+        }
+    })
+    .unwrap()
+}
+
+/// The workflow "waits" with id `workflow_id`, started on `first`, which this process is not.
+async fn recovered<R>(
+    dbos: &DBOS,
+    first: &str,
+    workflow_id: &str,
+) -> dbos::WorkflowHandle<R, EngineOnly> {
+    dbos.recover_workflows(&[first])
+        .await
+        .expect("recovery failed");
+    dbos.retrieve_workflow(workflow_id)
+        .expect("retrieve failed")
+}
+
+/// A workflow suspended in [`dbos::recv_suspend`] and resumed by code that calls [`dbos::recv`]
+/// instead replays the same steps: it keeps the recorded deadline and takes the message.
+#[dbos_test_support::test]
+async fn a_suspended_receive_resumes_as_a_plain_receive() {
+    let db = test_database().await;
+    let config = suspending("suspend-to-plain-recv-app", &db);
+    let dbos = DBOS::new(config.clone());
+    let waits = register_receive(&dbos, true);
+    dbos.launch().await.expect("launch failed");
+    let options = StartOptions {
+        workflow_id: Some("switched"),
+        ..StartOptions::default()
+    };
+    waits.start_with((), options).await.expect("start failed");
+    let reader = reader(&db).await;
+    await_suspended(&reader, "switched").await;
+    let deadline = output_at(&reader, "switched", 1).await;
+    dbos.shutdown().await;
+
+    let dbos = DBOS::new(config);
+    register_receive(&dbos, false);
+    dbos.launch().await.expect("launch failed");
+    send(&dbos, "switched", "approved").await;
+    let handle = dbos
+        .retrieve_workflow::<Option<String>, EngineOnly>("switched")
+        .expect("retrieve failed");
+    let found = within(handle.result()).await.expect("the workflow failed");
+    assert_eq!(found, Some("approved".to_owned()));
+    assert_eq!(
+        steps(&reader, "switched").await,
+        [(0, "DBOS.recv".to_owned()), (1, "DBOS.sleep".to_owned())]
+    );
+    assert_eq!(output_at(&reader, "switched", 1).await, deadline);
+    dbos.shutdown().await;
+}
+
+/// A workflow waiting in [`dbos::recv`] and recovered by code that calls [`dbos::recv_suspend`]
+/// instead suspends until the deadline the first execution recorded, and takes the message.
+#[dbos_test_support::test]
+async fn a_plain_receive_resumes_as_a_suspended_receive() {
+    let db = test_database().await;
+    let config = suspending("plain-to-suspend-recv-app", &db);
+    let dbos = DBOS::new(Config {
+        executor_id: Some("first".to_owned()),
+        ..config.clone()
+    });
+    let waits = register_receive(&dbos, false);
+    dbos.launch().await.expect("launch failed");
+    let options = StartOptions {
+        workflow_id: Some("switched"),
+        ..StartOptions::default()
+    };
+    waits.start_with((), options).await.expect("start failed");
+    let reader = reader(&db).await;
+    let deadline = await_output_at(&reader, "switched", 1).await;
+    // Ends the execution mid-wait, leaving the workflow `PENDING` on "first".
+    dbos.shutdown().await;
+
+    let dbos = DBOS::new(config);
+    register_receive(&dbos, true);
+    dbos.launch().await.expect("launch failed");
+    let handle = recovered::<Option<String>>(&dbos, "first", "switched").await;
+    await_suspended(&reader, "switched").await;
+    assert_eq!(due_at(&db, "switched").await, deadline);
+    send(&dbos, "switched", "approved").await;
+    let found = within(handle.result()).await.expect("the workflow failed");
+    assert_eq!(found, Some("approved".to_owned()));
+    assert_eq!(
+        steps(&reader, "switched").await,
+        [(0, "DBOS.recv".to_owned()), (1, "DBOS.sleep".to_owned())]
+    );
+    assert_eq!(output_at(&reader, "switched", 1).await, deadline);
+    dbos.shutdown().await;
+}
+
+/// A workflow suspended in [`dbos::sleep_suspend`] and resumed by code that calls [`dbos::sleep`]
+/// instead wakes at the recorded time, not at the new code's hour.
+#[dbos_test_support::test]
+async fn a_suspended_sleep_resumes_as_a_plain_sleep() {
+    let db = test_database().await;
+    let config = suspending("suspend-to-plain-sleep-app", &db);
+    let dbos = DBOS::new(config.clone());
+    let waits = register_sleep(&dbos, true, Duration::from_secs(3));
+    dbos.launch().await.expect("launch failed");
+    let options = StartOptions {
+        workflow_id: Some("switched"),
+        ..StartOptions::default()
+    };
+    waits.start_with((), options).await.expect("start failed");
+    let reader = reader(&db).await;
+    await_suspended(&reader, "switched").await;
+    let wake = output_at(&reader, "switched", 0).await;
+    dbos.shutdown().await;
+
+    let dbos = DBOS::new(config);
+    register_sleep(&dbos, false, HOUR);
+    dbos.launch().await.expect("launch failed");
+    let handle = dbos
+        .retrieve_workflow::<(), EngineOnly>("switched")
+        .expect("retrieve failed");
+    within(handle.result()).await.expect("the workflow failed");
+    assert_eq!(
+        steps(&reader, "switched").await,
+        [(0, "DBOS.sleep".to_owned())]
+    );
+    assert_eq!(output_at(&reader, "switched", 0).await, wake);
+    dbos.shutdown().await;
+}
+
+/// A workflow sleeping in [`dbos::sleep`] and recovered by code that calls [`dbos::sleep_suspend`]
+/// instead suspends until the wake time the first execution recorded, not the new code's hour.
+#[dbos_test_support::test]
+async fn a_plain_sleep_resumes_as_a_suspended_sleep() {
+    let db = test_database().await;
+    let config = suspending("plain-to-suspend-sleep-app", &db);
+    let dbos = DBOS::new(Config {
+        executor_id: Some("first".to_owned()),
+        ..config.clone()
+    });
+    let waits = register_sleep(&dbos, false, Duration::from_secs(6));
+    dbos.launch().await.expect("launch failed");
+    let options = StartOptions {
+        workflow_id: Some("switched"),
+        ..StartOptions::default()
+    };
+    waits.start_with((), options).await.expect("start failed");
+    let reader = reader(&db).await;
+    let wake = await_output_at(&reader, "switched", 0).await;
+    // Ends the execution mid-sleep, leaving the workflow `PENDING` on "first".
+    dbos.shutdown().await;
+
+    let dbos = DBOS::new(config);
+    register_sleep(&dbos, true, HOUR);
+    dbos.launch().await.expect("launch failed");
+    let handle = recovered::<()>(&dbos, "first", "switched").await;
+    await_suspended(&reader, "switched").await;
+    assert_eq!(due_at(&db, "switched").await, wake);
+    within(handle.result()).await.expect("the workflow failed");
+    assert_eq!(
+        steps(&reader, "switched").await,
+        [(0, "DBOS.sleep".to_owned())]
+    );
+    assert_eq!(output_at(&reader, "switched", 0).await, wake);
+    dbos.shutdown().await;
+}
+
 /// Cancelling a suspended workflow ends it.
 #[dbos_test_support::test]
 async fn a_suspended_workflow_can_be_cancelled() {
