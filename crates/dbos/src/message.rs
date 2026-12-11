@@ -438,7 +438,7 @@ where
 /// matching what every SDK records and what a replay looks up. So the deadline's id comes from the
 /// counter immediately behind the one the placement took.
 fn place_recv(operation: &'static str) -> Built<(Arc<crate::Executor>, i32)> {
-    let ctx = Ctx::of_body(operation)?;
+    let ctx = Ctx::require_workflow_body(operation)?;
     // The refusals above settled that this stands at a step boundary of its own workflow, served
     // by its own executor, so there is no second connection to disagree with and the placement
     // cannot fail. It takes the context those refusals read rather than reading it again.

@@ -395,7 +395,7 @@ impl Ctx {
 
     /// The context of the workflow body `operation` is called in, or the refusal: outside a
     /// workflow, or inside a step.
-    pub(crate) fn of_body(operation: &'static str) -> crate::Result<Ctx> {
+    pub(crate) fn require_workflow_body(operation: &'static str) -> crate::Result<Ctx> {
         let Some(ctx) = Self::current() else {
             return Err(crate::Error::NotInWorkflow {
                 operation: operation.into(),

@@ -162,7 +162,7 @@ where
     // Both refusals come before the step id is taken.
     let built = duration_to_ms("duration", duration)
         .map_err(|error| Error::refused_argument("sleep_suspend", error))
-        .and_then(|_| Ctx::of_body("sleep_suspend"))
+        .and_then(|_| Ctx::require_workflow_body("sleep_suspend"))
         .map(|ctx| ((), StepPlacement::at(ctx)));
     PendingSuspend::from_step(PendingStep::placed(
         step_names::SLEEP,
