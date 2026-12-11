@@ -100,7 +100,7 @@ use super::types::{
     StreamRecord, Timestamp, UpdatedQueue, UpsertedQueue, VersionInfo, WakeTime, WorkflowDelay,
     WorkflowFilter, WorkflowIdReusePolicy, WorkflowOwner, WorkflowState, WorkflowStatus, WrittenBy,
     decode_step_value, duration_from_ms, duration_from_secs, duration_to_ms, encode_step_error,
-    encode_step_value, is_valid_application_name,
+    encode_step_value, is_valid_application_name, validate_attributes,
 };
 use super::{
     BackendError, BackendErrorKind, DEFAULT_SCHEMA, Error, INTERNAL_QUEUE, NULL_TOPIC,
@@ -5090,6 +5090,9 @@ impl SystemDatabase for PostgresSystemDatabase {
         filter: &WorkflowFilter<'_>,
         caller: Option<StepCaller<'_>>,
     ) -> Result<Vec<WorkflowStatus>, Error> {
+        // A filter the column could never contain is a caller's mistake, and one holding a NUL is
+        // a statement the database refuses on every attempt.
+        validate_attributes(filter.attributes)?;
         let workflow_table = &self.tables.workflow_status;
         // `status` is the one filter whose values are not already strings.
         let statuses: &[WorkflowState] = if filter.queues_only && filter.status.is_empty() {

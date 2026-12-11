@@ -5591,11 +5591,12 @@ async fn a_duplicate_submission_does_not_steal_the_executor_stamp() {
     assert!(ids(&sys, &pending("executor-b", "v1")).await.is_empty());
 }
 
-/// Attributes must be a JSON object, on both the paths that can set them.
+/// Attributes must be a JSON object holding no NUL, on both the paths that can set them and in a
+/// filter.
 ///
 /// Since this layer takes the encoded form, the check has to be made rather than inherited from a
 /// type — and it is not cosmetic: `attributes @> …` is containment against an object, so a stored
-/// array or scalar would silently never match any filter.
+/// array or scalar would silently never match any filter, and the `JSONB` column refuses a NUL.
 #[tokio::test]
 async fn attributes_must_be_a_json_object() {
     let (sys, _db) = sysdb().await;
@@ -5607,7 +5608,13 @@ async fn attributes_must_be_a_json_object() {
     .await
     .unwrap();
 
-    for bad in [r#"[1,2,3]"#, "42", r#""a string""#, "not json at all"] {
+    for bad in [
+        r#"[1,2,3]"#,
+        "42",
+        r#""a string""#,
+        "not json at all",
+        r#"{"a": "b\u0000"}"#,
+    ] {
         // At creation.
         let wf = NewWorkflow {
             attributes: Some(bad),
@@ -5628,6 +5635,16 @@ async fn attributes_must_be_a_json_object() {
         {
             Err(Error::InvalidInput { field, .. }) => assert_eq!(field, "attributes"),
             other => panic!("expected {bad} to be rejected on update, got {other:?}"),
+        }
+
+        // And in a filter.
+        let filter = WorkflowFilter {
+            attributes: Some(bad),
+            ..WorkflowFilter::default()
+        };
+        match sys.list_workflows(&filter, None).await {
+            Err(Error::InvalidInput { field, .. }) => assert_eq!(field, "attributes"),
+            other => panic!("expected {bad} to be rejected in a filter, got {other:?}"),
         }
     }
 

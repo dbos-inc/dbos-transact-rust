@@ -1027,6 +1027,51 @@ impl<'a> NewWorkflow<'a> {
 mod tests {
     use super::*;
 
+    /// A NUL anywhere in attributes is refused before the database sees it: the `JSONB` column
+    /// can't store one, and would refuse the statement on every attempt.
+    #[test]
+    fn attributes_holding_a_nul_are_refused() {
+        let refused = |result: Result<(), Error>| {
+            matches!(
+                result,
+                Err(Error::InvalidInput { field, detail })
+                    if field == "attributes" && detail == "must not contain a NUL character"
+            )
+        };
+        for json in [
+            r#"{"a\u0000b": 1}"#,
+            r#"{"a": "b\u0000"}"#,
+            r#"{"a": ["b", {"c\u0000": 1}]}"#,
+            r#"{"a": {"b": ["\u0000"]}}"#,
+        ] {
+            assert!(refused(validate_attributes(Some(json))), "{json}");
+            assert!(
+                refused(AttributeUpdate::Replace(Some(json)).validate()),
+                "{json}"
+            );
+            assert!(
+                refused(
+                    AttributeUpdate::Merge {
+                        set: json,
+                        remove: &[]
+                    }
+                    .validate()
+                ),
+                "{json}"
+            );
+        }
+        assert!(refused(
+            AttributeUpdate::Merge {
+                set: "{}",
+                remove: &["a\0b"],
+            }
+            .validate()
+        ));
+
+        // An escaped backslash before `u0000` is text, not a NUL.
+        validate_attributes(Some(r#"{"a": "\\u0000"}"#)).unwrap();
+    }
+
     /// Every recorded step name, spelled out. A replay compares these exactly, so renaming one
     /// strands every workflow recorded under the old name; this test is where such a rename has to
     /// be made on purpose. The names Rust 0.5 recorded are among them, unchanged.
@@ -1663,7 +1708,8 @@ pub struct WorkflowFilter<'a> {
     /// Encoded JSON the workflow's attributes must contain.
     ///
     /// Containment, not equality: `{"tenant": "acme"}` matches a workflow with that key among
-    /// others. Served by the GIN index on the column.
+    /// others. Served by the GIN index on the column. Checked as the stored attributes are: a
+    /// JSON object, holding no NUL character.
     pub attributes: Option<&'a str>,
 
     /// Most rows to return.
@@ -1904,7 +1950,7 @@ pub struct StepTiming {
     pub completed_at: Timestamp,
 }
 
-/// Rejects attributes that are not a JSON *object*.
+/// Rejects attributes that are not a JSON *object*, or that hold a NUL character.
 ///
 /// The contract is an object, not arbitrary JSON, and it is shared with the other SDKs that read
 /// the column. Since this layer takes the encoded form, so a host across an FFI boundary can hand
@@ -1913,6 +1959,9 @@ pub struct StepTiming {
 ///
 /// It matters beyond tidiness: `attributes @> …` in [`WorkflowFilter`] is containment against an
 /// object, so a stored array or scalar would silently never match.
+///
+/// The column is `JSONB`, which can't store a NUL in a key or a string (`\u0000`). Refused here,
+/// before the statement, so that the database never sees a value it would refuse on every attempt.
 pub(crate) fn validate_attributes(attributes: Option<&str>) -> Result<(), Error> {
     if let Some(json) = attributes {
         parse_attributes(json)?;
@@ -1920,12 +1969,41 @@ pub(crate) fn validate_attributes(attributes: Option<&str>) -> Result<(), Error>
     Ok(())
 }
 
-/// The object `json` encodes, or why it isn't one.
+/// The object `json` encodes, or why it isn't one or can't be stored.
 fn parse_attributes(json: &str) -> Result<serde_json::Map<String, serde_json::Value>, Error> {
-    serde_json::from_str(json).map_err(|e| Error::InvalidInput {
+    let attributes: serde_json::Map<String, serde_json::Value> = serde_json::from_str(json)
+        .map_err(|e| Error::InvalidInput {
+            field: "attributes".into(),
+            detail: format!("must be a JSON object: {e}"),
+        })?;
+    if attributes
+        .iter()
+        .any(|(key, value)| key.contains('\0') || holds_nul(value))
+    {
+        return Err(nul_in_attributes());
+    }
+    Ok(attributes)
+}
+
+/// Whether a NUL is in any string or key of `value`. Recursion is bounded by the parser's own
+/// nesting limit.
+fn holds_nul(value: &serde_json::Value) -> bool {
+    use serde_json::Value;
+    match value {
+        Value::String(text) => text.contains('\0'),
+        Value::Array(items) => items.iter().any(holds_nul),
+        Value::Object(fields) => fields
+            .iter()
+            .any(|(key, value)| key.contains('\0') || holds_nul(value)),
+        Value::Null | Value::Bool(_) | Value::Number(_) => false,
+    }
+}
+
+fn nul_in_attributes() -> Error {
+    Error::InvalidInput {
         field: "attributes".into(),
-        detail: format!("must be a JSON object: {e}"),
-    })
+        detail: "must not contain a NUL character".into(),
+    }
 }
 
 /// What an attribute update does to each workflow's attributes. The attributes are an encoded
@@ -1948,13 +2026,16 @@ pub enum AttributeUpdate<'a> {
 }
 
 impl AttributeUpdate<'_> {
-    /// Rejects an update whose attributes are not a JSON object, as [`validate_attributes`] does,
-    /// and a merge that both sets and removes a key.
+    /// Rejects an update whose attributes [`validate_attributes`] would, a merge that removes a
+    /// key holding a NUL, and a merge that both sets and removes a key.
     pub(crate) fn validate(&self) -> Result<(), Error> {
         match *self {
             AttributeUpdate::Replace(attributes) => validate_attributes(attributes),
             AttributeUpdate::Merge { set, remove } => {
                 let set = parse_attributes(set)?;
+                if remove.iter().any(|key| key.contains('\0')) {
+                    return Err(nul_in_attributes());
+                }
                 let conflicting: Vec<&str> = remove
                     .iter()
                     .copied()
