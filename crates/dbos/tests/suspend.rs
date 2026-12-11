@@ -582,31 +582,40 @@ async fn a_body_that_swallows_its_suspension_leaves_nothing_running() {
 #[dbos_test_support::test]
 async fn a_suspending_call_is_refused_on_replay_with_suspend_mode_off() {
     let db = test_database().await;
+    // One workflow per call, so each refusal is the one its fork reaches.
     let register = |dbos: &DBOS| {
-        dbos.register_workflow("waits", |()| async {
-            let id = dbos::workflow_id().unwrap();
-            let message = SendMessage {
-                topic: Some(TOPIC),
-                ..SendMessage::new(&id, &"to myself")
-            };
-            dbos::send_with(message, SendOptions::default()).await?;
-            let found: Option<String> = dbos::recv_suspend(Some(TOPIC), HOUR).await?;
-            dbos::sleep_suspend(Duration::from_millis(50)).await?;
-            Ok::<_, Error>(found)
-        })
-        .unwrap()
+        let receives = dbos
+            .register_workflow("receives", |()| async {
+                let id = dbos::workflow_id().unwrap();
+                let message = SendMessage {
+                    topic: Some(TOPIC),
+                    ..SendMessage::new(&id, &"to myself")
+                };
+                dbos::send_with(message, SendOptions::default()).await?;
+                let found: Option<String> = dbos::recv_suspend(Some(TOPIC), HOUR).await?;
+                Ok::<_, Error>(found)
+            })
+            .unwrap();
+        let sleeps = dbos
+            .register_workflow("sleeps", |()| async {
+                dbos::sleep_suspend(Duration::from_millis(50)).await?;
+                Ok::<_, Error>(None::<String>)
+            })
+            .unwrap();
+        (receives, sleeps)
     };
-    // The steps are the send, the receive and its deadline, and the sleep.
     let on = suspending("suspend-turned-off-app", &db);
     let dbos = DBOS::new(on.clone());
-    let waits = register(&dbos);
+    let (receives, sleeps) = register(&dbos);
     dbos.launch().await.expect("launch failed");
-    let options = StartOptions {
-        workflow_id: Some("original"),
-        ..StartOptions::default()
-    };
-    let handle = waits.start_with((), options).await.expect("start failed");
-    within(handle.result()).await.expect("the workflow failed");
+    for (waits, id) in [(&receives, "receives"), (&sleeps, "sleeps")] {
+        let options = StartOptions {
+            workflow_id: Some(id),
+            ..StartOptions::default()
+        };
+        let handle = waits.start_with((), options).await.expect("start failed");
+        within(handle.result()).await.expect("the workflow failed");
+    }
     dbos.shutdown().await;
 
     let dbos = DBOS::new(Config {
@@ -615,16 +624,26 @@ async fn a_suspending_call_is_refused_on_replay_with_suspend_mode_off() {
     });
     register(&dbos);
     dbos.launch().await.expect("launch failed");
-    // Replaying everything, then from the receive, then from the sleep.
-    for start_step in [4, 1, 3] {
+    // The receive's steps are the send, the receive and its deadline: forked past all of them and
+    // from the receive. The sleep's one step: forked past it and from it.
+    for (id, start_step, call) in [
+        ("receives", 3, "recv_suspend"),
+        ("receives", 1, "recv_suspend"),
+        ("sleeps", 1, "sleep_suspend"),
+        ("sleeps", 0, "sleep_suspend"),
+    ] {
         let refused = dbos
-            .fork::<Option<String>, EngineOnly>("original", start_step)
+            .fork::<Option<String>, EngineOnly>(id, start_step)
             .await
             .expect("fork failed");
         let refused = within(refused.result())
             .await
             .expect_err("it was not refused");
-        assert!(refused.to_string().contains("suspend_mode"), "{refused}");
+        let said = refused.to_string();
+        assert!(
+            said.contains(call) && said.contains("suspend_mode"),
+            "{id} from {start_step}: {said}"
+        );
     }
     dbos.shutdown().await;
 }
