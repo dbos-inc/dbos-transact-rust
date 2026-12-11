@@ -1174,8 +1174,7 @@ pub trait SystemDatabase: Send + Sync {
     /// The deadline [`get_event`](Self::get_event) registers is the same checkpoint with the
     /// opposite stamping, since a read that answers in milliseconds under a minute's timeout has
     /// not taken a minute. That is the implementation's business rather than a flag on this method,
-    /// because no caller of *this* method wants it — a caller registering a deadline is calling the
-    /// blocking read, not recording a sleep by hand.
+    /// because no caller of *this* method wants it.
     ///
     /// A `duration` whose wake time cannot be stored as epoch milliseconds in an `i64` is
     /// [`Error::InvalidInput`] — but only once the record has been looked for, and the refusal is
@@ -1186,6 +1185,29 @@ pub trait SystemDatabase: Send + Sync {
         &self,
         caller: StepCaller<'_>,
         duration: Duration,
+    ) -> Result<WakeTime, Error>;
+
+    /// A [`recv`](Self::recv)'s replay, if it is recorded at `caller`'s step: `Some` with the
+    /// message it took, or `None` for its timeout. A recorded failure is the error. For a receive
+    /// that suspends its workflow, which must not suspend where the receive is over.
+    ///
+    /// A replay gate, as [`check_step`](Self::check_step) is, with its checks.
+    async fn recorded_recv(
+        &self,
+        caller: StepCaller<'_>,
+    ) -> Result<Option<Option<EncodedValue>>, Error>;
+
+    /// Checkpoints the deadline of a [`recv`](Self::recv) ahead of it, returning the instant it
+    /// passes: what `recv` itself records at `timeout_step_id`, and reads back there if this came
+    /// first. For a receive that suspends its workflow, which needs the deadline before it would
+    /// wait.
+    ///
+    /// Not for a zero timeout, whose `recv` records no deadline.
+    async fn record_recv_deadline(
+        &self,
+        owner: types::WorkflowOwner<'_>,
+        timeout_step_id: i32,
+        timeout: Duration,
     ) -> Result<WakeTime, Error>;
 
     /// Publishes a key/value on a workflow, for another workflow to read.

@@ -25,6 +25,7 @@ use crate::sysdb::SystemDatabase;
 use crate::sysdb::migrations::{Dialect, quote_identifier};
 use crate::sysdb::postgres::PostgresSystemDatabase;
 use crate::sysdb::retry::RetryPolicy;
+use crate::sysdb::types::{Timestamp, WorkflowOwner};
 use crate::{Error, QualifiedWorkflowName, Result};
 
 /// The enterprise crate's name, for the launch error.
@@ -156,6 +157,74 @@ pub trait EnterpriseProvider: Send + Sync + 'static {
             "this {ENTERPRISE_CRATE} crate has no auto upgrade"
         )))
     }
+
+    /// Builds suspend mode's database operations. Called during launch, after the system database
+    /// is migrated, when [`Config::suspend_mode`] is on. An error fails the launch. The default has
+    /// none.
+    fn suspend(&self, engine: EnterpriseEngine) -> Result<Box<dyn SuspendBackend>> {
+        let _ = engine;
+        Err(Error::Config(format!(
+            "this {ENTERPRISE_CRATE} crate has no suspend mode"
+        )))
+    }
+}
+
+/// Suspend mode's database operations.
+///
+/// Every time here is on the database's clock: the `wake_at` a suspend is given, and the one a
+/// re-enqueue compares it with.
+///
+/// **Suspending** a `PENDING` workflow's row sets:
+///
+/// - `status` to `SUSPENDED`;
+/// - `suspend_key` to the awaited topic, or NULL for a sleep. A send wakes the workflow by it;
+/// - `delay_until_epoch_ms` to `wake_at`. A send that wakes the workflow sets it to 0;
+/// - `owner_xid` to NULL, so nothing the ending execution still writes can land;
+/// - `updated_at` to now.
+///
+/// A suspend by an execution that no longer owns the workflow is refused as any of its writes is,
+/// with [`WorkflowConflict`](crate::sysdb::Error::WorkflowConflict) or
+/// [`WorkflowCancelled`](crate::sysdb::Error::WorkflowCancelled).
+///
+/// **Re-enqueueing** a workflow that is due, `SUSPENDED` with a `delay_until_epoch_ms` that has
+/// passed, sets:
+///
+/// - `status` to `ENQUEUED`;
+/// - `queue_name` to [`INTERNAL_QUEUE`](crate::sysdb::INTERNAL_QUEUE) if it is NULL;
+/// - `suspend_key`, `delay_until_epoch_ms`, `owner_xid` and `started_at_epoch_ms` to NULL;
+/// - `recovery_attempts` to 0;
+/// - `updated_at` to now.
+///
+/// Each method retries a lost connection or a conflict itself. A retry of a suspend whose commit
+/// was not acknowledged finds the owner already cleared, and answers `WorkflowConflict`, which ends
+/// the execution as a suspend does.
+#[async_trait::async_trait]
+pub trait SuspendBackend: Send + Sync + 'static {
+    /// Suspends a workflow until a message on `topic` arrives or `wake_at` passes, returning
+    /// whether it did: not where a message on the topic is already waiting. `topic` is as it is
+    /// stored, so [`NULL_TOPIC`](crate::sysdb::NULL_TOPIC) for the default one.
+    ///
+    /// No message may be missed: one sent during the call either is found here or makes the
+    /// suspended workflow due.
+    async fn suspend_recv(
+        &self,
+        owner: WorkflowOwner<'_>,
+        topic: &str,
+        wake_at: Timestamp,
+    ) -> std::result::Result<bool, crate::sysdb::Error>;
+
+    /// Suspends a workflow until `wake_at` passes.
+    async fn suspend_sleep(
+        &self,
+        owner: WorkflowOwner<'_>,
+        wake_at: Timestamp,
+    ) -> std::result::Result<(), crate::sysdb::Error>;
+
+    /// Re-enqueues the suspended workflows that are due, of this application or of none, returning
+    /// how many. Run once a pass by the background jobs, so it must not wait for a row another
+    /// transaction has locked: that would hold the other jobs up too.
+    async fn transition_suspended_workflows(&self)
+    -> std::result::Result<u64, crate::sysdb::Error>;
 }
 
 /// One auto-upgrade pass, which the executor runs once per interval.
@@ -573,11 +642,38 @@ impl PostgresAccess {
     pub async fn check_owner(
         &self,
         conn: &mut sqlx::PgConnection,
-        owner: crate::sysdb::types::WorkflowOwner<'_>,
+        owner: WorkflowOwner<'_>,
     ) -> std::result::Result<(), crate::sysdb::Error> {
-        crate::sysdb::postgres::check_owner_in_table(conn, &self.table("workflow_status"), owner)
-            .await
-            .map(drop)
+        crate::sysdb::postgres::check_owner_in_table(
+            conn,
+            &self.table("workflow_status"),
+            owner,
+            "FOR NO KEY UPDATE",
+        )
+        .await
+        .map(drop)
+    }
+
+    /// Refuses the writes of `conn`'s transaction unless `owner` still owns its workflow, as the
+    /// trait's own writes do, and locks the workflow's row `FOR UPDATE` until the transaction ends.
+    ///
+    /// The stronger lock is what tells a suspend which messages it can see: a message's insert locks
+    /// its destination's row, through its foreign key, so every send to the workflow either committed
+    /// before this returns or waits for the transaction to end. On CockroachDB one of the two may be
+    /// aborted with a conflict instead.
+    pub async fn lock_owner(
+        &self,
+        conn: &mut sqlx::PgConnection,
+        owner: WorkflowOwner<'_>,
+    ) -> std::result::Result<(), crate::sysdb::Error> {
+        crate::sysdb::postgres::check_owner_in_table(
+            conn,
+            &self.table("workflow_status"),
+            owner,
+            "FOR UPDATE",
+        )
+        .await
+        .map(drop)
     }
 
     /// Runs `work` until it succeeds or fails for a reason that will not pass, under the system

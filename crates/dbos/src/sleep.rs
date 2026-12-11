@@ -4,8 +4,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::checkpoint::{PendingStep, StepPlacement, StepWriter};
+use crate::context::Ctx;
 use crate::error::{DurableError, Error};
-use crate::sysdb::types::{StepCaller, duration_to_ms, step_names};
+use crate::suspend::{LONGEST_SLEEP_IN_MEMORY, PendingSuspend, Wait, suspend, suspend_mode_off};
+use crate::sysdb::types::{StepCaller, WakeTime, duration_to_ms, step_names};
 
 /// Waits for `duration`, resuming at the **original** wake time after a crash.
 ///
@@ -94,19 +96,12 @@ where
                 return Ok(());
             };
 
-            let wake = executor
-                .sysdb()
-                .record_sleep(
-                    StepCaller {
-                        workflow_id,
-                        step_id,
-                        codec: executor.serializer(),
-                        owner_xid,
-                    },
-                    duration,
-                )
-                .await
-                .map_err(|error| Error::refused_argument("sleep", error))?;
+            let writer = StepWriter {
+                workflow_id,
+                step_id,
+                owner_xid,
+            };
+            let wake = record_wake(&executor, writer, duration, "sleep").await?;
 
             // From the recorded wake time, not from now: on a replay `record_sleep` gives back the
             // instant the first run chose, and the remaining wait is whatever is left of it. A
@@ -125,6 +120,96 @@ where
             Ok(())
         },
     )
+}
+
+/// [`sleep`], suspending the workflow while it sleeps: nothing of it stays in memory and it holds no
+/// queue slot. For a sleep that may be long.
+///
+/// Needs [`Config::suspend_mode`](crate::Config::suspend_mode), a Transact Enterprise feature, and
+/// is [`Error::Config`] without it, on a replay too. Only for workflow bodies:
+/// [`Error::NotInWorkflow`] elsewhere, and [`Error::InsideStep`] inside a step.
+/// A duration too long to record is [`Error::InvalidArgument`], as it is for [`sleep`].
+///
+/// This returns [`Error::WorkflowSuspended`], which the workflow must return with `?`. Once the sleep
+/// is over the workflow is re-enqueued, usually within a second, and an execution replays it up to
+/// this call, which then returns at once. A sleep with a second or less left is waited out in memory
+/// instead.
+///
+/// It takes the step id [`sleep`] does and records the same step, so one may replace the other in a
+/// workflow's code while executions of it are in flight.
+///
+/// **Await it on its own**, for the reason [`PendingSuspend`] gives.
+///
+/// ```no_run
+/// # use std::time::Duration;
+/// # async fn remind() -> dbos::Result<()> { Ok(()) }
+/// async fn reminder(_: ()) -> dbos::Result<()> {
+///     dbos::sleep_suspend(Duration::from_secs(24 * 60 * 60)).await?;
+///     dbos::step("remind", remind).await
+/// }
+/// ```
+pub fn sleep_suspend<E>(duration: Duration) -> PendingSuspend<'static, (), E>
+where
+    E: DurableError + 'static,
+{
+    // Both refusals come before the step id is taken.
+    let built = duration_to_ms("duration", duration)
+        .map_err(|error| Error::refused_argument("sleep_suspend", error))
+        .and_then(|_| Ctx::require_workflow_body("sleep_suspend"))
+        .map(|ctx| ((), StepPlacement::at(ctx)));
+    PendingSuspend::from_step(PendingStep::placed(
+        step_names::SLEEP,
+        built,
+        move |(), placement| async move {
+            let StepPlacement::Recorded { ctx, step_id } = &placement else {
+                unreachable!("sleep_suspend is refused outside a workflow and inside a step")
+            };
+            let executor = ctx.executor();
+            // Refused after the id is taken, so a workflow's steps keep their ids either way.
+            let Some(backend) = executor.suspend_backend() else {
+                return Err(suspend_mode_off("sleep_suspend"));
+            };
+            let writer = StepWriter {
+                workflow_id: ctx.workflow_id(),
+                step_id: *step_id,
+                owner_xid: ctx.owner_xid(),
+            };
+            let wake = record_wake(executor, writer, duration, "sleep_suspend").await?;
+            let left = wake.arrives().saturating_duration_since(crate::rt::now());
+            if left > LONGEST_SLEEP_IN_MEMORY {
+                let wait = Wait::Sleep { until: wake.at };
+                if let Some(suspended) = suspend(ctx, backend.as_ref(), wait).await? {
+                    return Err(suspended);
+                }
+            }
+            crate::rt::sleep_until(wake.arrives()).await;
+            Ok(())
+        },
+    ))
+}
+
+/// Records the wake time of the sleep `operation` at `writer`'s step, `duration` from now on the
+/// database's clock, or reads back the one recorded there. A wake time too far out to store is
+/// [`Error::InvalidArgument`], recorded as the step's error.
+async fn record_wake<E>(
+    executor: &crate::Executor,
+    writer: StepWriter<'_>,
+    duration: Duration,
+    operation: &'static str,
+) -> crate::Result<WakeTime, E> {
+    executor
+        .sysdb()
+        .record_sleep(
+            StepCaller {
+                workflow_id: writer.workflow_id,
+                step_id: writer.step_id,
+                codec: executor.serializer(),
+                owner_xid: writer.owner_xid,
+            },
+            duration,
+        )
+        .await
+        .map_err(|error| Error::refused_argument(operation, error))
 }
 
 #[cfg(test)]
