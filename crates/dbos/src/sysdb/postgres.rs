@@ -3863,9 +3863,8 @@ impl PostgresSystemDatabase {
     /// has moved on to the first of another set is woken too: spuriously, as it replays its wait
     /// and suspends again. Any other waiter that has moved on keeps its delay.
     ///
-    /// One statement for the whole batch, so each waiter row is updated once, waking it if any of
-    /// its keys match, and the rows are taken in the order of the primary key's scan rather than
-    /// in the order the finished rows came back, which differs between two batch finishes.
+    /// One statement per finished workflow that lists waiters, since each is awaited under its own
+    /// key.
     ///
     /// The status and key are tested in `SET`, and `WHERE` matches on the id alone. At `READ
     /// COMMITTED`, a row whose version in the statement's snapshot fails `WHERE` is skipped and
@@ -3883,47 +3882,29 @@ impl PostgresSystemDatabase {
     /// itself both take the awaited row before the waiter's, so they cannot deadlock. Two finishes
     /// can, when one holds a row the other wakes: a cancel cascade holds a parent awaiting its
     /// child when it takes the child, while the child's own finish holds the child when it wakes
-    /// the parent. The deadlock is retried, as any is.
+    /// the parent. Two batch finishes that share waiters can too, since neither takes the waiters
+    /// in any set order. The deadlock is retried, as any is.
     async fn wake_result_waiters(
         &self,
         conn: &mut sqlx::PgConnection,
         finished: &[Finished],
     ) -> Result<(), Error> {
-        // Each waiter with the result key of each workflow that lists it: the pairs any one of
-        // which wakes it. Sorted and deduplicated, as the woken ids are.
-        let mut pairs: Vec<(&str, String)> = finished
-            .iter()
-            .flat_map(|f| {
-                let key = result_suspend_key(&f.workflow_id);
-                f.result_waiter_ids
-                    .iter()
-                    .map(move |waiter| (waiter.as_str(), key.clone()))
-            })
-            .collect();
-        if pairs.is_empty() {
-            return Ok(());
-        }
-        pairs.sort_unstable();
-        pairs.dedup();
-        let (pair_ids, pair_keys): (Vec<&str>, Vec<String>) = pairs.into_iter().unzip();
-        let mut waiters = pair_ids.clone();
-        waiters.dedup();
         let table = self.tables.workflow_status.as_str();
-        sqlx::query(AssertSqlSafe(format!(
+        let wake = format!(
             "UPDATE {table} \
              SET delay_until_epoch_ms = \
                  CASE WHEN status = 'SUSPENDED' \
-                       AND (suspend_key = '{WAIT_FIRST_SUSPEND_KEY}' \
-                            OR (workflow_uuid, suspend_key) IN \
-                               (SELECT id, key FROM unnest($2::text[], $3::text[]) AS w(id, key))) \
+                       AND (suspend_key = $2 OR suspend_key = '{WAIT_FIRST_SUSPEND_KEY}') \
                       THEN 0 ELSE delay_until_epoch_ms END \
              WHERE workflow_uuid = ANY($1::text[])"
-        )))
-        .bind(&waiters)
-        .bind(&pair_ids)
-        .bind(&pair_keys)
-        .execute(conn)
-        .await?;
+        );
+        for finished in finished.iter().filter(|f| !f.result_waiter_ids.is_empty()) {
+            sqlx::query(AssertSqlSafe(wake.as_str()))
+                .bind(&finished.result_waiter_ids)
+                .bind(result_suspend_key(&finished.workflow_id))
+                .execute(&mut *conn)
+                .await?;
+        }
         Ok(())
     }
 
