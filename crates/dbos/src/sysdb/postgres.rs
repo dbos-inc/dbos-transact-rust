@@ -2386,14 +2386,18 @@ const STREAM_OFFSET_ATTEMPTS: u32 = 16;
 /// The database's clock, in epoch milliseconds, as a SQL expression.
 ///
 /// **The stamps that record when a row was written or changed state come from here**, or from a
-/// column default that computes the same value: `created_at`, `updated_at`, `completed_at`, the
-/// claim's `started_at_epoch_ms`, and the payload rows' `retention_timestamp`. Stamps written by
-/// different executors are compared with each other. A rate limit stamps `started_at_epoch_ms` on
-/// the row it claims and the next dequeue measures its window back from now; if the two executors
-/// read their own clocks, a host running fast writes starts that a peer judges to be outside its
-/// window and both admit a full allowance. A retention sweep compares a workflow's `created_at`
-/// with its payloads' stamps the same way. One clock, so these comparisons mean the same thing
-/// everywhere.
+/// column default on the same database clock: `created_at`, `updated_at`, `completed_at`, the
+/// claim's `started_at_epoch_ms`, and the payload rows' `retention_timestamp`. The defaults of
+/// `workflow_status`'s `created_at` and `updated_at` and of `workflow_input`'s
+/// `retention_timestamp` read `clock_timestamp()`, the statement's time rather than the
+/// transaction's start, so a row one of them stamps in the same transaction as a stamp from here is
+/// stamped at or after it. The `retention_timestamp` defaults of `workflow_output` and
+/// `operation_outputs` read `now()`, the same instant as here. Stamps written by different
+/// executors are compared with each other. A rate limit stamps `started_at_epoch_ms` on the row it
+/// claims and the next dequeue measures its window back from now; if the two executors read their
+/// own clocks, a host running fast writes starts that a peer judges to be outside its window and
+/// both admit a full allowance. A retention sweep compares a workflow's `created_at` with its
+/// payloads' stamps the same way. One clock, so these comparisons mean the same thing everywhere.
 ///
 /// Workflow deadlines are on this clock too: a timeout becomes one at the insert or the claim, and
 /// the sweep and a run's own timeout compare against it. So are relative delays and debounce
@@ -4147,8 +4151,9 @@ impl PostgresSystemDatabase {
         let initial_attempts = i64::from(!queued);
         // Everything below is generated **outside** the retry, and that is the whole reason the
         // retry is a wrapper rather than a loop around the statement.
-        // `created_at` and `updated_at` come from the database clock, inside the statement, as
-        // the input row's `retention_timestamp` does through its column default. A retention sweep
+        // `created_at` and `updated_at` come from the database clock, inside the statement. The
+        // input row's `retention_timestamp` comes from its column default, which reads the same
+        // clock at the input's own statement, so it is at or after `created_at`. A retention sweep
         // run by any executor sharing this database relies on that: a payload stamped before its
         // workflow's `created_at` can be swept while the workflow is live, and a process clock
         // running ahead of the database's would do exactly that. A retry re-reads `now()`, which
