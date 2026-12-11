@@ -36,6 +36,11 @@ pub struct Config {
     pub database_url: String,
 
     /// Maximum pooled connections.
+    ///
+    /// At least 3, or 2 with [`use_listen_notify`](Self::use_listen_notify) off, and
+    /// [`launch`](crate::DBOS::launch) refuses fewer. An executor can keep two for itself, one
+    /// listening for notifications and one holding the background jobs' lock, and everything else
+    /// shares the rest. One connected to DBOS Conductor can keep more, which raises the minimum.
     pub max_connections: u32,
 
     /// Schema holding the DBOS tables.
@@ -81,6 +86,12 @@ pub struct Config {
     pub serializer: Serializer,
 
     /// Whether to use LISTEN/NOTIFY rather than polling.
+    ///
+    /// Set it alike in every executor sharing the database. One with it off doesn't announce the
+    /// events it sets, so a [`get_event`](crate::get_event) in one with it on can take up to a
+    /// minute to see them. Whether messages are announced, which slows [`recv`](crate::recv) the
+    /// same way when they aren't, is fixed by the setting of whichever process first migrates the
+    /// database.
     ///
     /// CockroachDB has no LISTEN/NOTIFY and forces polling whatever this says.
     pub use_listen_notify: bool,
@@ -338,11 +349,6 @@ impl Config {
         if self.schema.is_empty() {
             return Err(crate::Error::Config("`schema` cannot be empty".to_owned()));
         }
-        if self.max_connections == 0 {
-            return Err(crate::Error::Config(
-                "`max_connections` cannot be zero".to_owned(),
-            ));
-        }
         // Unlike `notification_coalesce`, where zero turns coalescing off and is a setting, a zero
         // poll interval is a busy loop against the database rather than a faster answer.
         if self.outcome_poll_interval == Some(Duration::ZERO) {
@@ -367,6 +373,20 @@ impl Config {
         self.serializer.validate()
     }
 
+    /// Checks that the pool has a connection to spare beside those an executor keeps: one for the
+    /// background jobs' lock, one for the notification listener, and `enterprise_kept`, the
+    /// registered enterprise crate's.
+    ///
+    /// Apart from [`validate`](Self::validate) because whether that crate keeps any depends on the
+    /// environment too.
+    pub(crate) fn validate_pool(&self, enterprise_kept: u32) -> crate::Result<()> {
+        validate_max_connections(
+            self.max_connections,
+            1 + enterprise_kept,
+            self.use_listen_notify,
+        )
+    }
+
     /// How often an adopting caller looks, resolved.
     pub(crate) fn outcome_poll_interval(&self) -> Duration {
         self.outcome_poll_interval
@@ -384,6 +404,34 @@ impl Config {
         self.auto_upgrade_interval
             .unwrap_or(DEFAULT_AUTO_UPGRADE_INTERVAL)
     }
+}
+
+/// Refuses a pool with no connection to spare once the engine has taken those it keeps: `kept`,
+/// and one more for the notification listener if `use_listen_notify` is on.
+///
+/// **A pool that small hangs rather than fails.** Whatever waits for a connection waits for one
+/// that is never given back, and a wait that times out reads as a connection failure, which is
+/// retried without limit.
+///
+/// The same for every database, though CockroachDB takes neither connection, so that a
+/// configuration that works on one works on the other.
+pub(crate) fn validate_max_connections(
+    max_connections: u32,
+    kept: u32,
+    use_listen_notify: bool,
+) -> crate::Result<()> {
+    let minimum = kept + u32::from(use_listen_notify) + 1;
+    if max_connections >= minimum {
+        return Ok(());
+    }
+    let reason = if minimum > 1 {
+        ": DBOS keeps connections open for itself, and needs one to spare"
+    } else {
+        ""
+    };
+    Err(crate::Error::Config(format!(
+        "`max_connections` is {max_connections}, and must be at least {minimum}{reason}"
+    )))
 }
 
 /// How often auto upgrade runs when nothing else is configured.
@@ -599,6 +647,51 @@ mod tests {
             accepted.validate().unwrap();
             assert_eq!(accepted.auto_upgrade_interval(), Duration::from_millis(1));
         }
+    }
+
+    /// Each pool one short of the minimum is refused, in an error that says what would do, and the
+    /// minimum is accepted.
+    #[test]
+    fn a_pool_too_small_to_run_an_executor_is_refused() {
+        let validate_with = |max_connections, use_listen_notify, enterprise_kept| {
+            Config {
+                max_connections,
+                use_listen_notify,
+                ..Config::new("app", "postgres://x")
+            }
+            .validate_pool(enterprise_kept)
+        };
+        let validate = |max_connections, use_listen_notify| {
+            validate_with(max_connections, use_listen_notify, 0)
+        };
+
+        let err = validate(2, true).unwrap_err();
+        assert!(matches!(err, crate::Error::Config(_)), "{err}");
+        assert!(
+            err.to_string()
+                .contains("`max_connections` is 2, and must be at least 3:"),
+            "{err}"
+        );
+        validate(3, true).unwrap();
+
+        let err = validate(1, false).unwrap_err();
+        assert!(matches!(err, crate::Error::Config(_)), "{err}");
+        assert!(
+            err.to_string()
+                .contains("`max_connections` is 1, and must be at least 2:"),
+            "{err}"
+        );
+        validate(2, false).unwrap();
+
+        validate(0, true).unwrap_err();
+        validate(0, false).unwrap_err();
+
+        let err = validate_with(3, true, 1).unwrap_err();
+        assert!(
+            err.to_string().contains("at least 4:"),
+            "the enterprise crate's connection is not counted: {err}"
+        );
+        validate_with(4, true, 1).unwrap();
     }
 
     #[test]
