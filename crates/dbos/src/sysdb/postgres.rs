@@ -2387,15 +2387,17 @@ const STREAM_OFFSET_ATTEMPTS: u32 = 16;
 ///
 /// **The stamps that record when a row was written or changed state come from here**, or from a
 /// column default on the same database clock: `created_at`, `updated_at`, `completed_at`, the
-/// claim's `started_at_epoch_ms`, and the payload rows' `retention_timestamp`. The column defaults
-/// read `clock_timestamp()`, the statement's time rather than the transaction's start, so a row
-/// stamped by its default in the same transaction as a stamp from here is stamped at or after it.
-/// Stamps written by different executors are compared with each other. A rate limit stamps
-/// `started_at_epoch_ms` on the row it claims and the next dequeue measures its window back from
-/// now; if the two executors read their own clocks, a host running fast writes starts that a peer
-/// judges to be outside its window and both admit a full allowance. A retention sweep compares a
-/// workflow's `created_at` with its payloads' stamps the same way. One clock, so these comparisons
-/// mean the same thing everywhere.
+/// claim's `started_at_epoch_ms`, and the payload rows' `retention_timestamp`. The defaults of
+/// `workflow_status`'s `created_at` and `updated_at` and of `workflow_input`'s
+/// `retention_timestamp` read `clock_timestamp()`, the statement's time rather than the
+/// transaction's start, so a row one of them stamps in the same transaction as a stamp from here is
+/// stamped at or after it. The `retention_timestamp` defaults of `workflow_output` and
+/// `operation_outputs` read `now()`, the same instant as here. Stamps written by different
+/// executors are compared with each other. A rate limit stamps `started_at_epoch_ms` on the row it
+/// claims and the next dequeue measures its window back from now; if the two executors read their
+/// own clocks, a host running fast writes starts that a peer judges to be outside its window and
+/// both admit a full allowance. A retention sweep compares a workflow's `created_at` with its
+/// payloads' stamps the same way. One clock, so these comparisons mean the same thing everywhere.
 ///
 /// Workflow deadlines are on this clock too: a timeout becomes one at the insert or the claim, and
 /// the sweep and a run's own timeout compare against it. So are relative delays and debounce
