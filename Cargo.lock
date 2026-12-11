@@ -666,6 +666,7 @@ dependencies = [
  "async-global-executor",
  "async-io",
  "async-trait",
+ "bytes",
  "croner",
  "dbos",
  "dbos-macros",

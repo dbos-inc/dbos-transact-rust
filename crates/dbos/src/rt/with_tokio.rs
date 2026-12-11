@@ -43,3 +43,15 @@ pub(super) async fn timeout_at<F: Future>(
 pub(super) fn now() -> Instant {
     tokio::time::Instant::now().into_std()
 }
+
+/// Runs `work` on tokio's blocking pool, a panic in it resuming in the caller.
+pub(super) async fn spawn_blocking<F, T>(runtime: &Handle, work: F) -> T
+where
+    F: FnOnce() -> T + Send + 'static,
+    T: Send + 'static,
+{
+    match runtime.spawn_blocking(work).await {
+        Ok(output) => output,
+        Err(error) => std::panic::resume_unwind(error.into_panic()),
+    }
+}

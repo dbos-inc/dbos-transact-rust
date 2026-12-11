@@ -444,6 +444,7 @@ sources![
         "130_set_send_message_search_path.sql",
         Applies::Postgres
     ),
+    (131, "131_create_external_objects.sql", Applies::Always),
 ];
 
 /// Asks whether the `notifications` primary key already exists, so migration 10 can skip its
@@ -759,9 +760,9 @@ mod tests {
 
     #[test]
     fn corpus_has_its_history_and_the_shared_series() {
-        // 86 files: 85 the runner applies, plus the migration-10 probe, which is bound
+        // 87 files: 86 the runner applies, plus the migration-10 probe, which is bound
         // separately so it cannot be applied by mistake.
-        assert_eq!(SOURCES.len(), 85);
+        assert_eq!(SOURCES.len(), 86);
 
         let mut versions: Vec<u32> = SOURCES.iter().map(|s| s.version).collect();
         versions.sort_unstable();
@@ -837,7 +838,7 @@ mod tests {
         }
         // Every file less migration 1's two, which open with a description rather than a
         // numbered header.
-        assert_eq!(checked, 84, "expected 84 files to carry a numbered header");
+        assert_eq!(checked, 85, "expected 85 files to carry a numbered header");
     }
 
     #[test]

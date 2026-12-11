@@ -1541,3 +1541,102 @@ async fn triggering_or_backfilling_a_schedule_in_a_workflow_body_is_refused_befo
     })
     .await;
 }
+
+/// A client connected through Conductor refuses external objects: a store and a load are each
+/// refused, naming the call, and no request reaches Conductor.
+#[tokio::test]
+async fn external_objects_are_refused_through_conductor() {
+    let (client, script) = connected().await;
+    let stored = client.store_external_object("wf-id", &"value").await;
+    assert_eq!(refused_as(stored), "store_external_object");
+    let object: dbos::ExternalObjectRef<String> = serde_json::from_value(serde_json::json!({
+        "version": 1, "store": "s", "key": "k", "size": 0, "sha256": "",
+        "serialization": "rust_serde", "encoding": "utf8",
+    }))
+    .unwrap();
+    assert_eq!(
+        refused_as(client.load_external_object(&object).await),
+        "load_external_object"
+    );
+    assert!(script.calls().is_empty(), "{:?}", script.calls());
+    bounded(client.close()).await;
+}
+
+/// In a workflow body, a store through Conductor is its `DBOSClient.storeExternalObject` step,
+/// which records the refusal, after its arguments are checked without a step; a load is refused
+/// without a step.
+#[tokio::test]
+async fn in_a_workflow_body_a_refused_external_object_store_is_its_step_s_error() {
+    bounded(async {
+        let db = test_database().await;
+        let (client, script) = connected().await;
+        let dbos = DBOS::new(config("conductor-external", &db));
+        let in_body = dbos
+            .register_workflow("cc-external", {
+                let client = client.clone();
+                move |()| {
+                    let client = client.clone();
+                    async move {
+                        let empty_owner = client.store_external_object("", &"v").await;
+                        let empty_store = client
+                            .store_external_object_with(
+                                "wf-id",
+                                &"v",
+                                dbos::ClientStoreExternalObjectOptions {
+                                    store_id: Some(String::new()),
+                                    ..Default::default()
+                                },
+                            )
+                            .await;
+                        for (refused, expected) in [
+                            (empty_owner, "a workflow ID must be a non-empty string"),
+                            (empty_store, "a store ID must be a non-empty string"),
+                        ] {
+                            assert!(
+                                matches!(&refused, Err(Error::InvalidArgument { detail, .. })
+                                    if detail.contains(expected)),
+                                "{refused:?}"
+                            );
+                        }
+                        let stored = refused_as(client.store_external_object("wf-id", &"v").await);
+                        let object: dbos::ExternalObjectRef<String> =
+                            serde_json::from_value(serde_json::json!({
+                                "version": 1, "store": "s", "key": "k", "size": 0, "sha256": "",
+                                "serialization": "rust_serde", "encoding": "utf8",
+                            }))
+                            .unwrap();
+                        let loaded = client.load_external_object(&object).await;
+                        assert!(
+                            matches!(loaded, Err(Error::InWorkflowBody { .. })),
+                            "{loaded:?}"
+                        );
+                        Ok::<_, Error>(stored)
+                    }
+                }
+            })
+            .unwrap();
+        dbos.launch().await.expect("launch failed");
+
+        let parent = "cc-external-1";
+        assert_eq!(
+            in_body.run_with((), run(parent)).await.unwrap(),
+            "store_external_object"
+        );
+        let steps = dbos.list_workflow_steps(parent).await.unwrap();
+        assert_eq!(
+            steps
+                .iter()
+                .map(|step| (step.step_id, step.step_name.as_str()))
+                .collect::<Vec<_>>(),
+            [(0, "DBOSClient.storeExternalObject")]
+        );
+        let recorded = steps[0]
+            .error
+            .as_deref()
+            .expect("the step recorded no error");
+        assert!(recorded.contains("store_external_object"), "{recorded}");
+        assert!(script.calls().is_empty(), "{:?}", script.calls());
+        dbos.shutdown().await;
+    })
+    .await;
+}
