@@ -34,6 +34,12 @@ pub(crate) const AUTO_UPGRADE: Feature = Feature {
     description: "Auto-upgrading workflows",
 };
 
+/// External storage, turned on by [`Config::external_stores`].
+pub(crate) const EXTERNAL_STORAGE: Feature = Feature {
+    entitlement: "externalStorage",
+    description: "Using external storage",
+};
+
 /// The entitlement route, beside the Conductor's websocket route.
 const ENTITLEMENTS_PATH: &str = "/v2/entitlements";
 /// How long the whole exchange may take, body included.
@@ -56,6 +62,9 @@ pub(crate) fn enabled_features(config: &Config) -> Vec<Feature> {
     let mut features = Vec::new();
     if config.auto_upgrade {
         features.push(AUTO_UPGRADE);
+    }
+    if !config.external_stores.is_empty() {
+        features.push(EXTERNAL_STORAGE);
     }
     features
 }
@@ -1314,6 +1323,33 @@ mod tests {
         assert_eq!(enabled_features(&config), [AUTO_UPGRADE]);
         assert_eq!(AUTO_UPGRADE.entitlement, "autoUpgrade");
         assert_eq!(AUTO_UPGRADE.description, "Auto-upgrading workflows");
+    }
+
+    #[test]
+    fn external_stores_turn_on_external_storage() {
+        use crate::external_storage::tests::stores;
+
+        let config = |auto_upgrade: bool, external_stores| Config {
+            auto_upgrade,
+            external_stores,
+            ..Config::new("app", "postgres://localhost/app")
+        };
+        assert_eq!(
+            enabled_features(&config(false, stores(&["store"]))),
+            [EXTERNAL_STORAGE]
+        );
+        // An empty list configures no store, so it needs no entitlement.
+        assert_eq!(
+            enabled_features(&config(false, stores(&[]))),
+            Vec::<Feature>::new()
+        );
+        assert_eq!(EXTERNAL_STORAGE.entitlement, "externalStorage");
+        assert_eq!(EXTERNAL_STORAGE.description, "Using external storage");
+        // Every feature has its own entitlement.
+        let all = enabled_features(&config(true, stores(&["store"])));
+        assert_eq!(all, [AUTO_UPGRADE, EXTERNAL_STORAGE]);
+        let names: std::collections::HashSet<_> = all.iter().map(|f| f.entitlement).collect();
+        assert_eq!(names.len(), all.len());
     }
 
     #[tokio::test]

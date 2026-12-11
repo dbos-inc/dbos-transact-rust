@@ -8,3 +8,12 @@ where
 {
     smol::spawn(task).detach();
 }
+
+/// Runs `work` on smol's blocking thread pool.
+pub(super) async fn spawn_blocking<F, T>(work: F) -> T
+where
+    F: FnOnce() -> T + Send + 'static,
+    T: Send + 'static,
+{
+    smol::unblock(work).await
+}

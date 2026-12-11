@@ -25,6 +25,8 @@ pub(crate) mod names {
     pub(crate) const GET_WORKFLOW: &str = "DBOSClient.getWorkflow";
     pub(crate) const SEND: &str = "DBOSClient.send";
     pub(crate) const SEND_BULK: &str = "DBOSClient.sendBulk";
+    pub(crate) const STORE_EXTERNAL_OBJECT: &str = "DBOSClient.storeExternalObject";
+    pub(crate) const LOAD_EXTERNAL_OBJECT: &str = "DBOSClient.loadExternalObject";
     pub(crate) const GET_EVENT: &str = "DBOSClient.getEvent";
     pub(crate) const CANCEL_WORKFLOW: &str = "DBOSClient.cancelWorkflow";
     pub(crate) const CANCEL_WORKFLOWS: &str = "DBOSClient.cancelWorkflows";

@@ -34,11 +34,13 @@
 //! an `Arc<DbConnection>`, and a handle from a client and a handle from a running application are
 //! the same thing rather than two types a caller has to tell apart.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use crate::checkpoint::StepWriter;
 use crate::config::Config;
-use crate::enterprise::PostgresAccess;
+use crate::enterprise::{Enterprise, PostgresAccess};
+use crate::external_storage::{ExternalStorage, ExternalStorageOptions, IsActiveWorkflow};
 use crate::serialization::Serializer;
 use crate::sysdb::types::StepCaller;
 use crate::sysdb::{SystemDatabase, postgres};
@@ -51,6 +53,8 @@ pub(crate) struct DbConnection {
     app_name: Option<String>,
     outcome_poll_interval: Duration,
     owner: Owner,
+    /// Stores and loads external objects, when external stores are configured.
+    external_storage: Option<Arc<dyn ExternalStorage>>,
 }
 
 /// Which of the two surfaces a connection was opened for.
@@ -72,6 +76,21 @@ pub(crate) enum Owner {
     Application,
     /// A [`Client`](crate::Client)'s, which runs nothing.
     Client,
+}
+
+/// Builds the external storage over `sysdb`, which is closed if the enterprise crate refuses.
+async fn build_external_storage(
+    sysdb: &postgres::PostgresSystemDatabase,
+    enterprise: &Enterprise,
+    options: ExternalStorageOptions,
+) -> Result<Arc<dyn ExternalStorage>> {
+    let built = enterprise
+        .provider()
+        .external_storage(PostgresAccess::of(sysdb), options);
+    if built.is_err() {
+        sysdb.close().await;
+    }
+    built
 }
 
 /// What [`DbConnection::for_application`] opens.
@@ -99,6 +118,8 @@ impl DbConnection {
         config: &Config,
         executor_id: &str,
         app_name: &str,
+        storage_enterprise: Option<Enterprise>,
+        is_active_workflow: IsActiveWorkflow,
     ) -> Result<ApplicationConnection> {
         let sysdb = postgres::PostgresSystemDatabase::connect(&postgres::Config {
             url: &config.database_url,
@@ -118,6 +139,17 @@ impl DbConnection {
         .await
         .map_err(Error::from_sysdb)?;
 
+        let external_storage = match storage_enterprise {
+            Some(enterprise) => {
+                let options = ExternalStorageOptions {
+                    stores: config.external_stores.shared(),
+                    is_active_workflow: Some(is_active_workflow),
+                };
+                Some(build_external_storage(&sysdb, &enterprise, options).await?)
+            }
+            None => None,
+        };
+
         Ok(ApplicationConnection {
             postgres: PostgresAccess::of(&sysdb),
             db_conn: Self {
@@ -126,6 +158,7 @@ impl DbConnection {
                 app_name: Some(app_name.to_owned()),
                 outcome_poll_interval: config.outcome_poll_interval(),
                 owner: Owner::Application,
+                external_storage,
             },
         })
     }
@@ -177,6 +210,17 @@ impl DbConnection {
         .await
         .map_err(Error::from_sysdb)?;
 
+        let external_storage = match &database.enterprise {
+            Some(enterprise) if !database.external_stores.is_empty() => {
+                let options = ExternalStorageOptions {
+                    stores: database.external_stores.shared(),
+                    is_active_workflow: None,
+                };
+                Some(build_external_storage(&sysdb, enterprise, options).await?)
+            }
+            _ => None,
+        };
+
         tracing::info!(
             app_name = config.app_name.as_deref().unwrap_or("<none>"),
             "DBOS client connected"
@@ -188,6 +232,7 @@ impl DbConnection {
             app_name: config.app_name.clone(),
             outcome_poll_interval: config.outcome_poll_interval(),
             owner: Owner::Client,
+            external_storage,
         })
     }
 
@@ -231,6 +276,11 @@ impl DbConnection {
     /// How often a caller waiting on a workflow it does not own asks whether it has finished.
     pub(crate) fn outcome_poll_interval(&self) -> Duration {
         self.outcome_poll_interval
+    }
+
+    /// The external storage, when external stores are configured.
+    pub(crate) fn external_storage(&self) -> Option<&Arc<dyn ExternalStorage>> {
+        self.external_storage.as_ref()
     }
 
     /// Which surface this connection was opened for. See [`Owner`].

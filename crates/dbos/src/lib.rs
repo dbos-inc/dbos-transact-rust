@@ -315,6 +315,8 @@ mod error;
 #[cfg(feature = "engine")]
 mod event;
 #[cfg(feature = "engine")]
+mod external_storage;
+#[cfg(feature = "engine")]
 mod handle;
 #[cfg(feature = "engine")]
 mod identity;
@@ -362,6 +364,12 @@ mod workflow;
 // because it *is* the brand — nobody writes `tokio::TOKIO`.
 #[cfg(feature = "engine")]
 pub use alert::Alert;
+/// The attribute an [`ExternalStore`] is implemented with.
+#[cfg(feature = "engine")]
+pub use async_trait::async_trait;
+/// What an [`ExternalStore`] reads and writes.
+#[cfg(feature = "engine")]
+pub use bytes::Bytes;
 #[cfg(feature = "engine")]
 pub use checkpoint::PendingStep;
 #[cfg(feature = "engine")]
@@ -380,6 +388,13 @@ pub use enterprise::Enterprise;
 pub use error::{DurableError, EngineOnly, Error, Result};
 #[cfg(feature = "engine")]
 pub use event::{SetEventOptions, get_event, set_event, set_event_with};
+#[cfg(feature = "engine")]
+pub use external_storage::{
+    ClientStoreExternalObjectOptions, ExternalBytes, ExternalObject, ExternalObjectRef,
+    ExternalStore, ExternalStores, IntoExternalBytes, LoadExternalObjectOptions, Loadable,
+    StoreExternalObjectOptions, load_external_object, load_external_object_with,
+    store_external_object, store_external_object_with,
+};
 #[cfg(feature = "engine")]
 pub use handle::WorkflowHandle;
 #[cfg(feature = "engine")]
@@ -590,8 +605,8 @@ pub use workflow::{
 #[doc(hidden)]
 pub mod __rt {
     pub use crate::rt::{
-        AbortHandle, Elapsed, JoinError, JoinHandle, fallback, sleep, sleep_until, spawn, timeout,
-        timeout_at,
+        AbortHandle, Elapsed, JoinError, JoinHandle, fallback, sleep, sleep_until, spawn,
+        spawn_blocking, timeout, timeout_at,
     };
 }
 
@@ -644,6 +659,10 @@ pub mod __enterprise {
         AutoUpgradeOptions, AutoUpgradePass, ConductorConnection, ConductorOptions, EncodedEnqueue,
         EnterpriseEngine, EnterpriseProvider, EntitlementAnswer, EntitlementFailure,
         EntitlementRequest, PostgresAccess, RequestHeader,
+    };
+    pub use crate::external_storage::{
+        EXTERNAL_OBJECT_REF_VERSION, ExternalObjectCaller, ExternalObjectLoadInput,
+        ExternalObjectStoreInput, ExternalStorage, ExternalStorageOptions, IsActiveWorkflow,
     };
     pub use crate::remote::{ConductorClient, ConductorClientOptions};
     // The key the enterprise crate's advisory locks take, derived as the queue claims' keys are.
