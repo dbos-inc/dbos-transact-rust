@@ -14,10 +14,6 @@
 //! ref is its recorded output. A load is not checkpointed, so it is refused in a workflow body:
 //! call it from a step and use the value there.
 //!
-//! A fork does not own its original's objects: the stores it replays hand back refs to objects the
-//! original owns. Once retention has deleted the original, a load of one in the fork is
-//! [`Error::ExternalObjectMissing`].
-//!
 //! The stores go on [`Config::external_stores`](crate::Config::external_stores), or on
 //! [`ClientDatabase::external_stores`](crate::ClientDatabase::external_stores), and need the
 //! enterprise crate.
@@ -671,10 +667,14 @@ const LOAD: &str = "load_external_object";
 /// output, so a replay hands back the ref without storing again. An execution that stops before
 /// the step is recorded stores again when it is recovered: under a new random key, unless
 /// [`StoreExternalObjectOptions::key`] names one, which the second store overwrites. With no store
-/// configured the step records [`Error::ExternalStoreNotConfigured`]; a refused argument is
-/// returned before the step and records nothing. Inside a step it is plain, so a retry of the step
-/// stores again. Outside a workflow it is [`Error::NotInWorkflow`]: use
+/// configured the step records [`Error::ExternalStoreNotConfigured`]; an empty owner or store ID
+/// is refused before the step, and nothing is recorded. Inside a step it is plain, so a retry of
+/// the step stores again. Outside a workflow it is [`Error::NotInWorkflow`]: use
 /// [`DBOS::store_external_object`].
+///
+/// A [fork](DBOS::fork) does not own its original's objects: the stores it replays hand back refs
+/// to objects the original owns. Once retention has deleted the original, a load of one in the
+/// fork is [`Error::ExternalObjectMissing`].
 ///
 /// ```no_run
 /// # #[derive(serde::Serialize, serde::Deserialize)] struct Report;
@@ -808,8 +808,8 @@ impl Client {
     /// ref as its output, so a replay hands back the ref without storing again; a workflow
     /// recovered before the step is recorded stores again, as above. A client with no
     /// store records [`Error::ExternalStoreNotConfigured`] there, and one connected through
-    /// Conductor [`Error::NotSupportedThroughConductor`]; a refused argument is returned before
-    /// the step and records nothing.
+    /// Conductor [`Error::NotSupportedThroughConductor`]; an empty owner or store ID is refused
+    /// before the step, and nothing is recorded.
     pub fn store_external_object<'a, V>(
         &self,
         owner: &str,
