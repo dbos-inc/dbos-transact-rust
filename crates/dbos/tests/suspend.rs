@@ -140,6 +140,53 @@ impl SuspendBackend for StandIn {
     }
 }
 
+/// [`Suspends`], whose suspends commit and then lose their acknowledgement.
+struct LosesAcknowledgements;
+
+#[async_trait]
+impl EnterpriseProvider for LosesAcknowledgements {
+    async fn request_entitlements(
+        &self,
+        _: EntitlementRequest,
+    ) -> Result<EntitlementAnswer, EntitlementFailure> {
+        entitled()
+    }
+
+    fn suspend(&self, engine: EnterpriseEngine) -> dbos::Result<Box<dyn SuspendBackend>> {
+        Ok(Box::new(Unacknowledged(StandIn(engine))))
+    }
+}
+
+/// [`StandIn`], answering each suspend with what its retry finds, as when the commit's
+/// acknowledgement is lost.
+struct Unacknowledged(StandIn);
+
+#[async_trait]
+impl SuspendBackend for Unacknowledged {
+    async fn suspend_recv(
+        &self,
+        owner: WorkflowOwner<'_>,
+        topic: &str,
+        wake_at: Timestamp,
+    ) -> Result<bool, dbos::sysdb::Error> {
+        self.0.suspend_recv(owner, topic, wake_at).await?;
+        self.0.suspend_recv(owner, topic, wake_at).await
+    }
+
+    async fn suspend_sleep(
+        &self,
+        owner: WorkflowOwner<'_>,
+        wake_at: Timestamp,
+    ) -> Result<(), dbos::sysdb::Error> {
+        self.0.suspend_sleep(owner, wake_at).await?;
+        self.0.suspend_sleep(owner, wake_at).await
+    }
+
+    async fn transition_suspended_workflows(&self) -> Result<u64, dbos::sysdb::Error> {
+        self.0.transition_suspended_workflows().await
+    }
+}
+
 fn config(app_name: &str, db: &TestDatabase) -> Config {
     Config {
         migrate: false,
@@ -569,6 +616,45 @@ async fn a_body_that_swallows_its_suspension_leaves_nothing_running() {
 
     waits.start(()).await.expect("start failed");
     assert!(within(has_ended).await.unwrap(), "it did not suspend");
+    let before = std::time::Instant::now();
+    dbos.shutdown_with(ShutdownOptions {
+        workflow_completion_timeout: DEADLINE,
+    })
+    .await;
+    assert!(before.elapsed() < DEADLINE / 2, "shutdown waited for it");
+}
+
+/// A suspend whose commit's acknowledgement is lost ends its execution all the same, rather than
+/// waiting for the workflow to finish: its retry finds the workflow no longer owned.
+#[dbos_test_support::test]
+async fn a_suspend_whose_acknowledgement_is_lost_leaves_nothing_running() {
+    let db = test_database().await;
+    let dbos = DBOS::new(Config {
+        enterprise: Some(Enterprise::new(LosesAcknowledgements)),
+        ..suspending("suspend-unacknowledged-app", &db)
+    });
+    let (ended, has_ended) = tokio::sync::oneshot::channel();
+    let ended = Arc::new(Mutex::new(Some(ended)));
+    let waits = dbos
+        .register_workflow("waits", move |()| {
+            let ended = ended.lock().unwrap().take();
+            async move {
+                let found = dbos::recv_suspend::<String, EngineOnly>(Some(TOPIC), HOUR).await;
+                let suspended = matches!(found, Err(Error::WorkflowSuspended { .. }));
+                ended.map(|ended| ended.send(suspended));
+                found
+            }
+        })
+        .unwrap();
+    dbos.launch().await.expect("launch failed");
+
+    let handle = waits.start(()).await.expect("start failed");
+    assert!(
+        within(has_ended).await.unwrap(),
+        "it did not end as suspended"
+    );
+    let reader = reader(&db).await;
+    await_suspended(&reader, handle.workflow_id()).await;
     let before = std::time::Instant::now();
     dbos.shutdown_with(ShutdownOptions {
         workflow_completion_timeout: DEADLINE,

@@ -196,7 +196,8 @@ pub trait EnterpriseProvider: Send + Sync + 'static {
 /// - `updated_at` to now.
 ///
 /// Each method retries a lost connection or a conflict itself. A retry of a suspend whose commit
-/// was not acknowledged finds the owner already cleared, and answers `WorkflowConflict`.
+/// was not acknowledged finds the owner already cleared, and answers `WorkflowConflict`, which ends
+/// the execution as a suspend does.
 #[async_trait::async_trait]
 pub trait SuspendBackend: Send + Sync + 'static {
     /// Suspends a workflow until a message on `topic` arrives or `wake_at` passes, returning

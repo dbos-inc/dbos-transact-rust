@@ -81,9 +81,24 @@ pub(crate) async fn suspend<E>(
             backend.suspend_recv(owner, topic, deadline).await
         }
         Wait::Sleep { until } => backend.suspend_sleep(owner, until).await.map(|()| true),
-    }
-    // Not the call's answer: the wait is unfinished, and a replay suspends or waits again.
-    .map_err(|error| Error::from_sysdb(error.unrecorded()))?;
+    };
+    let suspended = match suspended {
+        Ok(suspended) => suspended,
+        // This execution no longer owns the workflow: the retry of a suspend whose commit was not
+        // acknowledged finds it suspended already, or another execution has it. Either way this
+        // one ends as a suspended one does, and a handle reads the outcome from the row. Adopting
+        // it here instead, as a superseded execution's outcome write does, would keep the task
+        // until the workflow finishes, which a suspended one may not do for hours.
+        Err(crate::sysdb::Error::WorkflowConflict { .. }) => {
+            tracing::debug!("this execution no longer owns the workflow; it ends here");
+            ctx.set_suspended();
+            return Ok(Some(Error::WorkflowSuspended {
+                workflow_id: ctx.workflow_id().to_owned(),
+            }));
+        }
+        // Not the call's answer: the wait is unfinished, and a replay suspends or waits again.
+        Err(error) => return Err(Error::from_sysdb(error.unrecorded())),
+    };
     Ok(suspended.then(|| {
         ctx.set_suspended();
         tracing::debug!("the workflow is suspended");
