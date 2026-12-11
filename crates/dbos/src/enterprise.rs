@@ -154,11 +154,29 @@ pub trait EnterpriseProvider: Send + Sync + 'static {
 
 /// Suspend mode's database operations.
 ///
-/// Suspending a workflow sets its row `SUSPENDED` with `wake_at` as its `delay_until_epoch_ms`, and
-/// clears its owner, so nothing the ending execution still writes can land. A suspend by an
-/// execution that no longer owns the workflow is refused as any of its writes is, with
-/// [`WorkflowConflict`](crate::sysdb::Error::WorkflowConflict) or
+/// **Suspending** a `PENDING` workflow's row sets:
+///
+/// - `status` to `SUSPENDED`;
+/// - `suspend_key` to the awaited topic, or NULL for a sleep. A send wakes the workflow by it;
+/// - `delay_until_epoch_ms` to `wake_at`. A send that wakes the workflow sets it to 0;
+/// - `owner_xid` to NULL, so nothing the ending execution still writes can land;
+/// - `updated_at` to now.
+///
+/// A suspend by an execution that no longer owns the workflow is refused as any of its writes is,
+/// with [`WorkflowConflict`](crate::sysdb::Error::WorkflowConflict) or
 /// [`WorkflowCancelled`](crate::sysdb::Error::WorkflowCancelled).
+///
+/// **Re-enqueueing** a workflow that is due, `SUSPENDED` with a `delay_until_epoch_ms` that has
+/// passed, sets:
+///
+/// - `status` to `ENQUEUED`;
+/// - `queue_name` to [`INTERNAL_QUEUE`](crate::sysdb::INTERNAL_QUEUE) if it is NULL;
+/// - `suspend_key`, `delay_until_epoch_ms`, `owner_xid` and `started_at_epoch_ms` to NULL;
+/// - `recovery_attempts` to 0;
+/// - `updated_at` to now.
+///
+/// Each method retries a lost connection or a conflict itself. A retry of a suspend whose commit
+/// was not acknowledged finds the owner already cleared, and answers `WorkflowConflict`.
 #[async_trait::async_trait]
 pub trait SuspendBackend: Send + Sync + 'static {
     /// Suspends a workflow until a message on `topic` arrives or `wake_at` passes, returning
@@ -181,8 +199,9 @@ pub trait SuspendBackend: Send + Sync + 'static {
         wake_at: Timestamp,
     ) -> std::result::Result<(), crate::sysdb::Error>;
 
-    /// Re-enqueues the application's suspended workflows that are due, returning how many. Run once
-    /// a pass by the background jobs.
+    /// Re-enqueues the suspended workflows that are due, of this application or of none, returning
+    /// how many. Run once a pass by the background jobs, so it must not wait for a row another
+    /// transaction has locked: that would hold the other jobs up too.
     async fn transition_suspended_workflows(&self)
     -> std::result::Result<u64, crate::sysdb::Error>;
 }
@@ -592,7 +611,8 @@ impl PostgresAccess {
     ///
     /// The stronger lock is what tells a suspend which messages it can see: a message's insert locks
     /// its destination's row, through its foreign key, so every send to the workflow either committed
-    /// before this returns or waits for the transaction to end.
+    /// before this returns or waits for the transaction to end. On CockroachDB one of the two may be
+    /// aborted with a conflict instead.
     pub async fn lock_owner(
         &self,
         conn: &mut sqlx::PgConnection,

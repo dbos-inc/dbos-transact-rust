@@ -398,7 +398,8 @@ pub enum Error<E = EngineOnly> {
     /// What [`recv_suspend`](crate::recv_suspend) and [`sleep_suspend`](crate::sleep_suspend) return
     /// where they would wait. **Return it from the workflow with `?`**: the workflow is `SUSPENDED`
     /// in the database, another execution resumes it once what it waits for arrives, and nothing
-    /// this one does from here on is recorded. Code that awaits the workflow never sees this; it goes
+    /// this one does from here on is recorded, though a step it goes on to run still has its side
+    /// effects. Code that awaits the workflow never sees this; it goes
     /// on waiting for the workflow to finish.
     #[error("the workflow {workflow_id} was suspended")]
     WorkflowSuspended {

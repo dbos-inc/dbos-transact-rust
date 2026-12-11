@@ -178,8 +178,8 @@ jobs:
         run: >-
           cargo test -p dbos --features runtime-${{ matrix.runtime }} --no-fail-fast
           --test clock --test events --test handles --test lifecycle --test messages --test queues
-          --test recovery --test schedules --test shutdown --test sleep --test timeouts
-          --test workflows
+          --test recovery --test schedules --test shutdown --test sleep --test suspend
+          --test timeouts --test workflows
       - name: No containers left behind
         run: |
           filter='label=dev.dbos.test-harness=true'

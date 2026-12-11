@@ -192,10 +192,15 @@ pub struct Config {
 
     /// Whether a workflow may suspend while it waits, with
     /// [`recv_suspend`](crate::recv_suspend) and [`sleep_suspend`](crate::sleep_suspend). A
-    /// Transact Enterprise feature.
+    /// Transact Enterprise feature, which needs [`enterprise`](Self::enterprise).
     ///
-    /// Set it alike on every executor of an application version. One of them re-enqueues suspended
-    /// workflows for all, so a workflow already suspended stays so while that one has this off.
+    /// **Turning it off fails the workflows that use it.** With it off, a workflow that reaches one
+    /// of those calls, for the first time or on a replay, gets [`Error::Config`](crate::Error::Config),
+    /// and returning that ends it `ERROR`. Only a wait that is already over replays.
+    ///
+    /// Set it alike on every executor of an application. One executor of each application version
+    /// re-enqueues the application's suspended workflows, and while every one of those has this off,
+    /// they stay suspended.
     pub suspend_mode: bool,
 }
 

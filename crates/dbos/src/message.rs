@@ -9,7 +9,7 @@
 //! |---|---|---|
 //! | [`send`] | free function | [`DBOS::send`], [`Client::send`](crate::Client::send) |
 //! | [`send_bulk`] | free function | [`DBOS::send_bulk`], [`Client::send_bulk`](crate::Client::send_bulk) |
-//! | [`recv`] | free function | — |
+//! | [`recv`], [`recv_suspend`] | free function | — |
 //!
 //! **[`recv`] has no form outside a workflow, and that is structural rather than an omission.** A
 //! receive consumes: the message is marked consumed in the same transaction that records the step
@@ -77,9 +77,9 @@ use crate::db_connection::DbConnection;
 use crate::error::{DurableError, Error, Result};
 use crate::remote::Remote;
 use crate::serialization::{PayloadEncoding, SerializationFormat, decode_tagged, encode};
-use crate::suspend::{PendingSuspend, Wait};
+use crate::suspend::{PendingSuspend, Wait, suspend, suspend_mode_off};
 use crate::sysdb::types::Message as SysdbMessage;
-use crate::sysdb::types::{StepCaller, WorkflowOwner, step_names};
+use crate::sysdb::types::{StepCaller, step_names};
 
 /// Sends a message to a workflow, for it to [`recv`] when it is ready.
 ///
@@ -283,7 +283,7 @@ where
 {
     PendingStep::placed(
         step_names::RECV,
-        place_recv(),
+        place_recv("recv"),
         move |(executor, timeout_step_id), placement| async move {
             receive(&executor, &placement, timeout_step_id, topic, timeout).await
         },
@@ -294,7 +294,8 @@ where
 /// holds no queue slot until the message arrives or `timeout` passes. For a wait that may be long.
 ///
 /// Needs [`Config::suspend_mode`](crate::Config::suspend_mode), a Transact Enterprise feature, and
-/// is [`Error::Config`] without it.
+/// is [`Error::Config`] without it, unless the receive already finished in an earlier execution. Only
+/// for workflow bodies: [`Error::NotInWorkflow`] elsewhere, and [`Error::InsideStep`] inside a step.
 ///
 /// Where it would wait, this returns [`Error::WorkflowSuspended`], which the workflow must return
 /// with `?`. A message on the topic or the end of the timeout re-enqueues the workflow, usually
@@ -323,35 +324,36 @@ where
 {
     PendingSuspend::from_step(PendingStep::placed(
         step_names::RECV,
-        crate::suspend::suspendable("recv_suspend").and_then(|_| place_recv()),
+        place_recv("recv_suspend"),
         move |(executor, timeout_step_id), placement| async move {
             let StepPlacement::Recorded { ctx, step_id } = &placement else {
                 unreachable!("recv_suspend is refused outside a workflow and inside a step")
             };
-            let (workflow_id, owner_xid) = (ctx.workflow_id(), ctx.owner_xid());
-            // A recorded receive is replayed, and a zero timeout waits for nothing.
+            // A recorded receive is replayed, with suspend mode off too, and a zero timeout waits for
+            // nothing.
             let recorded = executor
                 .sysdb()
-                .check_step(workflow_id, *step_id, step_names::RECV)
+                .check_step(ctx.workflow_id(), *step_id, step_names::RECV)
                 .await
                 .map_err(Error::from_sysdb)?;
-            if recorded.is_none() && !timeout.is_zero() {
-                let owner = WorkflowOwner {
-                    workflow_id,
-                    owner_xid,
+            if recorded.is_none() {
+                let Some(backend) = executor.suspend_backend() else {
+                    return Err(suspend_mode_off("recv_suspend"));
                 };
-                let deadline = executor
-                    .sysdb()
-                    .record_recv_deadline(owner, timeout_step_id, timeout)
-                    .await
-                    .map_err(Error::from_sysdb)?;
-                if deadline.arrives() > crate::rt::now() {
-                    let wait = Wait::Message {
-                        topic,
-                        deadline: deadline.at,
-                    };
-                    if let Some(suspended) = crate::suspend::suspend(ctx, wait).await? {
-                        return Err(suspended);
+                if !timeout.is_zero() {
+                    let deadline = executor
+                        .sysdb()
+                        .record_recv_deadline(ctx.owner(), timeout_step_id, timeout)
+                        .await
+                        .map_err(Error::from_sysdb)?;
+                    if deadline.arrives() > crate::rt::now() {
+                        let wait = Wait::Message {
+                            topic,
+                            deadline: deadline.at,
+                        };
+                        if let Some(suspended) = suspend(ctx, backend.as_ref(), wait).await? {
+                            return Err(suspended);
+                        }
                     }
                 }
             }
@@ -410,23 +412,15 @@ where
     }
 }
 
-/// Everything [`recv`] settles before it has run anything: the two refusals, and then both ids.
+/// Everything [`recv`] or [`recv_suspend`], the `operation`, settles before it has run anything: the
+/// two refusals, and then both ids.
 ///
 /// **Two ids, and only one of them fits in a [`StepPlacement`].** Field order is the contract, as
 /// it is for [`get_event`](crate::get_event)'s caller: the read's id first, the deadline's second,
 /// matching what every SDK records and what a replay looks up. So the deadline's id comes from the
 /// counter immediately behind the one the placement took.
-fn place_recv() -> Built<(Arc<crate::Executor>, i32)> {
-    let Some(ctx) = Ctx::current() else {
-        return Err(Error::NotInWorkflow {
-            operation: "recv".into(),
-        });
-    };
-    if ctx.in_step() {
-        return Err(Error::InsideStep {
-            operation: "recv".into(),
-        });
-    }
+fn place_recv(operation: &'static str) -> Built<(Arc<crate::Executor>, i32)> {
+    let ctx = Ctx::of_body(operation)?;
     // The refusals above settled that this stands at a step boundary of its own workflow, served
     // by its own executor, so there is no second connection to disagree with and the placement
     // cannot fail. It takes the context those refusals read rather than reading it again.

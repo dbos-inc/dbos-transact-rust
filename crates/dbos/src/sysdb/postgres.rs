@@ -3551,10 +3551,9 @@ pub(crate) async fn check_owner(
 impl PostgresSystemDatabase {
     /// [`record_sleep`](SystemDatabase::record_sleep), for both kinds of caller.
     ///
-    /// The trait exposes only the sleep. The deadline a blocking read registers is the same
-    /// checkpoint — same step name, same recorded wake time, same replay — differing in the
-    /// `completed_at` it is stamped with, and [`SleepKind`] says why that is a distinction worth
-    /// making.
+    /// The deadline a blocking read registers is the same checkpoint — same step name, same
+    /// recorded wake time, same replay — differing in the `completed_at` it is stamped with, and
+    /// [`SleepKind`] says why that is a distinction worth making.
     async fn checkpoint_sleep(
         &self,
         workflow_id: &str,

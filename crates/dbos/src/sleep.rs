@@ -4,8 +4,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::checkpoint::{PendingStep, StepPlacement, StepWriter};
+use crate::context::Ctx;
 use crate::error::{DurableError, Error};
-use crate::suspend::{LONGEST_SLEEP_IN_MEMORY, PendingSuspend, Wait};
+use crate::suspend::{LONGEST_SLEEP_IN_MEMORY, PendingSuspend, Wait, suspend, suspend_mode_off};
 use crate::sysdb::types::{StepCaller, duration_to_ms, step_names};
 
 /// Waits for `duration`, resuming at the **original** wake time after a crash.
@@ -132,8 +133,9 @@ where
 /// queue slot. For a sleep that may be long.
 ///
 /// Needs [`Config::suspend_mode`](crate::Config::suspend_mode), a Transact Enterprise feature, and
-/// is [`Error::Config`] without it. Only for workflow bodies: [`Error::NotInWorkflow`] elsewhere,
-/// and [`Error::InsideStep`] inside a step.
+/// is [`Error::Config`] without it, unless the sleep began in an earlier execution and is over. Only
+/// for workflow bodies: [`Error::NotInWorkflow`] elsewhere, and [`Error::InsideStep`] inside a step.
+/// A duration too long to record is [`Error::InvalidArgument`], as it is for [`sleep`].
 ///
 /// This returns [`Error::WorkflowSuspended`], which the workflow must return with `?`. Once the sleep
 /// is over the workflow is re-enqueued, usually within a second, and an execution replays it up to
@@ -160,7 +162,7 @@ where
     // Both refusals come before the step id is taken.
     let built = duration_to_ms("duration", duration)
         .map_err(|error| Error::refused_argument("sleep_suspend", error))
-        .and_then(|_| crate::suspend::suspendable("sleep_suspend"))
+        .and_then(|_| Ctx::of_body("sleep_suspend"))
         .map(|ctx| ((), StepPlacement::at(ctx)));
     PendingSuspend::from_step(PendingStep::placed(
         step_names::SLEEP,
@@ -170,6 +172,18 @@ where
                 unreachable!("sleep_suspend is refused outside a workflow and inside a step")
             };
             let executor = ctx.executor();
+            let backend = executor.suspend_backend();
+            // With suspend mode off, a sleep recorded earlier may still be over.
+            if backend.is_none() {
+                let recorded = executor
+                    .sysdb()
+                    .check_step(ctx.workflow_id(), *step_id, step_names::SLEEP)
+                    .await
+                    .map_err(Error::from_sysdb)?;
+                if recorded.is_none() {
+                    return Err(suspend_mode_off("sleep_suspend"));
+                }
+            }
             let wake = executor
                 .sysdb()
                 .record_sleep(
@@ -185,8 +199,11 @@ where
                 .map_err(|error| Error::refused_argument("sleep_suspend", error))?;
             let left = wake.arrives().saturating_duration_since(crate::rt::now());
             if left > LONGEST_SLEEP_IN_MEMORY {
+                let Some(backend) = backend else {
+                    return Err(suspend_mode_off("sleep_suspend"));
+                };
                 let wait = Wait::Sleep { until: wake.at };
-                if let Some(suspended) = crate::suspend::suspend(ctx, wait).await? {
+                if let Some(suspended) = suspend(ctx, backend.as_ref(), wait).await? {
                     return Err(suspended);
                 }
             }

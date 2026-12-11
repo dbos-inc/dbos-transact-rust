@@ -639,6 +639,9 @@ impl DBOS {
     /// auto upgrade from [`Config::enterprise`], failing with [`Error::Config`] if none is
     /// registered.
     ///
+    /// With [`Config::suspend_mode`] on, launch also sets up suspend mode from
+    /// [`Config::enterprise`], failing with [`Error::Config`] if none is registered.
+    ///
     /// With a Transact Enterprise feature turned on, launch first asks DBOS Conductor whether the
     /// [`transact_enterprise_key`](Config::transact_enterprise_key)'s organization is entitled to
     /// it, before connecting to anything, and fails with [`Error::Entitlement`] if Conductor
@@ -702,8 +705,8 @@ impl DBOS {
         // never taken. Sharing a backlog is what a fleet of one application does; reaching into
         // another's would be the same redirection that makes registering over its queue name an
         // error.
-        // The timeout sweep and the release of delayed workflows, run by whichever process of this
-        // version holds their lock, so a workflow nobody is running still times out.
+        // The timeout sweep, the release of delayed workflows and the re-enqueueing of suspended
+        // ones, run by whichever process of this version holds their lock, so a workflow nobody is running still times out.
         crate::background_jobs::spawn(Arc::clone(&executor));
         crate::dequeue::spawn(Arc::clone(&executor));
         crate::auto_upgrade::spawn(&executor, self.0.config.auto_upgrade_interval());

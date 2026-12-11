@@ -5,8 +5,8 @@
 // `dbos::__rt`: a direct tokio call would panic there. `clippy.toml` lists what that rules out.
 #![deny(clippy::disallowed_methods, clippy::disallowed_types)]
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use dbos::__enterprise::sqlx::{self, AssertSqlSafe};
@@ -19,7 +19,7 @@ use dbos::sysdb::postgres::{PostgresSystemDatabase, Settings};
 use dbos::sysdb::types::{Timestamp, WorkflowOwner, WorkflowState};
 use dbos::{
     Config, DBOS, EngineOnly, Enterprise, Error, QueueConflict, QueueOptions, QueueRequest,
-    SendMessage, SendOptions, StartOptions,
+    SendMessage, SendOptions, ShutdownOptions, StartOptions, WorkflowRef,
 };
 
 use dbos_test_support::{TestDatabase, test_database};
@@ -196,9 +196,14 @@ async fn within<T>(work: impl Future<Output = T>) -> T {
 
 /// Sends `message` to `workflow_id` on [`TOPIC`].
 async fn send(dbos: &DBOS, workflow_id: &str, message: &str) {
+    send_on(TOPIC, dbos, workflow_id, message).await;
+}
+
+/// Sends `message` to `workflow_id` on `topic`.
+async fn send_on(topic: &str, dbos: &DBOS, workflow_id: &str, message: &str) {
     dbos.send_with(
         SendMessage {
-            topic: Some(TOPIC),
+            topic: Some(topic),
             ..SendMessage::new(workflow_id, &message)
         },
         SendOptions::default(),
@@ -251,18 +256,99 @@ async fn a_suspended_receive_is_resumed_by_its_message() {
 async fn a_suspended_receive_times_out() {
     let db = test_database().await;
     let dbos = DBOS::new(suspending("suspend-timeout-app", &db));
+    let runs = Arc::new(AtomicU32::new(0));
+    let counted = Arc::clone(&runs);
     let waits = dbos
-        .register_workflow("waits", |()| async {
-            let found: Option<String> =
-                dbos::recv_suspend(Some(TOPIC), Duration::from_secs(2)).await?;
-            Ok::<_, Error>(found)
+        .register_workflow("waits", move |()| {
+            counted.fetch_add(1, Ordering::SeqCst);
+            async {
+                let found: Option<String> =
+                    dbos::recv_suspend(Some(TOPIC), Duration::from_secs(2)).await?;
+                Ok::<_, Error>(found)
+            }
         })
         .unwrap();
     dbos.launch().await.expect("launch failed");
 
-    let handle = waits.start(()).await.expect("start failed");
+    assert_eq!(within(waits.run(())).await.expect("it failed"), None);
+    assert_eq!(runs.load(Ordering::SeqCst), 2, "it did not suspend");
+    dbos.shutdown().await;
+}
+
+/// Registers a workflow that receives on [`TOPIC`] and then on `second_topic`, suspending, and
+/// counts its runs in `runs`.
+fn register_receives_twice(
+    dbos: &DBOS,
+    second_topic: &'static str,
+    runs: &Arc<AtomicU32>,
+) -> WorkflowRef<(), Vec<Option<String>>> {
+    let counted = Arc::clone(runs);
+    dbos.register_workflow("receives-twice", move |()| {
+        counted.fetch_add(1, Ordering::SeqCst);
+        async move {
+            let first: Option<String> = dbos::recv_suspend(Some(TOPIC), HOUR).await?;
+            let second: Option<String> = dbos::recv_suspend(Some(second_topic), HOUR).await?;
+            Ok::<_, Error>(vec![first, second])
+        }
+    })
+    .unwrap()
+}
+
+/// A workflow that suspends a second time is resumed a second time, and replays its first receive
+/// rather than suspending on it again.
+#[dbos_test_support::test]
+async fn a_workflow_suspends_twice() {
+    let db = test_database().await;
+    let dbos = DBOS::new(suspending("suspend-twice-app", &db));
+    let runs = Arc::new(AtomicU32::new(0));
+    let receives = register_receives_twice(&dbos, "another", &runs);
+    dbos.launch().await.expect("launch failed");
+
+    let handle = receives.start(()).await.expect("start failed");
+    let workflow_id = handle.workflow_id().to_owned();
+    let reader = reader(&db).await;
+    await_suspended(&reader, &workflow_id).await;
+    send(&dbos, &workflow_id, "one").await;
+    // The row still says `SUSPENDED` until the first suspension is over.
+    within(async {
+        while runs.load(Ordering::SeqCst) < 2 {
+            dbos::__rt::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    await_suspended(&reader, &workflow_id).await;
+    // On another topic, so that no message is left for the first receive to find.
+    send_on("another", &dbos, &workflow_id, "two").await;
+
+    let found = within(handle.result()).await.expect("the workflow failed");
+    assert_eq!(found, [Some("one".to_owned()), Some("two".to_owned())]);
+    assert_eq!(runs.load(Ordering::SeqCst), 3);
+    assert_eq!(
+        steps(&reader, &workflow_id).await,
+        [
+            (0, "DBOS.recv".to_owned()),
+            (1, "DBOS.sleep".to_owned()),
+            (2, "DBOS.recv".to_owned()),
+            (3, "DBOS.sleep".to_owned()),
+        ]
+    );
+    dbos.shutdown().await;
+}
+
+/// Two messages sent to a suspended workflow are received in the order they were sent.
+#[dbos_test_support::test]
+async fn a_suspended_workflow_receives_its_messages_in_order() {
+    let db = test_database().await;
+    let dbos = DBOS::new(suspending("suspend-order-app", &db));
+    let receives = register_receives_twice(&dbos, TOPIC, &Arc::default());
+    dbos.launch().await.expect("launch failed");
+
+    let handle = receives.start(()).await.expect("start failed");
     await_suspended(&reader(&db).await, handle.workflow_id()).await;
-    assert_eq!(within(handle.result()).await.expect("it failed"), None);
+    send(&dbos, handle.workflow_id(), "one").await;
+    send(&dbos, handle.workflow_id(), "two").await;
+    let found = within(handle.result()).await.expect("the workflow failed");
+    assert_eq!(found, [Some("one".to_owned()), Some("two".to_owned())]);
     dbos.shutdown().await;
 }
 
@@ -338,7 +424,8 @@ async fn a_long_sleep_suspends_and_a_short_one_does_not() {
     dbos.shutdown().await;
 }
 
-/// A parent awaiting a child that suspends waits for the child's outcome, not its suspension.
+/// A parent awaiting a child that suspends waits for the child's outcome, not its suspension, and
+/// in the one execution.
 #[dbos_test_support::test]
 async fn a_parent_waits_through_its_childs_suspension() {
     let db = test_database().await;
@@ -349,8 +436,11 @@ async fn a_parent_waits_through_its_childs_suspension() {
             Ok::<_, Error>(found)
         })
         .unwrap();
+    let runs = Arc::new(AtomicU32::new(0));
+    let counted = Arc::clone(&runs);
     let parent = dbos
         .register_workflow("parent", move |()| {
+            counted.fetch_add(1, Ordering::SeqCst);
             let child = child.clone();
             async move {
                 let options = StartOptions {
@@ -366,8 +456,14 @@ async fn a_parent_waits_through_its_childs_suspension() {
     let handle = parent.start(()).await.expect("start failed");
     await_suspended(&reader(&db).await, "the-child").await;
     send(&dbos, "the-child", "approved").await;
+    let parent_id = handle.workflow_id().to_owned();
     let found = within(handle.result()).await.expect("the parent failed");
     assert_eq!(found, Some("approved".to_owned()));
+    assert_eq!(runs.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        steps(&reader(&db).await, &parent_id).await,
+        [(0, "child".to_owned()), (1, "DBOS.getResult".to_owned())]
+    );
     dbos.shutdown().await;
 }
 
@@ -426,7 +522,11 @@ async fn a_body_that_swallows_its_suspension_records_nothing_more() {
         .register_workflow("waits", |()| async {
             match dbos::recv_suspend::<String, EngineOnly>(Some(TOPIC), HOUR).await {
                 Ok(found) => Ok::<_, Error>(found),
-                Err(Error::WorkflowSuspended { .. }) => Ok(Some("swallowed".to_owned())),
+                Err(Error::WorkflowSuspended { .. }) => {
+                    let after = dbos::step("after", || async { Ok::<_, Error>(()) }).await;
+                    assert!(after.is_err(), "a step was recorded");
+                    Ok(Some("swallowed".to_owned()))
+                }
                 Err(error) => Err(error),
             }
         })
@@ -434,10 +534,105 @@ async fn a_body_that_swallows_its_suspension_records_nothing_more() {
     dbos.launch().await.expect("launch failed");
 
     let handle = waits.start(()).await.expect("start failed");
-    await_suspended(&reader(&db).await, handle.workflow_id()).await;
-    send(&dbos, handle.workflow_id(), "approved").await;
+    let workflow_id = handle.workflow_id().to_owned();
+    let reader = reader(&db).await;
+    await_suspended(&reader, &workflow_id).await;
+    send(&dbos, &workflow_id, "approved").await;
     let found = within(handle.result()).await.expect("the workflow failed");
     assert_eq!(found, Some("approved".to_owned()));
+    assert_eq!(
+        steps(&reader, &workflow_id).await,
+        [(0, "DBOS.recv".to_owned()), (1, "DBOS.sleep".to_owned())]
+    );
+    dbos.shutdown().await;
+}
+
+/// An execution whose body swallows the error ends all the same, rather than waiting for the
+/// workflow to finish: a graceful shutdown finds nothing running.
+#[dbos_test_support::test]
+async fn a_body_that_swallows_its_suspension_leaves_nothing_running() {
+    let db = test_database().await;
+    let dbos = DBOS::new(suspending("suspend-drain-app", &db));
+    let (ended, has_ended) = tokio::sync::oneshot::channel();
+    let ended = Arc::new(Mutex::new(Some(ended)));
+    let waits = dbos
+        .register_workflow("waits", move |()| {
+            let ended = ended.lock().unwrap().take();
+            async move {
+                let suspended = dbos::sleep_suspend::<EngineOnly>(HOUR).await;
+                ended.map(|ended| ended.send(suspended.is_err()));
+                Ok::<_, Error>(())
+            }
+        })
+        .unwrap();
+    dbos.launch().await.expect("launch failed");
+
+    waits.start(()).await.expect("start failed");
+    assert!(within(has_ended).await.unwrap(), "it did not suspend");
+    let before = std::time::Instant::now();
+    dbos.shutdown_with(ShutdownOptions {
+        workflow_completion_timeout: DEADLINE,
+    })
+    .await;
+    assert!(before.elapsed() < DEADLINE / 2, "shutdown waited for it");
+}
+
+/// With suspend mode off, a wait that finished while it was on is replayed, and one that has not is
+/// refused.
+#[dbos_test_support::test]
+async fn a_finished_wait_is_replayed_with_suspend_mode_off() {
+    let db = test_database().await;
+    let register = |dbos: &DBOS| {
+        dbos.register_workflow("waits", |()| async {
+            let id = dbos::workflow_id().unwrap();
+            let message = SendMessage {
+                topic: Some(TOPIC),
+                ..SendMessage::new(&id, &"to myself")
+            };
+            dbos::send_with(message, SendOptions::default()).await?;
+            let found: Option<String> = dbos::recv_suspend(Some(TOPIC), HOUR).await?;
+            dbos::sleep_suspend(Duration::from_millis(50)).await?;
+            Ok::<_, Error>(found)
+        })
+        .unwrap()
+    };
+    // The steps are the send, the receive and its deadline, and the sleep.
+    let on = suspending("suspend-turned-off-app", &db);
+    let dbos = DBOS::new(on.clone());
+    let waits = register(&dbos);
+    dbos.launch().await.expect("launch failed");
+    let options = StartOptions {
+        workflow_id: Some("original"),
+        ..StartOptions::default()
+    };
+    let handle = waits.start_with((), options).await.expect("start failed");
+    within(handle.result()).await.expect("the workflow failed");
+    dbos.shutdown().await;
+
+    let dbos = DBOS::new(Config {
+        suspend_mode: false,
+        ..on
+    });
+    register(&dbos);
+    dbos.launch().await.expect("launch failed");
+    let replayed = dbos
+        .fork::<Option<String>, EngineOnly>("original", 4)
+        .await
+        .expect("fork failed");
+    let found = within(replayed.result())
+        .await
+        .expect("the workflow failed");
+    assert_eq!(found, Some("to myself".to_owned()));
+    for unfinished in [1, 3] {
+        let refused = dbos
+            .fork::<Option<String>, EngineOnly>("original", unfinished)
+            .await
+            .expect("fork failed");
+        let refused = within(refused.result())
+            .await
+            .expect_err("it was not refused");
+        assert!(refused.to_string().contains("suspend_mode"), "{refused}");
+    }
     dbos.shutdown().await;
 }
 
@@ -465,8 +660,8 @@ async fn a_suspended_workflow_can_be_cancelled() {
     dbos.shutdown().await;
 }
 
-/// Both calls are refused outside a workflow, inside a step and with suspend mode off, and a
-/// refused call takes no step id.
+/// Both calls are refused outside a workflow, inside a step and with suspend mode off, and record
+/// nothing.
 #[dbos_test_support::test]
 async fn a_suspending_call_is_refused_where_it_cannot_suspend() {
     assert!(matches!(
@@ -523,7 +718,8 @@ async fn a_suspending_call_is_refused_where_it_cannot_suspend() {
     assert!(said[3].contains("step"), "{}", said[3]);
     assert_eq!(
         steps(&reader(&db).await, &workflow_id).await,
-        [(0, "inside".to_owned())]
+        // After the ids of the receive, its deadline and the sleep, which are taken either way.
+        [(3, "inside".to_owned())]
     );
     dbos.shutdown().await;
 }

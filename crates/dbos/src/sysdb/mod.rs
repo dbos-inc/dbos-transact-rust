@@ -1174,8 +1174,7 @@ pub trait SystemDatabase: Send + Sync {
     /// The deadline [`get_event`](Self::get_event) registers is the same checkpoint with the
     /// opposite stamping, since a read that answers in milliseconds under a minute's timeout has
     /// not taken a minute. That is the implementation's business rather than a flag on this method,
-    /// because no caller of *this* method wants it — a caller registering a deadline is calling the
-    /// blocking read, not recording a sleep by hand.
+    /// because no caller of *this* method wants it.
     ///
     /// A `duration` whose wake time cannot be stored as epoch milliseconds in an `i64` is
     /// [`Error::InvalidInput`] — but only once the record has been looked for, and the refusal is
