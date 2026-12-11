@@ -124,6 +124,23 @@ where
     Spawner::current().spawn(future)
 }
 
+/// Runs the blocking `work` on the caller's runtime's blocking thread pool, and waits for its
+/// output. A panic in `work` resumes in the caller.
+pub async fn spawn_blocking<F, T>(work: F) -> T
+where
+    F: FnOnce() -> T + Send + 'static,
+    T: Send + 'static,
+{
+    #[cfg(feature = "runtime-tokio")]
+    if let Some(runtime) = with_tokio::current() {
+        return with_tokio::spawn_blocking(&runtime, work).await;
+    }
+    #[cfg(any(feature = "runtime-smol", feature = "runtime-async-global-executor"))]
+    return global::spawn_blocking(work).await;
+    #[cfg(not(any(feature = "runtime-smol", feature = "runtime-async-global-executor")))]
+    missing_runtime()
+}
+
 /// Waits until `duration` has passed.
 ///
 /// The deadline is taken now, when this is called, rather than when the future is first polled —
@@ -300,7 +317,22 @@ mod tests {
         a_ready_future_beats_a_passed_deadline,
         a_sleep_waits_out_its_duration,
         an_unbounded_timeout_does_not_overflow,
+        blocking_work_runs_off_the_caller_and_returns_its_output,
+        a_panic_in_blocking_work_reaches_the_caller,
     );
+
+    async fn blocking_work_runs_off_the_caller_and_returns_its_output() {
+        let caller = std::thread::current().id();
+        let ran_on = super::spawn_blocking(|| std::thread::current().id()).await;
+        assert_ne!(ran_on, caller);
+        assert_eq!(super::spawn_blocking(|| 7).await, 7);
+    }
+
+    async fn a_panic_in_blocking_work_reaches_the_caller() {
+        let joined = super::spawn(super::spawn_blocking(|| -> u32 { panic!("blocking boom") }));
+        let panicked = joined.await.expect_err("the panic reaches the task");
+        assert!(panicked.is_panic());
+    }
 
     async fn joining_gives_the_output() {
         assert_eq!(super::spawn(async { 7 }).await.expect("it completes"), 7);

@@ -202,6 +202,11 @@ pub struct Config {
     /// re-enqueues the application's suspended workflows, and while every one of those has this off,
     /// they stay suspended.
     pub suspend_mode: bool,
+
+    /// Where [`store_external_object`](crate::store_external_object) keeps objects, each store
+    /// with its own ID. None by default. A Transact Enterprise feature: launch fails without
+    /// [`enterprise`](Self::enterprise).
+    pub external_stores: crate::ExternalStores,
 }
 
 /// Hand-written so that no password, Conductor key, Transact Enterprise key, or credentials in
@@ -234,6 +239,7 @@ impl std::fmt::Debug for Config {
             auto_upgrade_interval,
             auto_upgrade_grace_period,
             suspend_mode,
+            external_stores,
         } = self;
         f.debug_struct("Config")
             .field("app_name", app_name)
@@ -272,6 +278,7 @@ impl std::fmt::Debug for Config {
             .field("auto_upgrade_interval", auto_upgrade_interval)
             .field("auto_upgrade_grace_period", auto_upgrade_grace_period)
             .field("suspend_mode", suspend_mode)
+            .field("external_stores", external_stores)
             .finish()
     }
 }
@@ -309,6 +316,7 @@ impl Config {
             auto_upgrade_interval: None,
             auto_upgrade_grace_period: Duration::ZERO,
             suspend_mode: false,
+            external_stores: crate::ExternalStores::default(),
         }
     }
 
@@ -371,6 +379,7 @@ impl Config {
         self.idle_transaction_timeout
             .validate()
             .map_err(|error| crate::Error::Config(error.to_string()))?;
+        self.external_stores.validate()?;
         self.serializer.validate()
     }
 

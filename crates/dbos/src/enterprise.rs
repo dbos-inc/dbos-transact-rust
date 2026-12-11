@@ -15,6 +15,9 @@ use crate::alert::AlertHandler;
 use crate::background_jobs::BackgroundLease;
 use crate::config::Config;
 use crate::db_connection::DbConnection;
+use crate::external_storage::{
+    ExternalStorage, ExternalStorageOptions, ExternalStore, ExternalStores,
+};
 use crate::identity::ConductorTarget;
 use crate::registry::RegistrySnapshot;
 use crate::remote::{ConductorClient, ConductorClientOptions};
@@ -126,6 +129,20 @@ pub trait EnterpriseProvider: Send + Sync + 'static {
     ) -> std::result::Result<EntitlementAnswer, EntitlementFailure> {
         let _ = request;
         Err(EntitlementFailure::NotSent)
+    }
+
+    /// Builds the external storage of an executor or a client, over the system database
+    /// `postgres`. Called during launch, or when a client connects, when external stores are
+    /// configured. An error fails the launch or the connect. The default has none.
+    fn external_storage(
+        &self,
+        postgres: PostgresAccess,
+        options: ExternalStorageOptions,
+    ) -> Result<Arc<dyn ExternalStorage>> {
+        let _ = (postgres, options);
+        Err(Error::Config(format!(
+            "this {ENTERPRISE_CRATE} crate has no external storage"
+        )))
     }
 
     /// Builds the auto-upgrade pass. Called during launch, after the system database is migrated,
@@ -349,6 +366,7 @@ pub struct EnterpriseEngine {
     app_name: String,
     app_version: String,
     alert_handler: Option<AlertHandler>,
+    external_stores: ExternalStores,
 }
 
 impl EnterpriseEngine {
@@ -363,6 +381,7 @@ impl EnterpriseEngine {
         app_name: &str,
         app_version: &str,
         alert_handler: Option<AlertHandler>,
+        external_stores: &ExternalStores,
     ) -> Self {
         Self {
             db_conn: Arc::clone(db_conn),
@@ -374,6 +393,7 @@ impl EnterpriseEngine {
             app_name: app_name.to_owned(),
             app_version: app_version.to_owned(),
             alert_handler,
+            external_stores: external_stores.clone(),
         }
     }
 
@@ -416,6 +436,11 @@ impl EnterpriseEngine {
     /// This `dbos` crate's version, which Conductor's `executor_info` reports.
     pub fn dbos_version(&self) -> &'static str {
         env!("CARGO_PKG_VERSION")
+    }
+
+    /// The external stores the application is configured with, which retention collects from.
+    pub fn external_stores(&self) -> &[Arc<dyn ExternalStore>] {
+        self.external_stores.as_slice()
     }
 
     /// The handler the application set with
@@ -606,6 +631,25 @@ impl PostgresAccess {
         crate::sysdb::postgres::NOW_MS_SQL
     }
 
+    /// Refuses unless `owner` still owns its workflow, on `conn`, inside the caller's transaction:
+    /// locks the workflow's row, so the work that follows commits only under its owner. A cancelled
+    /// workflow is [`WorkflowCancelled`](crate::sysdb::Error::WorkflowCancelled); any other owner,
+    /// or none, is [`WorkflowConflict`](crate::sysdb::Error::WorkflowConflict).
+    pub async fn check_owner(
+        &self,
+        conn: &mut sqlx::PgConnection,
+        owner: WorkflowOwner<'_>,
+    ) -> std::result::Result<(), crate::sysdb::Error> {
+        crate::sysdb::postgres::check_owner_in_table(
+            conn,
+            &self.table("workflow_status"),
+            owner,
+            "FOR NO KEY UPDATE",
+        )
+        .await
+        .map(drop)
+    }
+
     /// Refuses the writes of `conn`'s transaction unless `owner` still owns its workflow, as the
     /// trait's own writes do, and locks the workflow's row `FOR UPDATE` until the transaction ends.
     ///
@@ -618,7 +662,7 @@ impl PostgresAccess {
         conn: &mut sqlx::PgConnection,
         owner: WorkflowOwner<'_>,
     ) -> std::result::Result<(), crate::sysdb::Error> {
-        crate::sysdb::postgres::check_owner(
+        crate::sysdb::postgres::check_owner_in_table(
             conn,
             &self.table("workflow_status"),
             owner,
@@ -695,9 +739,14 @@ pub(crate) fn resolve_conductor(
 
 /// The launch error for `what`, which needs the enterprise crate when none is registered.
 pub(crate) fn missing_crate(what: &str) -> Error {
+    missing_crate_in(what, "Config")
+}
+
+/// [`missing_crate`], for a crate registered on `holder` rather than on the Config.
+pub(crate) fn missing_crate_in(what: &str, holder: &str) -> Error {
     Error::Config(format!(
         "{what} needs the {ENTERPRISE_CRATE} crate: add it to Cargo.toml and register it with \
-         `enterprise: Some({}::enterprise())` in the Config",
+         `enterprise: Some({}::enterprise())` in the {holder}",
         ENTERPRISE_CRATE.replace('-', "_"),
     ))
 }

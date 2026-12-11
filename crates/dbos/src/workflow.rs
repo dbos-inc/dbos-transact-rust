@@ -1,5 +1,6 @@
 //! Running a workflow durably.
 
+use std::collections::HashMap;
 use std::future::Future;
 use std::marker::PhantomData;
 use std::pin::Pin;
@@ -177,6 +178,68 @@ impl Tasks {
         self.state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+/// How many executions of each workflow run in this process.
+#[derive(Default)]
+pub(crate) struct ActiveWorkflows(Mutex<HashMap<String, usize>>);
+
+impl ActiveWorkflows {
+    fn entered(&self, workflow_id: &str) {
+        *self.lock().entry(workflow_id.to_owned()).or_default() += 1;
+    }
+
+    /// Un-counts one execution, answering whether it was the workflow's last here.
+    fn left(&self, workflow_id: &str) -> bool {
+        let mut counts = self.lock();
+        let Some(count) = counts.get_mut(workflow_id) else {
+            return false;
+        };
+        *count = count.saturating_sub(1);
+        if *count > 0 {
+            return false;
+        }
+        counts.remove(workflow_id);
+        true
+    }
+
+    /// Whether the workflow has an execution running here.
+    pub(crate) fn is_active(&self, workflow_id: &str) -> bool {
+        self.lock().contains_key(workflow_id)
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<String, usize>> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+/// Keeps an execution counted for as long as its future exists, and once a workflow's last one
+/// here ends, releases what external storage keeps for it.
+struct ActiveGuard {
+    executor: Arc<Executor>,
+    workflow_id: String,
+}
+
+impl ActiveGuard {
+    fn new(executor: &Arc<Executor>, workflow_id: &str) -> Self {
+        executor.active_workflows().entered(workflow_id);
+        Self {
+            executor: Arc::clone(executor),
+            workflow_id: workflow_id.to_owned(),
+        }
+    }
+}
+
+impl Drop for ActiveGuard {
+    fn drop(&mut self) {
+        if self.executor.active_workflows().left(&self.workflow_id)
+            && let Some(storage) = self.executor.db_connection().external_storage()
+        {
+            storage.release_workflow(&self.workflow_id);
+        }
     }
 }
 
@@ -2085,6 +2148,7 @@ pub(crate) fn spawn_execution(
     slot: Option<crate::dequeue::Slot>,
 ) -> crate::rt::JoinHandle<std::result::Result<EncodedOutput, Failure>> {
     let span = tracing::info_span!("workflow", workflow_id = %workflow_id, name = %key);
+    let active = ActiveGuard::new(executor, &workflow_id);
     spawn_tracked(
         executor,
         Role::Workflow,
@@ -2092,6 +2156,7 @@ pub(crate) fn spawn_execution(
         {
             let executor = Arc::clone(executor);
             async move {
+                let _active = active;
                 // The row's tag, which says how its input was written and so how the outcome is
                 // written back. A tag this SDK cannot read ends the execution with nothing
                 // recorded: with no encoding there is nothing to write the outcome in.

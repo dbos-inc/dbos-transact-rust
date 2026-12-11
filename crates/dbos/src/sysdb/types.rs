@@ -3672,6 +3672,9 @@ pub mod step_names {
     /// What the read of a single value records.
     pub const READ_STREAM_VALUE: &str = "DBOS.readStreamValue";
 
+    /// What storing an external object records, with the object's ref as its output.
+    pub const STORE_EXTERNAL_OBJECT: &str = "DBOS.storeExternalObject";
+
     /// The step name `set_event` records, which a replay compares against.
     pub const SET_EVENT: &str = "DBOS.setEvent";
 

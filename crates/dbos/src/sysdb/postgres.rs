@@ -3192,7 +3192,7 @@ impl PostgresSystemDatabase {
         conn: &mut sqlx::PgConnection,
         owner: WorkflowOwner<'_>,
     ) -> Result<DatabaseTime, Error> {
-        check_owner(
+        check_owner_in_table(
             conn,
             self.tables.workflow_status.as_str(),
             owner,
@@ -3511,41 +3511,6 @@ fn step_from_row(row: &sqlx::postgres::PgRow, workflow_id: &str) -> Result<StepR
             .try_get::<Option<i64>, _>("completed_at_epoch_ms")?
             .map(Timestamp::from_epoch_ms),
     })
-}
-
-/// [`check_owner_on`](PostgresSystemDatabase::check_owner_on), locking the row of `workflow_table`
-/// with `lock`.
-pub(crate) async fn check_owner(
-    conn: &mut sqlx::PgConnection,
-    workflow_table: &str,
-    owner: WorkflowOwner<'_>,
-    lock: &str,
-) -> Result<DatabaseTime, Error> {
-    // The clock in the outer select, over the locking one: in a flat locking `SELECT`
-    // PostgreSQL evaluates the select list in the scan, below the lock, so the reading
-    // would predate any wait for the lock and fall behind the database's clock by that wait.
-    let current: Option<(Option<String>, String, i64)> = sqlx::query_as(AssertSqlSafe(format!(
-        "SELECT owner_xid, status, {CLOCK_MS_SQL} FROM ( \
-                 SELECT owner_xid, status FROM {workflow_table} \
-                 WHERE workflow_uuid = $1 {lock} \
-             ) locked"
-    )))
-    .bind(owner.workflow_id)
-    .fetch_optional(&mut *conn)
-    .await?;
-    match current {
-        Some((_, status, _)) if status == WorkflowState::Cancelled.as_str() => {
-            Err(Error::WorkflowCancelled {
-                workflow_id: owner.workflow_id.to_owned(),
-            })
-        }
-        Some((Some(owner_xid), _, db_now)) if owner_xid == owner.owner_xid => {
-            Ok(DatabaseTime::read(db_now))
-        }
-        _ => Err(Error::WorkflowConflict {
-            workflow_id: owner.workflow_id.to_owned(),
-        }),
-    }
 }
 
 impl PostgresSystemDatabase {
@@ -10234,6 +10199,41 @@ impl PostgresSystemDatabase {
                 timing.started_at,
             )
             .await)
+    }
+}
+
+/// [`check_owner_on`](PostgresSystemDatabase::check_owner_on), against `workflow_table`: the quoted,
+/// schema-qualified `workflow_status` table, whose row it locks with `lock`.
+pub(crate) async fn check_owner_in_table(
+    conn: &mut sqlx::PgConnection,
+    workflow_table: &str,
+    owner: WorkflowOwner<'_>,
+    lock: &str,
+) -> Result<DatabaseTime, Error> {
+    // The clock in the outer select, over the locking one: in a flat locking `SELECT`
+    // PostgreSQL evaluates the select list in the scan, below the lock, so the reading
+    // would predate any wait for the lock and fall behind the database's clock by that wait.
+    let current: Option<(Option<String>, String, i64)> = sqlx::query_as(AssertSqlSafe(format!(
+        "SELECT owner_xid, status, {CLOCK_MS_SQL} FROM ( \
+                 SELECT owner_xid, status FROM {workflow_table} \
+                 WHERE workflow_uuid = $1 {lock} \
+             ) locked"
+    )))
+    .bind(owner.workflow_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    match current {
+        Some((_, status, _)) if status == WorkflowState::Cancelled.as_str() => {
+            Err(Error::WorkflowCancelled {
+                workflow_id: owner.workflow_id.to_owned(),
+            })
+        }
+        Some((Some(owner_xid), _, db_now)) if owner_xid == owner.owner_xid => {
+            Ok(DatabaseTime::read(db_now))
+        }
+        _ => Err(Error::WorkflowConflict {
+            workflow_id: owner.workflow_id.to_owned(),
+        }),
     }
 }
 

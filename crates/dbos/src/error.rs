@@ -603,6 +603,56 @@ pub enum Error<E = EngineOnly> {
         operation: Cow<'static, str>,
     },
 
+    /// No external store is configured for an external object: none at all, or not the one a
+    /// store names or a ref was stored in.
+    #[error(
+        "{}",
+        crate::external_storage::not_configured_message(store_id.as_deref(), configured)
+    )]
+    ExternalStoreNotConfigured {
+        /// The store asked for, if one was named.
+        store_id: Option<String>,
+        /// The IDs of the stores that are configured.
+        configured: Vec<String>,
+    },
+
+    /// An external object's ref names an object its store no longer holds.
+    #[error("External object {key} no longer exists in store {store_id}")]
+    ExternalObjectMissing {
+        /// The store the ref names.
+        store_id: String,
+        /// The object's key.
+        key: String,
+    },
+
+    /// An external object's bytes do not match its ref's size or SHA-256.
+    #[error("External object {key} in store {store_id} does not match its ref: {detail}")]
+    ExternalObjectIntegrity {
+        /// The store the ref names.
+        store_id: String,
+        /// The object's key.
+        key: String,
+        /// What did not match.
+        detail: String,
+    },
+
+    /// An external store failed to store or load an object.
+    #[error("External store {store_id} failed to {operation} {key}: {message}")]
+    ExternalStoreFailed {
+        /// The failing store.
+        store_id: String,
+        /// The object's key.
+        key: String,
+        /// What the store was doing: `store` or `load`.
+        operation: Cow<'static, str>,
+        /// What the store said.
+        message: String,
+        /// The store's own error, when this process is the one that met it.
+        #[serde(skip)]
+        #[source]
+        source: Option<Box<dyn std::error::Error + Send + Sync>>,
+    },
+
     /// The system database failed.
     ///
     /// Deliberately not a `#[from]`: that impl overlaps the blanket `From<E> for Error<E>` at
@@ -835,6 +885,38 @@ impl<E> Error<E> {
             Error::NotSupportedThroughConductor { operation } => {
                 Error::NotSupportedThroughConductor { operation }
             }
+            Error::ExternalStoreNotConfigured {
+                store_id,
+                configured,
+            } => Error::ExternalStoreNotConfigured {
+                store_id,
+                configured,
+            },
+            Error::ExternalObjectMissing { store_id, key } => {
+                Error::ExternalObjectMissing { store_id, key }
+            }
+            Error::ExternalObjectIntegrity {
+                store_id,
+                key,
+                detail,
+            } => Error::ExternalObjectIntegrity {
+                store_id,
+                key,
+                detail,
+            },
+            Error::ExternalStoreFailed {
+                store_id,
+                key,
+                operation,
+                message,
+                source,
+            } => Error::ExternalStoreFailed {
+                store_id,
+                key,
+                operation,
+                message,
+                source,
+            },
             Error::SystemDatabase(error) => Error::SystemDatabase(error),
         }
     }
