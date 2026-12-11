@@ -19229,3 +19229,290 @@ async fn a_timeout_cancel_clears_suspend_key() {
         "the key was kept"
     );
 }
+
+// --- Workflows suspended awaiting a result ---------------------------------------------------
+//
+// Written by hand like the suspended receivers above: a workflow awaiting others' results lists
+// itself in each one's `result_waiter_ids`, and is `SUSPENDED` with no wake time under the result
+// key of the one it awaits, or the wait-first key for several.
+
+/// Appends `waiter` to the `result_waiter_ids` of each of `targets`.
+async fn list_waiter(db: &support::TestDatabase, waiter: &str, targets: &[&str]) {
+    sqlx::query(
+        r#"UPDATE "dbos"."workflow_status"
+           SET result_waiter_ids = array_append(COALESCE(result_waiter_ids, ARRAY[]::TEXT[]), $1)
+           WHERE workflow_uuid = ANY($2)"#,
+    )
+    .bind(waiter)
+    .bind(targets)
+    .execute(&db.pool().await)
+    .await
+    .unwrap();
+}
+
+/// Starts `waiter` and suspends it awaiting `targets`, listed in each.
+async fn suspend_awaiting(
+    sys: &PostgresSystemDatabase,
+    db: &support::TestDatabase,
+    waiter: &str,
+    targets: &[&str],
+) {
+    sys.init_workflow(
+        &workflow(waiter),
+        None,
+        WorkflowIdReusePolicy::ReturnExisting,
+    )
+    .await
+    .unwrap();
+    let key = match targets {
+        [target] => format!("__dbos_result__:{target}"),
+        _ => "__dbos_wait_first__".to_owned(),
+    };
+    sqlx::query(
+        r#"UPDATE "dbos"."workflow_status"
+           SET status = 'SUSPENDED', suspend_key = $2, delay_until_epoch_ms = NULL,
+               owner_xid = NULL
+           WHERE workflow_uuid = $1"#,
+    )
+    .bind(waiter)
+    .bind(key)
+    .execute(&db.pool().await)
+    .await
+    .unwrap();
+    list_waiter(db, waiter, targets).await;
+}
+
+/// Asserts that each of `waiters` in `due` has the delay `woken`, and every other one none.
+async fn assert_woken(
+    db: &support::TestDatabase,
+    waiters: &[&str],
+    due: &[&str],
+    woken: Option<i64>,
+) {
+    for waiter in waiters {
+        let expected = if due.contains(waiter) { woken } else { None };
+        assert_eq!(delay_until(db, waiter).await, expected, "{waiter}");
+    }
+}
+
+/// **Every write that finishes a workflow wakes the workflows suspended awaiting its result**:
+/// success, error, a cancel and the cancel of a child in its cascade, the dead letter, the
+/// timeout sweep and a run's own timeout cancel each make due every listed waiter, whether it
+/// awaits that workflow alone or the first of several, and no other workflow's waiter. Nothing
+/// suspends awaiting a result on CockroachDB, so there the writes finish and wake nothing.
+#[tokio::test]
+async fn finishing_a_workflow_wakes_the_workflows_suspended_awaiting_its_result() {
+    let (sys, db) = sysdb().await;
+    let woken = match db.backend() {
+        Backend::Cockroach => None,
+        _ => Some(0),
+    };
+    for target in [
+        "wf-succeeds",
+        "wf-fails",
+        "wf-cancelled",
+        "wf-child",
+        "wf-dead-lettered",
+    ] {
+        sys.init_workflow(
+            &workflow(target),
+            None,
+            WorkflowIdReusePolicy::ReturnExisting,
+        )
+        .await
+        .unwrap();
+    }
+    for target in ["wf-times-out", "wf-swept"] {
+        sys.init_workflow(
+            &NewWorkflow {
+                deadline: Some(Timestamp::from_epoch_ms(1_000)),
+                ..workflow(target)
+            },
+            None,
+            WorkflowIdReusePolicy::ReturnExisting,
+        )
+        .await
+        .unwrap();
+    }
+    for setup in [
+        r#"UPDATE "dbos"."workflow_status" SET parent_workflow_id = 'wf-cancelled'
+           WHERE workflow_uuid = 'wf-child'"#,
+        r#"UPDATE "dbos"."workflow_status" SET recovery_attempts = 5
+           WHERE workflow_uuid = 'wf-dead-lettered'"#,
+    ] {
+        sqlx::query(setup).execute(&db.pool().await).await.unwrap();
+    }
+
+    let waiters = [
+        ("wf-awaits-success", vec!["wf-succeeds"]),
+        ("wf-also-awaits-success", vec!["wf-succeeds"]),
+        ("wf-awaits-first", vec!["wf-succeeds", "wf-fails"]),
+        ("wf-awaits-error", vec!["wf-fails"]),
+        ("wf-awaits-cancel", vec!["wf-cancelled"]),
+        ("wf-awaits-child", vec!["wf-child"]),
+        ("wf-awaits-dead-letter", vec!["wf-dead-lettered"]),
+        ("wf-awaits-timeout", vec!["wf-times-out"]),
+        ("wf-awaits-sweep", vec!["wf-swept"]),
+    ];
+    for (waiter, targets) in &waiters {
+        suspend_awaiting(&sys, &db, waiter, targets).await;
+    }
+    let waiters: Vec<&str> = waiters.iter().map(|(waiter, _)| *waiter).collect();
+    // The waiters woken so far: after each finish, its own and no others.
+    let mut due: Vec<&str> = Vec::new();
+
+    let owner = owner_token(&sys, "wf-succeeds").await;
+    assert_eq!(
+        sys.record_workflow_outcome("wf-succeeds", Outcome::Output(Some("1")), &owner)
+            .await
+            .unwrap(),
+        OutcomeWrite::Recorded
+    );
+    due.extend([
+        "wf-awaits-success",
+        "wf-also-awaits-success",
+        "wf-awaits-first",
+    ]);
+    assert_woken(&db, &waiters, &due, woken).await;
+
+    let owner = owner_token(&sys, "wf-fails").await;
+    assert_eq!(
+        sys.record_workflow_outcome("wf-fails", Outcome::Error("\"boom\""), &owner)
+            .await
+            .unwrap(),
+        OutcomeWrite::Recorded
+    );
+    due.push("wf-awaits-error");
+    assert_woken(&db, &waiters, &due, woken).await;
+
+    let mut cancelled = sys
+        .cancel_workflows(&["wf-cancelled"], true, None, None)
+        .await
+        .unwrap();
+    cancelled.sort();
+    assert_eq!(cancelled, ["wf-cancelled", "wf-child"]);
+    due.extend(["wf-awaits-cancel", "wf-awaits-child"]);
+    assert_woken(&db, &waiters, &due, woken).await;
+
+    assert_eq!(
+        sys.dead_letter_workflows(&["wf-dead-lettered"], 5)
+            .await
+            .unwrap(),
+        ["wf-dead-lettered"]
+    );
+    due.push("wf-awaits-dead-letter");
+    assert_woken(&db, &waiters, &due, woken).await;
+
+    let owner = owner_token(&sys, "wf-times-out").await;
+    assert!(
+        sys.cancel_if_timed_out("wf-times-out", &owner)
+            .await
+            .unwrap()
+    );
+    due.push("wf-awaits-timeout");
+    assert_woken(&db, &waiters, &due, woken).await;
+
+    assert_eq!(
+        sys.cancel_timed_out_workflows(10).await.unwrap(),
+        ["wf-swept"]
+    );
+    due.push("wf-awaits-sweep");
+    assert_woken(&db, &waiters, &due, woken).await;
+}
+
+/// **A finish wakes only the listed waiters still suspended on its result**, or on the first of a
+/// set. A listed waiter that is running, suspended on a receive, or suspended awaiting another
+/// workflow alone keeps its delay, and a workflow suspended under the finished workflow's key
+/// without being listed is not looked for. A listed waiter now awaiting the first of another set
+/// is woken, spuriously, since the wait-first key names no workflows. A `NULL` entry in the list
+/// is ignored rather than failing the finish.
+#[tokio::test]
+async fn a_finish_wakes_only_the_listed_waiters_suspended_on_its_result() {
+    let (sys, db) = sysdb().await;
+    const LATER: i64 = 4_000_000_000_000;
+    let woken = match db.backend() {
+        Backend::Cockroach => None,
+        _ => Some(0),
+    };
+    sys.init_workflow(
+        &workflow("wf-target"),
+        None,
+        WorkflowIdReusePolicy::ReturnExisting,
+    )
+    .await
+    .unwrap();
+    suspend_awaiting(&sys, &db, "wf-awaiting", &["wf-target"]).await;
+    start_and_set_status(&sys, &db, "wf-running", "PENDING", LATER).await;
+    suspend(&sys, &db, "wf-receiving", "approvals", LATER).await;
+    list_waiter(&db, "wf-running", &["wf-target"]).await;
+    list_waiter(&db, "wf-receiving", &["wf-target"]).await;
+    sys.init_workflow(
+        &workflow("wf-other"),
+        None,
+        WorkflowIdReusePolicy::ReturnExisting,
+    )
+    .await
+    .unwrap();
+    suspend_awaiting(&sys, &db, "wf-moved-on", &["wf-other"]).await;
+    list_waiter(&db, "wf-moved-on", &["wf-target"]).await;
+    sys.init_workflow(
+        &workflow("wf-another"),
+        None,
+        WorkflowIdReusePolicy::ReturnExisting,
+    )
+    .await
+    .unwrap();
+    suspend_awaiting(
+        &sys,
+        &db,
+        "wf-first-of-another",
+        &["wf-other", "wf-another"],
+    )
+    .await;
+    list_waiter(&db, "wf-first-of-another", &["wf-target"]).await;
+    suspend_awaiting(&sys, &db, "wf-unlisted", &["wf-target"]).await;
+    sqlx::query(
+        r#"UPDATE "dbos"."workflow_status"
+           SET result_waiter_ids =
+               array_append(array_remove(result_waiter_ids, 'wf-unlisted'), NULL)
+           WHERE workflow_uuid = 'wf-target'"#,
+    )
+    .execute(&db.pool().await)
+    .await
+    .unwrap();
+
+    assert_eq!(
+        sys.cancel_workflows(&["wf-target"], false, None, None)
+            .await
+            .unwrap(),
+        ["wf-target"]
+    );
+    assert_eq!(delay_until(&db, "wf-awaiting").await, woken, "not woken");
+    assert_eq!(
+        delay_until(&db, "wf-first-of-another").await,
+        woken,
+        "a waiter now awaiting the first of another set was not woken"
+    );
+    assert_eq!(
+        delay_until(&db, "wf-running").await,
+        Some(LATER),
+        "a running waiter was changed"
+    );
+    assert_eq!(
+        delay_until(&db, "wf-receiving").await,
+        Some(LATER),
+        "a waiter suspended on a receive was woken"
+    );
+    assert_eq!(
+        delay_until(&db, "wf-moved-on").await,
+        None,
+        "a waiter awaiting another workflow was woken"
+    );
+    assert_eq!(
+        delay_until(&db, "wf-unlisted").await,
+        None,
+        "a workflow not listed was woken"
+    );
+    let running = sys.get_workflow("wf-running").await.unwrap().unwrap();
+    assert_eq!(running.status, WorkflowState::Pending);
+}
