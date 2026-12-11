@@ -698,6 +698,14 @@ async fn due_at(db: &TestDatabase, workflow_id: &str) -> String {
     due.expect("no due time").to_string()
 }
 
+/// The database's clock, in epoch milliseconds.
+async fn database_now_ms(db: &TestDatabase) -> i64 {
+    sqlx::query_scalar("SELECT (EXTRACT(epoch FROM clock_timestamp()) * 1000)::bigint")
+        .fetch_one(&db.pool().await)
+        .await
+        .expect("read failed")
+}
+
 /// Registers "waits", which receives on [`TOPIC`] for an hour, with [`dbos::recv_suspend`] if
 /// `suspends` and with [`dbos::recv`] if not.
 fn register_receive(dbos: &DBOS, suspends: bool) -> WorkflowRef<(), Option<String>> {
@@ -872,6 +880,13 @@ async fn a_plain_sleep_resumes_as_a_suspended_sleep() {
     let dbos = DBOS::new(config);
     register_sleep(&dbos, true, HOUR);
     dbos.launch().await.expect("launch failed");
+    // The replay suspends only with more than a second left, so a slow restart could leave it
+    // nothing to suspend for. Refused here, rather than as a workflow that never suspends.
+    let left = wake.parse::<i64>().expect("not a wake time") - database_now_ms(&db).await;
+    assert!(
+        left > 3000,
+        "the restart was too slow: {left} ms of the sleep left"
+    );
     let handle = recovered::<()>(&dbos, "first", "switched").await;
     await_suspended(&reader, "switched").await;
     assert_eq!(due_at(&db, "switched").await, wake);
