@@ -577,10 +577,10 @@ async fn a_body_that_swallows_its_suspension_leaves_nothing_running() {
     assert!(before.elapsed() < DEADLINE / 2, "shutdown waited for it");
 }
 
-/// With suspend mode off, a wait that finished while it was on is replayed, and one that has not is
-/// refused.
+/// With suspend mode off, both calls are refused on a replay too, even of a wait that finished
+/// while it was on.
 #[dbos_test_support::test]
-async fn a_finished_wait_is_replayed_with_suspend_mode_off() {
+async fn a_suspending_call_is_refused_on_replay_with_suspend_mode_off() {
     let db = test_database().await;
     let register = |dbos: &DBOS| {
         dbos.register_workflow("waits", |()| async {
@@ -615,17 +615,10 @@ async fn a_finished_wait_is_replayed_with_suspend_mode_off() {
     });
     register(&dbos);
     dbos.launch().await.expect("launch failed");
-    let replayed = dbos
-        .fork::<Option<String>, EngineOnly>("original", 4)
-        .await
-        .expect("fork failed");
-    let found = within(replayed.result())
-        .await
-        .expect("the workflow failed");
-    assert_eq!(found, Some("to myself".to_owned()));
-    for unfinished in [1, 3] {
+    // Replaying everything, then from the receive, then from the sleep.
+    for start_step in [4, 1, 3] {
         let refused = dbos
-            .fork::<Option<String>, EngineOnly>("original", unfinished)
+            .fork::<Option<String>, EngineOnly>("original", start_step)
             .await
             .expect("fork failed");
         let refused = within(refused.result())

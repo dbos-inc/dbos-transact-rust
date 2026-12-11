@@ -126,8 +126,8 @@ where
 /// queue slot. For a sleep that may be long.
 ///
 /// Needs [`Config::suspend_mode`](crate::Config::suspend_mode), a Transact Enterprise feature, and
-/// is [`Error::Config`] without it, unless the sleep began in an earlier execution and is over. Only
-/// for workflow bodies: [`Error::NotInWorkflow`] elsewhere, and [`Error::InsideStep`] inside a step.
+/// is [`Error::Config`] without it, on a replay too. Only for workflow bodies:
+/// [`Error::NotInWorkflow`] elsewhere, and [`Error::InsideStep`] inside a step.
 /// A duration too long to record is [`Error::InvalidArgument`], as it is for [`sleep`].
 ///
 /// This returns [`Error::WorkflowSuspended`], which the workflow must return with `?`. Once the sleep
@@ -165,18 +165,10 @@ where
                 unreachable!("sleep_suspend is refused outside a workflow and inside a step")
             };
             let executor = ctx.executor();
-            let backend = executor.suspend_backend();
-            // With suspend mode off, a sleep recorded earlier may still be over.
-            if backend.is_none() {
-                let recorded = executor
-                    .sysdb()
-                    .check_step(ctx.workflow_id(), *step_id, step_names::SLEEP)
-                    .await
-                    .map_err(Error::from_sysdb)?;
-                if recorded.is_none() {
-                    return Err(suspend_mode_off("sleep_suspend"));
-                }
-            }
+            // Refused after the id is taken, so a workflow's steps keep their ids either way.
+            let Some(backend) = executor.suspend_backend() else {
+                return Err(suspend_mode_off("sleep_suspend"));
+            };
             let writer = StepWriter {
                 workflow_id: ctx.workflow_id(),
                 step_id: *step_id,
@@ -185,9 +177,6 @@ where
             let wake = record_wake(executor, writer, duration, "sleep_suspend").await?;
             let left = wake.arrives().saturating_duration_since(crate::rt::now());
             if left > LONGEST_SLEEP_IN_MEMORY {
-                let Some(backend) = backend else {
-                    return Err(suspend_mode_off("sleep_suspend"));
-                };
                 let wait = Wait::Sleep { until: wake.at };
                 if let Some(suspended) = suspend(ctx, backend.as_ref(), wait).await? {
                     return Err(suspended);

@@ -195,8 +195,8 @@ pub struct Config {
     /// Transact Enterprise feature, which needs [`enterprise`](Self::enterprise).
     ///
     /// **Turning it off fails the workflows that use it.** With it off, a workflow that reaches one
-    /// of those calls, for the first time or on a replay, gets [`Error::Config`](crate::Error::Config),
-    /// and returning that ends it `ERROR`. Only a wait that is already over replays.
+    /// of those calls gets [`Error::Config`](crate::Error::Config), on a replay too, even of a wait
+    /// that is over, and returning that ends it `ERROR`.
     ///
     /// Set it alike on every executor of an application. One executor of each application version
     /// re-enqueues the application's suspended workflows, and while every one of those has this off,

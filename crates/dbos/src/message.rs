@@ -294,8 +294,8 @@ where
 /// holds no queue slot until the message arrives or `timeout` passes. For a wait that may be long.
 ///
 /// Needs [`Config::suspend_mode`](crate::Config::suspend_mode), a Transact Enterprise feature, and
-/// is [`Error::Config`] without it, unless the receive already finished in an earlier execution. Only
-/// for workflow bodies: [`Error::NotInWorkflow`] elsewhere, and [`Error::InsideStep`] inside a step.
+/// is [`Error::Config`] without it, on a replay too. Only for workflow bodies:
+/// [`Error::NotInWorkflow`] elsewhere, and [`Error::InsideStep`] inside a step.
 ///
 /// Where it would wait, this returns [`Error::WorkflowSuspended`], which the workflow must return
 /// with `?`. A message on the topic or the end of the timeout re-enqueues the workflow, usually
@@ -329,7 +329,10 @@ where
             let StepPlacement::Recorded { ctx, step_id } = &placement else {
                 unreachable!("recv_suspend is refused outside a workflow and inside a step")
             };
-            // A recorded receive is replayed, with suspend mode off too.
+            // Refused after the ids are taken, so a workflow's steps keep their ids either way.
+            let Some(backend) = executor.suspend_backend() else {
+                return Err(suspend_mode_off("recv_suspend"));
+            };
             let recorded = executor
                 .sysdb()
                 .recorded_recv(StepCaller {
@@ -343,9 +346,6 @@ where
             if let Some(found) = recorded {
                 return decode_message(&executor, found);
             }
-            let Some(backend) = executor.suspend_backend() else {
-                return Err(suspend_mode_off("recv_suspend"));
-            };
             // A zero timeout waits for nothing.
             if !timeout.is_zero() {
                 let deadline = executor
