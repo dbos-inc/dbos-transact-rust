@@ -6631,6 +6631,19 @@ impl SystemDatabase for PostgresSystemDatabase {
         .await
     }
 
+    async fn recorded_recv(
+        &self,
+        caller: StepCaller<'_>,
+    ) -> Result<Option<Option<EncodedValue>>, Error> {
+        match self
+            .check_step(caller.workflow_id, caller.step_id, step_names::RECV)
+            .await?
+        {
+            Some(step) => replayed_read(step, caller, step_names::RECV).map(Some),
+            None => Ok(None),
+        }
+    }
+
     async fn record_recv_deadline(
         &self,
         owner: WorkflowOwner<'_>,

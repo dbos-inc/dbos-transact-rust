@@ -1187,6 +1187,16 @@ pub trait SystemDatabase: Send + Sync {
         duration: Duration,
     ) -> Result<WakeTime, Error>;
 
+    /// A [`recv`](Self::recv)'s replay, if it is recorded at `caller`'s step: `Some` with the
+    /// message it took, or `None` for its timeout. A recorded failure is the error. For a receive
+    /// that suspends its workflow, which must not suspend where the receive is over.
+    ///
+    /// A replay gate, as [`check_step`](Self::check_step) is, with its checks.
+    async fn recorded_recv(
+        &self,
+        caller: StepCaller<'_>,
+    ) -> Result<Option<Option<EncodedValue>>, Error>;
+
     /// Checkpoints the deadline of a [`recv`](Self::recv) ahead of it, returning the instant it
     /// passes: what `recv` itself records at `timeout_step_id`, and reads back there if this came
     /// first. For a receive that suspends its workflow, which needs the deadline before it would

@@ -329,31 +329,37 @@ where
             let StepPlacement::Recorded { ctx, step_id } = &placement else {
                 unreachable!("recv_suspend is refused outside a workflow and inside a step")
             };
-            // A recorded receive is replayed, with suspend mode off too, and a zero timeout waits for
-            // nothing.
+            // A recorded receive is replayed, with suspend mode off too.
             let recorded = executor
                 .sysdb()
-                .check_step(ctx.workflow_id(), *step_id, step_names::RECV)
+                .recorded_recv(StepCaller {
+                    workflow_id: ctx.workflow_id(),
+                    step_id: *step_id,
+                    codec: executor.serializer(),
+                    owner_xid: ctx.owner_xid(),
+                })
                 .await
                 .map_err(Error::from_sysdb)?;
-            if recorded.is_none() {
-                let Some(backend) = executor.suspend_backend() else {
-                    return Err(suspend_mode_off("recv_suspend"));
-                };
-                if !timeout.is_zero() {
-                    let deadline = executor
-                        .sysdb()
-                        .record_recv_deadline(ctx.owner(), timeout_step_id, timeout)
-                        .await
-                        .map_err(Error::from_sysdb)?;
-                    if deadline.arrives() > crate::rt::now() {
-                        let wait = Wait::Message {
-                            topic,
-                            deadline: deadline.at,
-                        };
-                        if let Some(suspended) = suspend(ctx, backend.as_ref(), wait).await? {
-                            return Err(suspended);
-                        }
+            if let Some(found) = recorded {
+                return decode_message(&executor, found);
+            }
+            let Some(backend) = executor.suspend_backend() else {
+                return Err(suspend_mode_off("recv_suspend"));
+            };
+            // A zero timeout waits for nothing.
+            if !timeout.is_zero() {
+                let deadline = executor
+                    .sysdb()
+                    .record_recv_deadline(ctx.owner(), timeout_step_id, timeout)
+                    .await
+                    .map_err(Error::from_sysdb)?;
+                if deadline.arrives() > crate::rt::now() {
+                    let wait = Wait::Message {
+                        topic,
+                        deadline: deadline.at,
+                    };
+                    if let Some(suspended) = suspend(ctx, backend.as_ref(), wait).await? {
+                        return Err(suspended);
                     }
                 }
             }
@@ -400,6 +406,18 @@ where
         )
         .await
         .map_err(Error::from_sysdb)?;
+    decode_message(executor, found)
+}
+
+/// A received message as `T`, or `None` for a receive that timed out.
+fn decode_message<T, E>(
+    executor: &crate::Executor,
+    found: Option<crate::sysdb::types::EncodedValue>,
+) -> crate::Result<Option<T>, E>
+where
+    T: DeserializeOwned,
+    E: DurableError,
+{
     match found {
         None => Ok(None),
         Some(found) => decode_tagged(
