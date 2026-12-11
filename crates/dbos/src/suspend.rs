@@ -49,7 +49,7 @@ pub(crate) fn suspend_mode_off<E>(operation: &'static str) -> Error<E> {
     ))
 }
 
-/// What a workflow suspends on.
+/// What a workflow suspends on. The times are on the database's clock.
 pub(crate) enum Wait<'a> {
     /// A message on this topic, or the deadline.
     Message {

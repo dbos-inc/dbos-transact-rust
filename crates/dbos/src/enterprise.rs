@@ -171,6 +171,9 @@ pub trait EnterpriseProvider: Send + Sync + 'static {
 
 /// Suspend mode's database operations.
 ///
+/// Every time here is on the database's clock: the `wake_at` a suspend is given, and the one a
+/// re-enqueue compares it with.
+///
 /// **Suspending** a `PENDING` workflow's row sets:
 ///
 /// - `status` to `SUSPENDED`;
