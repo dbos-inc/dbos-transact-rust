@@ -189,6 +189,14 @@ pub struct Config {
     /// How long the latest version must have been the latest before auto upgrade re-enqueues
     /// `PENDING` workflows of older versions. Zero, the default, waits for nothing.
     pub auto_upgrade_grace_period: Duration,
+
+    /// Whether a workflow may suspend while it waits, with
+    /// [`recv_suspend`](crate::recv_suspend) and [`sleep_suspend`](crate::sleep_suspend). A
+    /// Transact Enterprise feature.
+    ///
+    /// Set it alike on every executor of an application version. One of them re-enqueues suspended
+    /// workflows for all, so a workflow already suspended stays so while that one has this off.
+    pub suspend_mode: bool,
 }
 
 /// Hand-written so that no password, Conductor key, Transact Enterprise key, or credentials in
@@ -220,6 +228,7 @@ impl std::fmt::Debug for Config {
             auto_upgrade,
             auto_upgrade_interval,
             auto_upgrade_grace_period,
+            suspend_mode,
         } = self;
         f.debug_struct("Config")
             .field("app_name", app_name)
@@ -257,6 +266,7 @@ impl std::fmt::Debug for Config {
             .field("auto_upgrade", auto_upgrade)
             .field("auto_upgrade_interval", auto_upgrade_interval)
             .field("auto_upgrade_grace_period", auto_upgrade_grace_period)
+            .field("suspend_mode", suspend_mode)
             .finish()
     }
 }
@@ -293,6 +303,7 @@ impl Config {
             auto_upgrade: false,
             auto_upgrade_interval: None,
             auto_upgrade_grace_period: Duration::ZERO,
+            suspend_mode: false,
         }
     }
 

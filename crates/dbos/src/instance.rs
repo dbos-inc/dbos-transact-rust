@@ -10,7 +10,7 @@ use crate::background_jobs::BackgroundLease;
 use crate::config::Config;
 use crate::db_connection::{ApplicationConnection, DbConnection};
 use crate::enterprise::{
-    AutoUpgradeOptions, AutoUpgradePass, ConductorConnection, EnterpriseEngine,
+    AutoUpgradeOptions, AutoUpgradePass, ConductorConnection, EnterpriseEngine, SuspendBackend,
 };
 use crate::identity::{Environment, Identity};
 use crate::registry::{QualifiedWorkflowName, Registry, RegistrySnapshot};
@@ -49,6 +49,7 @@ pub struct Executor {
     background_lease: Arc<BackgroundLease>,
     auto_upgrade: Option<Arc<dyn AutoUpgradePass>>, // built at launch when a workflow is enrolled
     auto_upgrade_task: std::sync::Mutex<Option<crate::rt::JoinHandle<()>>>, // stopped by `close`
+    suspend_backend: Option<Arc<dyn SuspendBackend>>, // built at launch when suspend mode is on
     /// The Conductor client, if configured: built by [`start`](Self::start), stopped by
     /// [`close`](Self::close).
     conductor: std::sync::Mutex<Option<Box<dyn ConductorConnection>>>,
@@ -106,6 +107,7 @@ impl Executor {
         // Checked before anything is connected, so a refusal fails launch cleanly.
         crate::entitlements::require(&features, config, env).await?;
         let auto_upgrade = crate::auto_upgrade::enterprise(config, &auto_upgrade_workflows)?;
+        let suspend = crate::suspend::enterprise(config)?;
         let background_lease = Arc::new(BackgroundLease::default());
 
         let ApplicationConnection { db_conn, postgres } =
@@ -143,15 +145,21 @@ impl Executor {
                 )?)),
                 None => None,
             };
+            let suspend_backend = match suspend {
+                Some(enterprise) => Some(Arc::from(
+                    enterprise.provider().suspend(engine(postgres.clone()))?,
+                )),
+                None => None,
+            };
             let conductor = match conductor {
                 Some((enterprise, options)) => {
                     Some(enterprise.provider().conductor(engine(postgres), options)?)
                 }
                 None => None,
             };
-            Ok::<_, Error>((recovered, auto_upgrade, conductor))
+            Ok::<_, Error>((recovered, auto_upgrade, suspend_backend, conductor))
         };
-        let (recovered, auto_upgrade, conductor) = match prepared.await {
+        let (recovered, auto_upgrade, suspend_backend, conductor) = match prepared.await {
             Ok(prepared) => prepared,
             Err(error) => {
                 db_conn.close().await;
@@ -188,6 +196,7 @@ impl Executor {
             background_lease,
             auto_upgrade,
             auto_upgrade_task: std::sync::Mutex::default(),
+            suspend_backend,
             conductor: std::sync::Mutex::new(conductor),
         };
         Ok((executor, recovered))
@@ -275,6 +284,11 @@ impl Executor {
     /// The auto-upgrade pass, if a workflow is enrolled.
     pub(crate) fn auto_upgrade(&self) -> Option<&Arc<dyn AutoUpgradePass>> {
         self.auto_upgrade.as_ref()
+    }
+
+    /// Suspend mode's database operations, if it is on.
+    pub(crate) fn suspend_backend(&self) -> Option<&Arc<dyn SuspendBackend>> {
+        self.suspend_backend.as_ref()
     }
 
     /// Keeps the auto-upgrade loop's task, for [`close`](Self::close) to stop first.

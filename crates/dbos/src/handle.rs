@@ -349,8 +349,16 @@ where
         // replay does, and what that read finds is the await's answer, recorded below. A signal
         // is left as it is: an interrupted task, or an outcome write that failed, leaves the
         // parent for recovery. The row was created by this process, so a missing one was deleted.
+        //
+        // A suspended child's task ended early too, and the child has no outcome yet: the read
+        // waits for the one a later execution records.
         if !polled
-            && matches!(&outcome, Err(Failure::Control(failure)) if failure.control().is_none())
+            && matches!(
+                &outcome,
+                Err(Failure::Control(failure))
+                    if failure.control().is_none()
+                        || matches!(failure, Error::WorkflowSuspended { .. })
+            )
             && let Transport::Database(db_conn) = &self.transport
         {
             tracing::debug!(

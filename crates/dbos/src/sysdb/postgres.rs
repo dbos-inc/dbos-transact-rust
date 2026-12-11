@@ -3192,33 +3192,13 @@ impl PostgresSystemDatabase {
         conn: &mut sqlx::PgConnection,
         owner: WorkflowOwner<'_>,
     ) -> Result<DatabaseTime, Error> {
-        let workflow_table = self.tables.workflow_status.as_str();
-        // The clock in the outer select, over the locking one: in a flat `SELECT … FOR NO KEY
-        // UPDATE` PostgreSQL evaluates the select list in the scan, below the lock, so the reading
-        // would predate any wait for the lock and fall behind the database's clock by that wait.
-        let current: Option<(Option<String>, String, i64)> =
-            sqlx::query_as(AssertSqlSafe(format!(
-                "SELECT owner_xid, status, {CLOCK_MS_SQL} FROM ( \
-                     SELECT owner_xid, status FROM {workflow_table} \
-                     WHERE workflow_uuid = $1 FOR NO KEY UPDATE \
-                 ) locked"
-            )))
-            .bind(owner.workflow_id)
-            .fetch_optional(&mut *conn)
-            .await?;
-        match current {
-            Some((_, status, _)) if status == WorkflowState::Cancelled.as_str() => {
-                Err(Error::WorkflowCancelled {
-                    workflow_id: owner.workflow_id.to_owned(),
-                })
-            }
-            Some((Some(owner_xid), _, db_now)) if owner_xid == owner.owner_xid => {
-                Ok(DatabaseTime::read(db_now))
-            }
-            _ => Err(Error::WorkflowConflict {
-                workflow_id: owner.workflow_id.to_owned(),
-            }),
-        }
+        check_owner(
+            conn,
+            self.tables.workflow_status.as_str(),
+            owner,
+            "FOR NO KEY UPDATE",
+        )
+        .await
     }
 
     /// The one statement behind every recorded step, against a caller's connection.
@@ -3531,6 +3511,41 @@ fn step_from_row(row: &sqlx::postgres::PgRow, workflow_id: &str) -> Result<StepR
             .try_get::<Option<i64>, _>("completed_at_epoch_ms")?
             .map(Timestamp::from_epoch_ms),
     })
+}
+
+/// [`check_owner_on`](PostgresSystemDatabase::check_owner_on), locking the row of `workflow_table`
+/// with `lock`.
+pub(crate) async fn check_owner(
+    conn: &mut sqlx::PgConnection,
+    workflow_table: &str,
+    owner: WorkflowOwner<'_>,
+    lock: &str,
+) -> Result<DatabaseTime, Error> {
+    // The clock in the outer select, over the locking one: in a flat locking `SELECT`
+    // PostgreSQL evaluates the select list in the scan, below the lock, so the reading
+    // would predate any wait for the lock and fall behind the database's clock by that wait.
+    let current: Option<(Option<String>, String, i64)> = sqlx::query_as(AssertSqlSafe(format!(
+        "SELECT owner_xid, status, {CLOCK_MS_SQL} FROM ( \
+                 SELECT owner_xid, status FROM {workflow_table} \
+                 WHERE workflow_uuid = $1 {lock} \
+             ) locked"
+    )))
+    .bind(owner.workflow_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    match current {
+        Some((_, status, _)) if status == WorkflowState::Cancelled.as_str() => {
+            Err(Error::WorkflowCancelled {
+                workflow_id: owner.workflow_id.to_owned(),
+            })
+        }
+        Some((Some(owner_xid), _, db_now)) if owner_xid == owner.owner_xid => {
+            Ok(DatabaseTime::read(db_now))
+        }
+        _ => Err(Error::WorkflowConflict {
+            workflow_id: owner.workflow_id.to_owned(),
+        }),
+    }
 }
 
 impl PostgresSystemDatabase {
@@ -6648,6 +6663,22 @@ impl SystemDatabase for PostgresSystemDatabase {
             duration,
             SleepKind::Durable(caller.codec),
             caller.owner_xid,
+        )
+        .await
+    }
+
+    async fn record_recv_deadline(
+        &self,
+        owner: WorkflowOwner<'_>,
+        timeout_step_id: i32,
+        timeout: Duration,
+    ) -> Result<WakeTime, Error> {
+        self.checkpoint_sleep(
+            owner.workflow_id,
+            timeout_step_id,
+            timeout,
+            SleepKind::Deadline,
+            owner.owner_xid,
         )
         .await
     }

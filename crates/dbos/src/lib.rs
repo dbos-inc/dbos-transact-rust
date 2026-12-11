@@ -72,6 +72,7 @@
 //! | Checkpoint work | [`step`](crate::step()), [`step_with`], [`StepOptions`], [`PendingStep`] |
 //! | Race or wait for durable calls | [`select_step!`], [`select_workflow`](fn@crate::select_workflow), [`join_workflows`](fn@crate::join_workflows) |
 //! | Wait and communicate | [`sleep`](crate::sleep()), [`send`](crate::send()), [`recv`](crate::recv()), [`set_event`](crate::set_event()), [`get_event`](crate::get_event()) |
+//! | Wait for a long time without holding a task | [`recv_suspend`], [`sleep_suspend`], [`Config::suspend_mode`] |
 //! | Stream values from a workflow | [`write_stream`], [`close_stream`], [`read_stream`] |
 //! | Limit concurrency and rate | [`DBOS::register_queue`], [`QueueOptions`], [`QueueRequest`], [`Debouncer`] |
 //! | Run workflows on a schedule | [`Schedule`], [`ScheduleSpec`] |
@@ -351,6 +352,8 @@ mod step;
 #[cfg(feature = "engine")]
 mod stream;
 #[cfg(feature = "engine")]
+mod suspend;
+#[cfg(feature = "engine")]
 mod version;
 #[cfg(feature = "engine")]
 mod wait;
@@ -397,7 +400,7 @@ pub use management::{
 };
 #[cfg(feature = "engine")]
 pub use message::{
-    Forks, SendMessage, SendOptions, recv, send, send_bulk, send_bulk_with, send_with,
+    Forks, SendMessage, SendOptions, recv, recv_suspend, send, send_bulk, send_bulk_with, send_with,
 };
 #[cfg(feature = "engine")]
 pub use patch::{deprecate_patch, patch};
@@ -412,7 +415,7 @@ pub use serialization::{
     CustomSerializer, Payload, PayloadSlot, PortableWorkflowArgs, SerializationFormat, Serializer,
 };
 #[cfg(feature = "engine")]
-pub use sleep::sleep;
+pub use sleep::{sleep, sleep_suspend};
 #[cfg(feature = "engine")]
 pub use step::{ShouldRetry, StepOptions, step, step_with};
 #[cfg(feature = "engine")]
@@ -421,6 +424,8 @@ pub use stream::{
     WriteStreamOptions, close_stream, read_stream, read_stream_from, read_stream_value,
     write_stream, write_stream_with,
 };
+#[cfg(feature = "engine")]
+pub use suspend::PendingSuspend;
 #[cfg(feature = "engine")]
 pub use sysdb::types::{
     Change, IdleTransactionTimeout, PollingConcurrency, QualifiedWorkflowName, RateLimit,
@@ -643,7 +648,7 @@ pub mod __enterprise {
     pub use crate::enterprise::{
         AutoUpgradeOptions, AutoUpgradePass, ConductorConnection, ConductorOptions, EncodedEnqueue,
         EnterpriseEngine, EnterpriseProvider, EntitlementAnswer, EntitlementFailure,
-        EntitlementRequest, PostgresAccess, RequestHeader,
+        EntitlementRequest, PostgresAccess, RequestHeader, SuspendBackend,
     };
     pub use crate::remote::{ConductorClient, ConductorClientOptions};
     // The key the enterprise crate's advisory locks take, derived as the queue claims' keys are.

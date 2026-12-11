@@ -2322,6 +2322,10 @@ async fn execute(
             );
             return adopt_superseded(executor, workflow_id, slot).await;
         }
+        // The row is already `SUSPENDED`, for a later execution to finish.
+        Err(Failure::Control(Error::WorkflowSuspended {
+            workflow_id: suspended,
+        })) if suspended == workflow_id => return outcome,
         // A control signal is not the workflow's outcome, so this execution writes nothing
         // terminal. Where that leaves the row depends on the signal — PENDING for a later executor
         // after a shutdown or a lost connection — so the line reports what this

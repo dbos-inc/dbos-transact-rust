@@ -18640,8 +18640,8 @@ async fn a_hand_off_waits_for_an_owner_checked_write_to_commit() {
 
 // --- Suspended workflows ---------------------------------------------------------------------
 //
-// This build never suspends a workflow, so the rows here are written by hand, as an executor that
-// does would leave them: `SUSPENDED`, with the topic a receive waits on in `suspend_key` and its
+// Suspending takes the enterprise crate, so the rows here are written by hand, as it would leave
+// them: `SUSPENDED`, with the topic a receive waits on in `suspend_key` and its
 // timeout in `delay_until_epoch_ms`.
 
 /// Starts `id` and then sets its row to `status` by hand, with `delay_until_epoch_ms` set to

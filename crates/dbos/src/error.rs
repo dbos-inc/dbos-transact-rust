@@ -393,6 +393,19 @@ pub enum Error<E = EngineOnly> {
         workflow_id: String,
     },
 
+    /// The workflow was suspended, so this execution of it is over.
+    ///
+    /// What [`recv_suspend`](crate::recv_suspend) and [`sleep_suspend`](crate::sleep_suspend) return
+    /// where they would wait. **Return it from the workflow with `?`**: the workflow is `SUSPENDED`
+    /// in the database, another execution resumes it once what it waits for arrives, and nothing
+    /// this one does from here on is recorded. Code that awaits the workflow never sees this; it goes
+    /// on waiting for the workflow to finish.
+    #[error("the workflow {workflow_id} was suspended")]
+    WorkflowSuspended {
+        /// The workflow that was suspended.
+        workflow_id: String,
+    },
+
     /// A workflow this one was **waiting on** was cancelled.
     ///
     /// Not [`WorkflowCancelled`](Self::WorkflowCancelled), and the distinction is the whole reason
@@ -757,6 +770,7 @@ impl<E> Error<E> {
                 data,
             },
             Error::WorkflowCancelled { workflow_id } => Error::WorkflowCancelled { workflow_id },
+            Error::WorkflowSuspended { workflow_id } => Error::WorkflowSuspended { workflow_id },
             Error::AwaitedWorkflowCancelled { workflow_id } => {
                 Error::AwaitedWorkflowCancelled { workflow_id }
             }
@@ -887,6 +901,9 @@ impl<E> Error<E> {
                 workflow_id: workflow_id.clone(),
             }),
             Error::Interrupted { workflow_id } => Some(Error::Interrupted {
+                workflow_id: workflow_id.clone(),
+            }),
+            Error::WorkflowSuspended { workflow_id } => Some(Error::WorkflowSuspended {
                 workflow_id: workflow_id.clone(),
             }),
             // Code that no longer matches the workflow's history: a recovery reached a different

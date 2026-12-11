@@ -1188,6 +1188,19 @@ pub trait SystemDatabase: Send + Sync {
         duration: Duration,
     ) -> Result<WakeTime, Error>;
 
+    /// Checkpoints the deadline of a [`recv`](Self::recv) ahead of it, returning the instant it
+    /// passes: what `recv` itself records at `timeout_step_id`, and reads back there if this came
+    /// first. For a receive that suspends its workflow, which needs the deadline before it would
+    /// wait.
+    ///
+    /// Not for a zero timeout, whose `recv` records no deadline.
+    async fn record_recv_deadline(
+        &self,
+        owner: types::WorkflowOwner<'_>,
+        timeout_step_id: i32,
+        timeout: Duration,
+    ) -> Result<WakeTime, Error>;
+
     /// Publishes a key/value on a workflow, for another workflow to read.
     ///
     /// Writes **three** rows in one transaction: the current value in `workflow_events`, a

@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use crate::checkpoint::{PendingStep, StepPlacement, StepWriter};
 use crate::error::{DurableError, Error};
+use crate::suspend::{LONGEST_SLEEP_IN_MEMORY, PendingSuspend, Wait};
 use crate::sysdb::types::{StepCaller, duration_to_ms, step_names};
 
 /// Waits for `duration`, resuming at the **original** wake time after a crash.
@@ -125,6 +126,74 @@ where
             Ok(())
         },
     )
+}
+
+/// [`sleep`], suspending the workflow while it sleeps: nothing of it stays in memory and it holds no
+/// queue slot. For a sleep that may be long.
+///
+/// Needs [`Config::suspend_mode`](crate::Config::suspend_mode), a Transact Enterprise feature, and
+/// is [`Error::Config`] without it. Only for workflow bodies: [`Error::NotInWorkflow`] elsewhere,
+/// and [`Error::InsideStep`] inside a step.
+///
+/// This returns [`Error::WorkflowSuspended`], which the workflow must return with `?`. Once the sleep
+/// is over the workflow is re-enqueued, usually within a second, and an execution replays it up to
+/// this call, which then returns at once. A sleep with a second or less left is waited out in memory
+/// instead.
+///
+/// It takes the step id [`sleep`] does and records the same step, so one may replace the other in a
+/// workflow's code while executions of it are in flight.
+///
+/// **Await it on its own**, for the reason [`PendingSuspend`] gives.
+///
+/// ```no_run
+/// # use std::time::Duration;
+/// # async fn remind() -> dbos::Result<()> { Ok(()) }
+/// async fn reminder(_: ()) -> dbos::Result<()> {
+///     dbos::sleep_suspend(Duration::from_secs(24 * 60 * 60)).await?;
+///     dbos::step("remind", remind).await
+/// }
+/// ```
+pub fn sleep_suspend<E>(duration: Duration) -> PendingSuspend<'static, (), E>
+where
+    E: DurableError + 'static,
+{
+    // Both refusals come before the step id is taken.
+    let built = duration_to_ms("duration", duration)
+        .map_err(|error| Error::refused_argument("sleep_suspend", error))
+        .and_then(|_| crate::suspend::suspendable("sleep_suspend"))
+        .map(|ctx| ((), StepPlacement::at(ctx)));
+    PendingSuspend::from_step(PendingStep::placed(
+        step_names::SLEEP,
+        built,
+        move |(), placement| async move {
+            let StepPlacement::Recorded { ctx, step_id } = &placement else {
+                unreachable!("sleep_suspend is refused outside a workflow and inside a step")
+            };
+            let executor = ctx.executor();
+            let wake = executor
+                .sysdb()
+                .record_sleep(
+                    StepCaller {
+                        workflow_id: ctx.workflow_id(),
+                        step_id: *step_id,
+                        codec: executor.serializer(),
+                        owner_xid: ctx.owner_xid(),
+                    },
+                    duration,
+                )
+                .await
+                .map_err(|error| Error::refused_argument("sleep_suspend", error))?;
+            let left = wake.arrives().saturating_duration_since(crate::rt::now());
+            if left > LONGEST_SLEEP_IN_MEMORY {
+                let wait = Wait::Sleep { until: wake.at };
+                if let Some(suspended) = crate::suspend::suspend(ctx, wait).await? {
+                    return Err(suspended);
+                }
+            }
+            crate::rt::sleep_until(wake.arrives()).await;
+            Ok(())
+        },
+    ))
 }
 
 #[cfg(test)]
