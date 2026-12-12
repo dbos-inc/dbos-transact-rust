@@ -957,3 +957,46 @@ async fn a_name_holding_a_nul_is_refused() {
 
     dbos.shutdown().await;
 }
+
+/// **A NUL in a durable call's topic or key is refused at the call**, rather than sent to a
+/// database that would refuse it on every attempt. The workflow gets the refusal back and goes on.
+#[dbos_test_support::test]
+async fn a_durable_call_given_a_nul_is_refused() {
+    let db = test_database().await;
+    let dbos = DBOS::new(config("nul-call-app", &db));
+    let calls = dbos
+        .register_workflow("calls", async |()| {
+            let sent: dbos::Result<()> = dbos::send_with(
+                dbos::SendMessage {
+                    topic: Some("to\0pic"),
+                    ..dbos::SendMessage::new("nowhere", &1u32)
+                },
+                dbos::SendOptions::default(),
+            )
+            .await;
+            let set: dbos::Result<()> = dbos::set_event("k\0ey", &1u32).await;
+            let written: dbos::Result<()> = dbos::write_stream("str\0eam", &1u32).await;
+            Ok::<_, Error>(
+                [sent, set, written]
+                    .into_iter()
+                    .map(|result| format!("{result:?}"))
+                    .collect::<Vec<_>>(),
+            )
+        })
+        .unwrap();
+    dbos.launch().await.expect("launch failed");
+
+    let id = format!("nul-call-{}", uuid::Uuid::new_v4());
+    let refusals = dbos::__rt::timeout(Duration::from_secs(60), run_as(&calls, &id))
+        .await
+        .expect("a durable call given a NUL waited instead of failing")
+        .unwrap();
+    for refusal in refusals {
+        assert!(
+            refusal.starts_with("Err(") && refusal.contains("NUL"),
+            "{refusal}"
+        );
+    }
+
+    dbos.shutdown().await;
+}
