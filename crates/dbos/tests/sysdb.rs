@@ -19282,15 +19282,11 @@ async fn suspend_awaiting(
     list_waiter(db, waiter, targets).await;
 }
 
-/// Asserts that each of `waiters` in `due` has the delay `woken`, and every other one none.
-async fn assert_woken(
-    db: &support::TestDatabase,
-    waiters: &[&str],
-    due: &[&str],
-    woken: Option<i64>,
-) {
+/// Asserts that each of `waiters` in `due` is due now, with a delay of 0, and every other one has
+/// none.
+async fn assert_woken(db: &support::TestDatabase, waiters: &[&str], due: &[&str]) {
     for waiter in waiters {
-        let expected = if due.contains(waiter) { woken } else { None };
+        let expected = due.contains(waiter).then_some(0);
         assert_eq!(delay_until(db, waiter).await, expected, "{waiter}");
     }
 }
@@ -19298,15 +19294,10 @@ async fn assert_woken(
 /// **Every write that finishes a workflow wakes the workflows suspended awaiting its result**:
 /// success, error, a cancel and the cancel of a child in its cascade, the dead letter, the
 /// timeout sweep and a run's own timeout cancel each make due every listed waiter, whether it
-/// awaits that workflow alone or the first of several, and no other workflow's waiter. Nothing
-/// suspends awaiting a result on CockroachDB, so there the writes finish and wake nothing.
+/// awaits that workflow alone or the first of several, and no other workflow's waiter.
 #[tokio::test]
 async fn finishing_a_workflow_wakes_the_workflows_suspended_awaiting_its_result() {
     let (sys, db) = sysdb().await;
-    let woken = match db.backend() {
-        Backend::Cockroach => None,
-        _ => Some(0),
-    };
     for target in [
         "wf-succeeds",
         "wf-fails",
@@ -19373,7 +19364,7 @@ async fn finishing_a_workflow_wakes_the_workflows_suspended_awaiting_its_result(
         "wf-also-awaits-success",
         "wf-awaits-first",
     ]);
-    assert_woken(&db, &waiters, &due, woken).await;
+    assert_woken(&db, &waiters, &due).await;
 
     let owner = owner_token(&sys, "wf-fails").await;
     assert_eq!(
@@ -19383,7 +19374,7 @@ async fn finishing_a_workflow_wakes_the_workflows_suspended_awaiting_its_result(
         OutcomeWrite::Recorded
     );
     due.push("wf-awaits-error");
-    assert_woken(&db, &waiters, &due, woken).await;
+    assert_woken(&db, &waiters, &due).await;
 
     let mut cancelled = sys
         .cancel_workflows(&["wf-cancelled"], true, None, None)
@@ -19392,7 +19383,7 @@ async fn finishing_a_workflow_wakes_the_workflows_suspended_awaiting_its_result(
     cancelled.sort();
     assert_eq!(cancelled, ["wf-cancelled", "wf-child"]);
     due.extend(["wf-awaits-cancel", "wf-awaits-child"]);
-    assert_woken(&db, &waiters, &due, woken).await;
+    assert_woken(&db, &waiters, &due).await;
 
     assert_eq!(
         sys.dead_letter_workflows(&["wf-dead-lettered"], 5)
@@ -19401,7 +19392,7 @@ async fn finishing_a_workflow_wakes_the_workflows_suspended_awaiting_its_result(
         ["wf-dead-lettered"]
     );
     due.push("wf-awaits-dead-letter");
-    assert_woken(&db, &waiters, &due, woken).await;
+    assert_woken(&db, &waiters, &due).await;
 
     let owner = owner_token(&sys, "wf-times-out").await;
     assert!(
@@ -19410,14 +19401,14 @@ async fn finishing_a_workflow_wakes_the_workflows_suspended_awaiting_its_result(
             .unwrap()
     );
     due.push("wf-awaits-timeout");
-    assert_woken(&db, &waiters, &due, woken).await;
+    assert_woken(&db, &waiters, &due).await;
 
     assert_eq!(
         sys.cancel_timed_out_workflows(10).await.unwrap(),
         ["wf-swept"]
     );
     due.push("wf-awaits-sweep");
-    assert_woken(&db, &waiters, &due, woken).await;
+    assert_woken(&db, &waiters, &due).await;
 }
 
 /// **A finish wakes only the listed waiters still suspended on its result**, or on the first of a
@@ -19430,10 +19421,6 @@ async fn finishing_a_workflow_wakes_the_workflows_suspended_awaiting_its_result(
 async fn a_finish_wakes_only_the_listed_waiters_suspended_on_its_result() {
     let (sys, db) = sysdb().await;
     const LATER: i64 = 4_000_000_000_000;
-    let woken = match db.backend() {
-        Backend::Cockroach => None,
-        _ => Some(0),
-    };
     sys.init_workflow(
         &workflow("wf-target"),
         None,
@@ -19487,10 +19474,10 @@ async fn a_finish_wakes_only_the_listed_waiters_suspended_on_its_result() {
             .unwrap(),
         ["wf-target"]
     );
-    assert_eq!(delay_until(&db, "wf-awaiting").await, woken, "not woken");
+    assert_eq!(delay_until(&db, "wf-awaiting").await, Some(0), "not woken");
     assert_eq!(
         delay_until(&db, "wf-first-of-another").await,
-        woken,
+        Some(0),
         "a waiter now awaiting the first of another set was not woken"
     );
     assert_eq!(

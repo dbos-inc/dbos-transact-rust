@@ -3384,7 +3384,6 @@ impl PostgresSystemDatabase {
     async fn cancel_batch<S>(
         &self,
         conn: &mut sqlx::PgConnection,
-        dialect: migrations::Dialect,
         workflow_ids: &[S],
     ) -> Result<Vec<String>, Error>
     where
@@ -3400,7 +3399,7 @@ impl PostgresSystemDatabase {
             set = cancelled_set_sql(),
         )))
         .bind(ids);
-        self.finish_workflows(conn, dialect, cancel).await
+        self.finish_workflows(conn, cancel).await
     }
 
     /// The workflows whose parent is one of these.
@@ -3833,13 +3832,10 @@ impl PostgresSystemDatabase {
     /// [`FINISHED_RETURNING`], on `conn`, then wakes the workflows suspended awaiting their
     /// results. Returns the ids it moved.
     ///
-    /// The caller runs it in a transaction, so the wake commits with the write that warrants it,
-    /// and resolves `dialect` before opening that transaction: an unresolved one would be asked on
-    /// a second connection while this one is held.
+    /// The caller runs it in a transaction, so the wake commits with the write that warrants it.
     async fn finish_workflows(
         &self,
         conn: &mut sqlx::PgConnection,
-        dialect: migrations::Dialect,
         write: sqlx::query::Query<'_, sqlx::Postgres, sqlx::postgres::PgArguments>,
     ) -> Result<Vec<String>, Error> {
         let finished = write
@@ -3848,15 +3844,12 @@ impl PostgresSystemDatabase {
             .iter()
             .map(finished_from_row)
             .collect::<Result<Vec<_>, _>>()?;
-        if dialect == migrations::Dialect::Postgres {
-            self.wake_result_waiters(conn, &finished).await?;
-        }
+        self.wake_result_waiters(conn, &finished).await?;
         Ok(finished.into_iter().map(|f| f.workflow_id).collect())
     }
 
     /// Wakes the workflows `SUSPENDED` awaiting the results of `finished`, in the transaction
-    /// that finished them: a `delay_until_epoch_ms` of 0 makes a waiter due again. Postgres only:
-    /// no workflow suspends awaiting a result on CockroachDB.
+    /// that finished them: a `delay_until_epoch_ms` of 0 makes a waiter due again.
     ///
     /// A listed waiter is woken only while it is `SUSPENDED` under the result key of a workflow
     /// that lists it, or under the wait-first key. That key names no workflows, so a waiter that
@@ -3878,7 +3871,9 @@ impl PostgresSystemDatabase {
     /// key rather than scan `idx_workflow_status_suspended`.
     ///
     /// No waiter is missed: one that lists itself after the finish took the row it awaits waits
-    /// for this transaction, and then finds the workflow finished. A finish and a waiter listing
+    /// for this transaction, and then finds the workflow finished. On CockroachDB, at
+    /// `SERIALIZABLE`, the two may instead conflict on the awaited row, and the one retried finds
+    /// the other. A finish and a waiter listing
     /// itself both take the awaited row before the waiter's, so they cannot deadlock. Two finishes
     /// can, when one holds a row the other wakes: a cancel cascade holds a parent awaiting its
     /// child when it takes the child, while the child's own finish holds the child when it wakes
@@ -5310,8 +5305,6 @@ impl SystemDatabase for PostgresSystemDatabase {
         let (output, error) = outcome.columns();
 
         with_retry(&self.retry, "record_workflow_outcome", move || async move {
-            // Resolved before the transaction: see `finish_workflows`.
-            let dialect = self.dialect().await?;
             let mut tx = pool.begin().await?;
 
             // The `status = 'PENDING'` and owner predicates are the whole mechanism: an execution
@@ -5342,7 +5335,7 @@ impl SystemDatabase for PostgresSystemDatabase {
             .bind(workflow_id)
             .bind(outcome.status().as_str())
             .bind(owner_xid);
-            let updated = self.finish_workflows(&mut tx, dialect, finish).await?;
+            let updated = self.finish_workflows(&mut tx, finish).await?;
 
             if updated.is_empty() {
                 tracing::debug!(
@@ -5780,7 +5773,6 @@ impl SystemDatabase for PostgresSystemDatabase {
         let (workflow_table, pool) = (workflow_table.as_str(), &self.pool);
         with_retry(&self.retry, "dead_letter_workflows", move || async move {
             // In a transaction with the wake of the workflows suspended awaiting their results.
-            let dialect = self.dialect().await?;
             let mut tx = pool.begin().await?;
             let dead_letter = sqlx::query(AssertSqlSafe(format!(
                 "UPDATE {workflow_table} \
@@ -5793,7 +5785,7 @@ impl SystemDatabase for PostgresSystemDatabase {
             )))
             .bind(workflow_ids)
             .bind(min_recovery_attempts);
-            let ids = self.finish_workflows(&mut tx, dialect, dead_letter).await?;
+            let ids = self.finish_workflows(&mut tx, dead_letter).await?;
             tx.commit().await?;
             Ok(ids)
         })
@@ -5805,7 +5797,6 @@ impl SystemDatabase for PostgresSystemDatabase {
         let (workflow_table, pool) = (workflow_table.as_str(), &self.pool);
         with_retry(&self.retry, "cancel_if_timed_out", move || async move {
             // In a transaction with the wake of the workflows suspended awaiting its result.
-            let dialect = self.dialect().await?;
             let mut tx = pool.begin().await?;
             let cancel = sqlx::query(AssertSqlSafe(format!(
                 "UPDATE {workflow_table} SET {set} \
@@ -5816,7 +5807,7 @@ impl SystemDatabase for PostgresSystemDatabase {
             )))
             .bind(workflow_id)
             .bind(owner_xid);
-            let moved = self.finish_workflows(&mut tx, dialect, cancel).await?;
+            let moved = self.finish_workflows(&mut tx, cancel).await?;
             tx.commit().await?;
             Ok(!moved.is_empty())
         })
@@ -5835,12 +5826,11 @@ impl SystemDatabase for PostgresSystemDatabase {
                 // The cutoff is read per attempt, so a retry cancels whatever has since expired.
                 // In a transaction with the wake of the workflows suspended awaiting their
                 // results.
-                let dialect = self.dialect().await?;
                 let mut tx = pool.begin().await?;
                 let sweep = sqlx::query(AssertSqlSafe(timed_out_sweep_sql(workflow_table)))
                     .bind(application_name)
                     .bind(limit);
-                let cancelled = self.finish_workflows(&mut tx, dialect, sweep).await?;
+                let cancelled = self.finish_workflows(&mut tx, sweep).await?;
                 tx.commit().await?;
                 Ok(cancelled)
             },
@@ -5916,8 +5906,6 @@ impl SystemDatabase for PostgresSystemDatabase {
         // without the transaction a failed attempt would leave part of the tree cancelled and
         // invisible to the next one, and the ids would have to survive the retry in a `Mutex`.
         let cancelled = with_retry(&self.retry, "cancel_workflows", move || async move {
-            // Resolved before the transaction: see `finish_workflows`.
-            let dialect = self.dialect().await?;
             self.run_transactional_step(
                 caller,
                 step_names::CANCEL_WORKFLOW,
@@ -5936,7 +5924,7 @@ impl SystemDatabase for PostgresSystemDatabase {
                     // still running can commit a child after `direct_children` has passed its
                     // level. Each level's read simply takes a later snapshot than the last. See
                     // the trait method.
-                    let mut cancelled = self.cancel_batch(&mut tx, dialect, workflow_ids).await?;
+                    let mut cancelled = self.cancel_batch(&mut tx, workflow_ids).await?;
                     if !cancel_children {
                         return Ok((tx, cancelled));
                     }
@@ -5968,7 +5956,7 @@ impl SystemDatabase for PostgresSystemDatabase {
                                 ),
                             });
                         }
-                        cancelled.extend(self.cancel_batch(&mut tx, dialect, &frontier).await?);
+                        cancelled.extend(self.cancel_batch(&mut tx, &frontier).await?);
                         let children = self.direct_children(&mut tx, &frontier).await?;
                         frontier = children
                             .into_iter()
