@@ -72,7 +72,7 @@
 //! | Checkpoint work | [`step`](crate::step()), [`step_with`], [`StepOptions`], [`PendingStep`] |
 //! | Race or wait for durable calls | [`select_step!`], [`select_workflow`](fn@crate::select_workflow), [`join_workflows`](fn@crate::join_workflows) |
 //! | Wait and communicate | [`sleep`](crate::sleep()), [`send`](crate::send()), [`recv`](crate::recv()), [`set_event`](crate::set_event()), [`get_event`](crate::get_event()) |
-//! | Wait for a long time without holding a task | [`recv_suspend`], [`sleep_suspend`], [`Config::suspend_mode`] |
+//! | Wait for a long time without holding a task | [`recv_suspend`], [`sleep_suspend`], [`WorkflowHandle::result_suspend`], [`select_workflow_suspend`], [`Config::suspend_mode`] |
 //! | Stream values from a workflow | [`write_stream`], [`close_stream`], [`read_stream`] |
 //! | Limit concurrency and rate | [`DBOS::register_queue`], [`QueueOptions`], [`QueueRequest`], [`Debouncer`] |
 //! | Run workflows on a schedule | [`Schedule`], [`ScheduleSpec`] |
@@ -168,8 +168,10 @@
 //!     top-level workflow with no parent, so each recovery that repeats the spawn starts another.
 //!   - Built inside the spawned task, [`send`](crate::send()), [`recv`](crate::recv()),
 //!     [`recv_suspend`](crate::recv_suspend()), [`sleep_suspend`](crate::sleep_suspend()),
-//!     [`set_event`](crate::set_event()), [`get_event`](crate::get_event()) and the management
-//!     functions fail with [`Error::NotInWorkflow`].
+//!     [`select_workflow_suspend`](crate::select_workflow_suspend()),
+//!     [`WorkflowHandle::result_suspend`], [`set_event`](crate::set_event()),
+//!     [`get_event`](crate::get_event()) and the management functions fail with
+//!     [`Error::NotInWorkflow`].
 //!   - Built in the workflow and awaited in the spawned task, any of them fails with
 //!     [`Error::StepBuiltElsewhere`].
 //!
@@ -192,8 +194,8 @@
 //!   - **Some calls don't belong in a join.** [`patch`](crate::patch()) and
 //!     [`deprecate_patch`](crate::deprecate_patch()) claim their positions when awaited, and
 //!     [`Debouncer::debounce`] can claim more when awaited, and
-//!     [`recv_suspend`](crate::recv_suspend()) and [`sleep_suspend`](crate::sleep_suspend()) can
-//!     end the execution the other calls run in: await each of those on its own.
+//!     the suspending calls, such as [`recv_suspend`](crate::recv_suspend()), can end the
+//!     execution the other calls run in: await each of those on its own.
 //! - `tokio::try_join!`, `futures::try_join!`, `futures::future::try_join_all` and
 //!   `futures_lite::future::try_zip`, under the same rules, **only when the error goes straight out
 //!   of the workflow**. These stop at the first failure and drop the rest, which makes them a race
@@ -460,7 +462,7 @@ pub use sysdb::types::{
 #[cfg(feature = "engine")]
 pub use tokio_util::sync::CancellationToken;
 #[cfg(feature = "engine")]
-pub use wait::{join_workflows, select_workflow};
+pub use wait::{join_workflows, select_workflow, select_workflow_suspend};
 
 /// Races these durable calls and runs the arm belonging to the one that finishes first.
 ///
@@ -527,8 +529,9 @@ pub use wait::{join_workflows, select_workflow};
 /// whose outcome the parent never learns. Start outside the race, and race the handle's
 /// [`result`](WorkflowHandle::result) — which observes rather than creates, and is the branch that
 /// was meant. A fork, a resume and a rewind hand back a [`PendingStart`] too: each sets a workflow
-/// running, so whether it runs would follow the race. A [`recv_suspend`] and a [`sleep_suspend`] are
-/// refused too: suspending ends the execution, and the other branches with it. The type stops only
+/// running, so whether it runs would follow the race. The suspending calls, such as
+/// [`recv_suspend`], are refused too: suspending ends the execution, and the other branches with
+/// it. The type stops only
 /// those. A losing branch
 /// that committed has still done its work, so a cancel, a delete, a delay brought forward, or a
 /// bulk fork or resume (which stay steps) are no better branches, though the type allows them.

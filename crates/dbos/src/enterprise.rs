@@ -177,8 +177,11 @@ pub trait EnterpriseProvider: Send + Sync + 'static {
 /// **Suspending** a `PENDING` workflow's row sets:
 ///
 /// - `status` to `SUSPENDED`;
-/// - `suspend_key` to the awaited topic, or NULL for a sleep. A send wakes the workflow by it;
-/// - `delay_until_epoch_ms` to `wake_at`. A send that wakes the workflow sets it to 0;
+/// - `suspend_key` to the awaited topic, NULL for a sleep, or for a wait on other workflows'
+///   results the key [`suspend_result`](SuspendBackend::suspend_result) is given. A send, or a
+///   finish of an awaited workflow, wakes the workflow by it;
+/// - `delay_until_epoch_ms` to `wake_at`, or NULL for a wait on results, which only a finish ends.
+///   A wake sets it to 0;
 /// - `owner_xid` to NULL, so nothing the ending execution still writes can land;
 /// - `updated_at` to now.
 ///
@@ -219,6 +222,27 @@ pub trait SuspendBackend: Send + Sync + 'static {
         owner: WorkflowOwner<'_>,
         wake_at: Timestamp,
     ) -> std::result::Result<(), crate::sysdb::Error>;
+
+    /// Suspends a workflow until one of `awaited` finishes, returning whether it did: not where one
+    /// of them has finished already or does not exist. `awaited` is sorted, has no repeats, and does
+    /// not hold the suspending workflow. A finish wakes the workflows listed in its
+    /// `result_waiter_ids` that are suspended under `suspend_key`.
+    ///
+    /// Locks the awaited workflows' rows, in the order given, before the suspending workflow's own:
+    /// the order a finish takes them in. Adds the workflow to each awaited one's
+    /// `result_waiter_ids`, unless it is listed already.
+    ///
+    /// Only a terminal status (`SUCCESS`, `ERROR`, `CANCELLED`, `MAX_RECOVERY_ATTEMPTS_EXCEEDED`)
+    /// is finished. A status this SDK does not know may still finish, and wake the workflow then.
+    ///
+    /// No finish may be missed: one during the call either is seen here or wakes the suspended
+    /// workflow.
+    async fn suspend_result(
+        &self,
+        owner: WorkflowOwner<'_>,
+        awaited: &[&str],
+        suspend_key: &str,
+    ) -> std::result::Result<bool, crate::sysdb::Error>;
 
     /// Re-enqueues the suspended workflows that are due, of this application or of none, returning
     /// how many. Run once a pass by the background jobs, so it must not wait for a row another

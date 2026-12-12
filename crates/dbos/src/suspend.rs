@@ -1,12 +1,15 @@
 //! Suspend mode: a wait that ends the execution and leaves the workflow `SUSPENDED` in the
 //! database, holding no task and no queue slot, until what it waits for arrives.
 //!
-//! [`recv_suspend`](crate::recv_suspend) and [`sleep_suspend`](crate::sleep_suspend) record what
-//! [`recv`](crate::recv) and [`sleep`](crate::sleep()) do, then suspend the workflow where those
-//! would wait. The execution ends with [`Error::WorkflowSuspended`] and records no outcome. A
-//! message on the awaited topic, or the wait's end, makes the workflow due; the background jobs
-//! re-enqueue it, and the next execution replays up to the same call, which then finds the message
-//! or finds its time up.
+//! [`recv_suspend`](crate::recv_suspend), [`sleep_suspend`](crate::sleep_suspend),
+//! [`result_suspend`](crate::WorkflowHandle::result_suspend) and
+//! [`select_workflow_suspend`](crate::select_workflow_suspend) record what
+//! [`recv`](crate::recv), [`sleep`](crate::sleep()), [`result`](crate::WorkflowHandle::result) and
+//! [`select_workflow`](crate::select_workflow()) do, then suspend the workflow where those would
+//! wait. The execution ends with [`Error::WorkflowSuspended`] and records no outcome. A message on
+//! the awaited topic, the wait's end, or an awaited workflow's finish makes the workflow due; the
+//! background jobs re-enqueue it, and the next execution replays up to the same call, which then
+//! finds the message, its time up, or the finished workflow.
 //!
 //! A Transact Enterprise feature, turned on by [`Config::suspend_mode`]: the enterprise crate
 //! supplies the transactions, as a [`SuspendBackend`](crate::enterprise::SuspendBackend), and this
@@ -20,6 +23,7 @@ use std::time::Duration;
 use crate::checkpoint::PendingStep;
 use crate::context::Ctx;
 use crate::enterprise::SuspendBackend;
+use crate::sysdb::postgres::{WAIT_FIRST_SUSPEND_KEY, result_suspend_key};
 use crate::sysdb::types::{Timestamp, WorkflowOwner};
 use crate::{Config, Enterprise, Error, Result};
 
@@ -58,10 +62,14 @@ pub(crate) enum Wait<'a> {
     },
     /// This instant.
     Sleep { until: Timestamp },
+    /// The first of these workflows to finish. Repeats and the waiting workflow's own id are left
+    /// out; what is left may be empty, and then there is nothing to suspend on.
+    Result { awaited: &'a [&'a str] },
 }
 
 /// Suspends `ctx`'s workflow on `wait`, answering with the error that ends its execution, or `None`
-/// where a message is already there to receive.
+/// where the wait is already over: a message is there to receive, or an awaited workflow has
+/// finished.
 ///
 /// Suspending gives up the execution's ownership of the workflow, so a child's start the body began
 /// and dropped is waited for first: its write would otherwise be refused, with nobody to see it.
@@ -81,6 +89,21 @@ pub(crate) async fn suspend<E>(
             backend.suspend_recv(owner, topic, deadline).await
         }
         Wait::Sleep { until } => backend.suspend_sleep(owner, until).await.map(|()| true),
+        Wait::Result { awaited } => {
+            let mut awaited: Vec<&str> = awaited
+                .iter()
+                .copied()
+                .filter(|id| *id != ctx.workflow_id())
+                .collect();
+            awaited.sort_unstable();
+            awaited.dedup();
+            let suspend_key = match awaited.as_slice() {
+                [] => return Ok(None),
+                [only] => result_suspend_key(only),
+                _ => WAIT_FIRST_SUSPEND_KEY.to_owned(),
+            };
+            backend.suspend_result(owner, &awaited, &suspend_key).await
+        }
     };
     let suspended = match suspended {
         Ok(suspended) => suspended,

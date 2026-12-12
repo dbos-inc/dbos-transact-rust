@@ -170,10 +170,13 @@ use std::sync::Arc;
 use crate::checkpoint::{PendingStep, StepPlacement, StepPosition, revive};
 use crate::client::Transport;
 use crate::client_step::{AsValue, client_step, names as client_names};
+use crate::context::Ctx;
 use crate::db_connection::DbConnection;
+use crate::enterprise::SuspendBackend;
 use crate::error::{Error, Result};
 use crate::instance::DBOS;
 use crate::serialization::{decode_tagged, encode};
+use crate::suspend::{PendingSuspend, Wait, suspend, suspend_mode_off};
 use crate::sysdb::types::{Outcome, Timestamp, step_names};
 
 /// Waits until one of these workflows finishes, and reports **which**.
@@ -220,6 +223,51 @@ pub fn select_workflow<'a, E: crate::DurableError + 'a>(
     let built = StepPlacement::ambient_db_connection("select_workflow")
         .and_then(|db_conn| DbConnection::placed(&db_conn, "select_workflow"));
     DbConnection::pending_select_workflow(built, workflow_ids)
+}
+
+/// Waits until one of these workflows finishes, and reports which, as
+/// [`select_workflow`](fn@select_workflow) does, but suspends the calling workflow where that would
+/// wait in memory.
+///
+/// The calling workflow's execution then ends with [`Error::WorkflowSuspended`], which the body
+/// should return, as from [`recv_suspend`](crate::recv_suspend). The first of the workflows to
+/// finish makes the caller due, and its next execution replays up to this call, which then finds
+/// that one finished. Where one has finished already, or one names no row, it does not suspend,
+/// and waits as [`select_workflow`](fn@select_workflow) does.
+///
+/// It records what [`select_workflow`](fn@select_workflow) records, `DBOS.selectWorkflow` with the
+/// winner's id, so a workflow may switch between the two from one execution to the next.
+///
+/// Only a finish that wakes the workflows listed in its `result_waiter_ids` resumes the caller, as
+/// every finish this SDK writes does. A finish that does not leaves the caller suspended until it
+/// is resumed.
+///
+/// Suspend mode, a Transact Enterprise feature, must be on: [`Error::Config`] without it, on a
+/// replay too. Only for workflow bodies: [`Error::NotInWorkflow`] outside one, and
+/// [`Error::InsideStep`] inside a step.
+pub fn select_workflow_suspend<'a, E: crate::DurableError + 'a>(
+    workflow_ids: &'a [&'a str],
+) -> PendingSuspend<'a, String, E> {
+    const OPERATION: &str = "select_workflow_suspend";
+    let built = Ctx::require_workflow_body(OPERATION)
+        .and_then(|_| StepPlacement::ambient_db_connection(OPERATION))
+        .and_then(|db_conn| DbConnection::placed(&db_conn, OPERATION));
+    PendingSuspend::from_step(PendingStep::placed(
+        step_names::SELECT_WORKFLOW,
+        built,
+        move |db_conn, placement| async move {
+            let StepPlacement::Recorded { ctx, .. } = &placement else {
+                unreachable!("select_workflow_suspend is refused outside a workflow body")
+            };
+            // Refused after the id is taken, so a workflow's steps keep their ids either way.
+            let Some(backend) = ctx.executor().suspend_backend().map(Arc::clone) else {
+                return Err(suspend_mode_off(OPERATION));
+            };
+            DbConnection::select_workflow(&db_conn, placement, workflow_ids, Some(backend.as_ref()))
+                .await
+                .map_err(Error::lift)
+        },
+    ))
 }
 
 /// Waits until every one of these workflows has finished.
@@ -636,6 +684,7 @@ impl crate::Client {
                             &db_conn,
                             StepPlacement::Outside,
                             workflow_ids,
+                            None,
                         )
                         .await
                     }
@@ -721,7 +770,7 @@ impl DbConnection {
             step_names::SELECT_WORKFLOW,
             built,
             move |db_conn, placement| async move {
-                Self::select_workflow(&db_conn, placement, workflow_ids)
+                Self::select_workflow(&db_conn, placement, workflow_ids, None)
                     .await
                     .map_err(Error::lift)
             },
@@ -733,10 +782,14 @@ impl DbConnection {
     /// On the connection because that is what it needs — a poll interval, a serializer for the
     /// recorded winner, and the database — which is what lets a client reach it, and what makes
     /// this the one body all three surfaces run.
+    ///
+    /// With `suspending`, [`select_workflow_suspend`](fn@crate::select_workflow_suspend)'s, it
+    /// suspends the calling workflow where it would poll.
     pub(crate) async fn select_workflow(
         self: &Arc<Self>,
         placement: StepPlacement,
         workflow_ids: &[&str],
+        suspending: Option<&dyn SuspendBackend>,
     ) -> Result<String> {
         // The ids first, so the refusal below has them: `check` answers `Some` only where the
         // placement holds a step, so inside this arm they are known rather than defaulted.
@@ -819,6 +872,20 @@ impl DbConnection {
                 )
                 .await?;
             return Err(refused);
+        }
+        // A replay after the wake gets here again, and finds a finished member, so polls.
+        if let Some(backend) = suspending
+            && let StepPlacement::Recorded { ctx, .. } = &placement
+            && let Some(suspended) = suspend(
+                ctx,
+                backend,
+                Wait::Result {
+                    awaited: workflow_ids,
+                },
+            )
+            .await?
+        {
+            return Err(suspended);
         }
         // **A failed poll is the call's answer**, recorded so a replay returns it rather than
         // polling again and perhaps finding a winner. A signal or a transient failure is not.

@@ -2603,13 +2603,13 @@ fn cancelled_set_sql() -> String {
 
 /// The `suspend_key` of a workflow `SUSPENDED` awaiting `workflow_id`'s result. A format every SDK
 /// on the database writes and matches.
-fn result_suspend_key(workflow_id: &str) -> String {
+pub(crate) fn result_suspend_key(workflow_id: &str) -> String {
     format!("__dbos_result__:{workflow_id}")
 }
 
 /// The `suspend_key` of a workflow `SUSPENDED` awaiting the first of several workflows, which any
 /// one's completion wakes. Shared by every SDK, like [`result_suspend_key`].
-const WAIT_FIRST_SUSPEND_KEY: &str = "__dbos_wait_first__";
+pub(crate) const WAIT_FIRST_SUSPEND_KEY: &str = "__dbos_wait_first__";
 
 /// What a write that moves workflows to a terminal status returns, read by [`finished_from_row`].
 const FINISHED_RETURNING: &str = "workflow_uuid, result_waiter_ids";

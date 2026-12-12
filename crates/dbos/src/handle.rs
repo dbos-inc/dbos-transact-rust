@@ -12,9 +12,11 @@ use std::sync::Arc;
 
 use serde::de::DeserializeOwned;
 
+use crate::Executor;
 use crate::checkpoint::{PendingStep, StepPlacement, StepPosition, StepWriter};
 use crate::client::Transport;
 use crate::client_step::{AsValue, client_step, names as client_names};
+use crate::context::Ctx;
 use crate::db_connection::{DbConnection, Owner};
 use crate::error::EngineOnly;
 use crate::error::{DurableError, EncodedError, Error, Failure, Result};
@@ -23,6 +25,7 @@ use crate::rt::JoinHandle;
 use crate::serialization::{
     EncodedOutput, PayloadEncoding, Serializer, decode_tagged, encode_error,
 };
+use crate::suspend::{PendingSuspend, Wait, suspend, suspend_mode_off};
 use crate::sysdb::types::{Outcome, StepRecord, StepTiming, Timestamp, WorkflowStatus, step_names};
 
 /// A running — or finished — workflow, by id.
@@ -289,6 +292,56 @@ where
         PendingStep::placed(name, built, move |awaiting, _| self.settle(awaiting))
     }
 
+    /// Waits for the workflow to finish as [`result`](Self::result) does, but suspends the calling
+    /// workflow where that would wait in memory.
+    ///
+    /// The calling workflow's execution then ends with [`Error::WorkflowSuspended`], which the body
+    /// should return, as from [`recv_suspend`](crate::recv_suspend). This workflow's finish makes
+    /// the caller due, and its next execution replays up to this call, which then finds the
+    /// outcome. Where this workflow has finished already, or names no row, it does not suspend, and
+    /// waits as [`result`](Self::result) does.
+    ///
+    /// It records what [`result`](Self::result) records, `DBOS.getResult`, so a workflow may switch
+    /// between the two from one execution to the next.
+    ///
+    /// Only a finish that wakes the workflows listed in its `result_waiter_ids` resumes the caller,
+    /// as every finish this SDK writes does. A finish that does not leaves the caller suspended
+    /// until it is resumed.
+    ///
+    /// Suspend mode, a Transact Enterprise feature, must be on: [`Error::Config`] without it, on a
+    /// replay too. Only for workflow bodies: [`Error::NotInWorkflow`] outside one, and
+    /// [`Error::InsideStep`] inside a step. A [`Client`](crate::Client)'s handle cannot suspend:
+    /// [`Error::InvalidArgument`].
+    pub fn result_suspend<'a>(self) -> PendingSuspend<'a, R, E>
+    where
+        R: 'a,
+    {
+        let built = self.suspend_placement();
+        PendingSuspend::from_step(PendingStep::placed(
+            step_names::GET_RESULT,
+            built,
+            move |(executor, awaiting), _| self.settle_suspending(executor, awaiting),
+        ))
+    }
+
+    /// Where [`result_suspend`](Self::result_suspend) stands, or its refusal.
+    fn suspend_placement(&self) -> Result<((Arc<Executor>, ChildResultPlacement), StepPlacement)> {
+        const OPERATION: &str = "result_suspend";
+        let ctx = Ctx::require_workflow_body(OPERATION)?;
+        let db_conn = match &self.transport {
+            Transport::Database(db_conn) if db_conn.owner() == Owner::Application => db_conn,
+            _ => {
+                return Err(Error::InvalidArgument {
+                    operation: OPERATION.into(),
+                    detail: "a Client's handle cannot suspend: await `result` instead".to_owned(),
+                });
+            }
+        };
+        let awaiting = ChildResultPlacement::of(db_conn)?;
+        let placement = awaiting.placement().clone();
+        Ok(((Arc::clone(ctx.executor()), awaiting), placement))
+    }
+
     /// The await itself, once something polls it.
     ///
     /// Takes the [`ChildResultPlacement`] rather than building one, because the id it holds was
@@ -297,23 +350,61 @@ where
     /// start's and hand it here once the child exists: where an await stands is decided by the
     /// ambient context and the connection, and the handle has no say in either.
     pub(crate) async fn settle(self, awaiting: ChildResultPlacement) -> Result<R, E> {
-        if let Some(recorded) = awaiting
+        if let Some(recorded) = self.recorded(&awaiting).await? {
+            return recorded;
+        }
+        self.wait(awaiting).await
+    }
+
+    /// [`result_suspend`](Self::result_suspend)'s await, once something polls it: as
+    /// [`settle`](Self::settle), but suspending the calling workflow where it would wait.
+    async fn settle_suspending(
+        self,
+        executor: Arc<Executor>,
+        awaiting: ChildResultPlacement,
+    ) -> Result<R, E> {
+        // Refused after the id is taken, so a workflow's steps keep their ids either way.
+        let Some(backend) = executor.suspend_backend() else {
+            return Err(suspend_mode_off("result_suspend"));
+        };
+        if let Some(recorded) = self.recorded(&awaiting).await? {
+            return recorded;
+        }
+        let StepPlacement::Recorded { ctx, .. } = awaiting.placement() else {
+            unreachable!("result_suspend is refused outside a workflow body")
+        };
+        let awaited = [self.workflow_id.as_str()];
+        let wait = Wait::Result { awaited: &awaited };
+        if let Some(suspended) = suspend(ctx, backend.as_ref(), wait).await? {
+            return Err(suspended);
+        }
+        self.wait(awaiting).await
+    }
+
+    /// What this await recorded on an earlier execution, as the parent returned it then, if it
+    /// recorded anything.
+    async fn recorded(&self, awaiting: &ChildResultPlacement) -> Result<Option<Result<R, E>>, E> {
+        let Some(recorded) = awaiting
             .check(&self.transport, &self.workflow_id)
             .await
             .map_err(Error::lift)?
-        {
-            tracing::debug!(
-                workflow_id = self.workflow_id,
-                "the child's outcome was already recorded; the parent does not wait again"
-            );
-            return Self::interpret(
-                recorded,
-                self.transport.serializer(),
-                awaiting.recorder_serializer(),
-                &self.workflow_id,
-            );
-        }
+        else {
+            return Ok(None);
+        };
+        tracing::debug!(
+            workflow_id = self.workflow_id,
+            "the child's outcome was already recorded; the parent does not wait again"
+        );
+        Ok(Some(Self::interpret(
+            recorded,
+            self.transport.serializer(),
+            awaiting.recorder_serializer(),
+            &self.workflow_id,
+        )))
+    }
 
+    /// The await where nothing was recorded: waits for the outcome, and records it.
+    async fn wait(self, awaiting: ChildResultPlacement) -> Result<R, E> {
         let started_at = Timestamp::now();
         // Whether the outcome was read from the child's row rather than handed over by the task
         // that ran it here, which decides whether a failure to get it is the await's answer.

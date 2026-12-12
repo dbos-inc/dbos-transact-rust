@@ -191,8 +191,10 @@ pub struct Config {
     pub auto_upgrade_grace_period: Duration,
 
     /// Whether a workflow may suspend while it waits, with
-    /// [`recv_suspend`](crate::recv_suspend) and [`sleep_suspend`](crate::sleep_suspend). A
-    /// Transact Enterprise feature, which needs [`enterprise`](Self::enterprise).
+    /// [`recv_suspend`](crate::recv_suspend), [`sleep_suspend`](crate::sleep_suspend),
+    /// [`result_suspend`](crate::WorkflowHandle::result_suspend) and
+    /// [`select_workflow_suspend`](crate::select_workflow_suspend). A Transact Enterprise feature,
+    /// which needs [`enterprise`](Self::enterprise).
     ///
     /// **Turning it off fails the workflows that use it.** With it off, a workflow that reaches one
     /// of those calls gets [`Error::Config`](crate::Error::Config), on a replay too, even of a wait
