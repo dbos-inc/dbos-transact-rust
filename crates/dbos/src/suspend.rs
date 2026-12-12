@@ -132,7 +132,9 @@ pub(crate) async fn suspend<E>(
 }
 
 /// A wait that may suspend its workflow, has claimed its step ids, and has not run:
-/// [`recv_suspend`](crate::recv_suspend) or [`sleep_suspend`](crate::sleep_suspend).
+/// [`recv_suspend`](crate::recv_suspend), [`sleep_suspend`](crate::sleep_suspend),
+/// [`result_suspend`](crate::WorkflowHandle::result_suspend) or
+/// [`select_workflow_suspend`](crate::select_workflow_suspend).
 ///
 /// **Not a [`PendingStep`], so [`select_step!`](crate::select_step) does not accept it.** Suspending
 /// ends the execution, the race's other branches with it, and the workflow would then wait for this
@@ -152,8 +154,8 @@ pub(crate) async fn suspend<E>(
 /// **Await it on its own.** `tokio::join!` and `tokio::select!` take any future, so the type can't
 /// refuse them. A step still running beside this call can no longer record its result, so it runs
 /// again when the workflow resumes. `join!` also keeps the suspended execution alive, with its queue
-/// slot, until the step ends, and a message can resume the workflow meanwhile: the step's body then
-/// runs in both executions at once.
+/// slot, until the step ends, and a message, or a finish of the workflow it awaits, can resume the
+/// workflow meanwhile: the step's body then runs in both executions at once.
 #[must_use = "a durable call that is not awaited never runs, and has still spent the step ids it \
               claimed; await it"]
 pub struct PendingSuspend<'a, T, E = crate::EngineOnly>(PendingStep<'a, T, E>);

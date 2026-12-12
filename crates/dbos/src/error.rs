@@ -395,8 +395,9 @@ pub enum Error<E = EngineOnly> {
 
     /// The workflow was suspended, so this execution of it is over.
     ///
-    /// What [`recv_suspend`](crate::recv_suspend) and [`sleep_suspend`](crate::sleep_suspend) return
-    /// where they would wait. **Return it from the workflow with `?`**: the workflow is `SUSPENDED`
+    /// What [`recv_suspend`](crate::recv_suspend), [`sleep_suspend`](crate::sleep_suspend),
+    /// [`result_suspend`](crate::WorkflowHandle::result_suspend) and
+    /// [`select_workflow_suspend`](crate::select_workflow_suspend) return where they would wait. **Return it from the workflow with `?`**: the workflow is `SUSPENDED`
     /// in the database, another execution resumes it once what it waits for arrives, and nothing
     /// this one does from here on is recorded, though a step it goes on to run still has its side
     /// effects. Code that awaits the workflow never sees this; it goes

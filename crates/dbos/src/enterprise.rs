@@ -228,9 +228,17 @@ pub trait SuspendBackend: Send + Sync + 'static {
     /// not hold the suspending workflow. A finish wakes the workflows listed in its
     /// `result_waiter_ids` that are suspended under `suspend_key`.
     ///
-    /// Locks the awaited workflows' rows, in the order given, before the suspending workflow's own:
-    /// the order a finish takes them in. Adds the workflow to each awaited one's
+    /// Locks the awaited workflows' rows before the suspending workflow's own, the order a finish
+    /// of one of them takes the two in, and in one order across every call, so that two waits on
+    /// overlapping sets take them alike. Then checks that `owner` still owns its workflow, before
+    /// answering anything: where it does not, the answer is `WorkflowConflict` even where one of
+    /// them has finished, so a retry of a suspend whose commit was not acknowledged ends the
+    /// execution whatever has finished since. Adds the workflow to each awaited one's
     /// `result_waiter_ids`, unless it is listed already.
+    ///
+    /// A finish of several workflows at once may take rows in another order, as a cancellation of
+    /// the waiting workflow and its children does, or a finish that wakes a waiter this call also
+    /// awaits. The database breaks such a deadlock by failing one side, and its retry settles it.
     ///
     /// Only a terminal status (`SUCCESS`, `ERROR`, `CANCELLED`, `MAX_RECOVERY_ATTEMPTS_EXCEEDED`)
     /// is finished. A status this SDK does not know may still finish, and wake the workflow then.
