@@ -62,10 +62,21 @@ use testcontainers::runners::SyncRunner;
 use testcontainers::{Container, GenericImage, ImageExt};
 use tokio::sync::Mutex;
 
-/// Pinned: the oldest server the migrations must work on.
+/// The PostgreSQL image a run uses unless [`POSTGRES_IMAGE_ENV`] names another. Pinned, so a pull
+/// request's result doesn't change with a new release; the nightly job runs the other supported
+/// versions.
 const POSTGRES_IMAGE: (&str, &str) = ("postgres", "16");
-/// Pinned to one release line.
+/// The CockroachDB image a run uses unless [`COCKROACH_IMAGE_ENV`] names another. Pinned to one
+/// release line, as [`POSTGRES_IMAGE`] is.
 const COCKROACH_IMAGE: (&str, &str) = ("cockroachdb/cockroach", "latest-v26.2");
+
+/// Names the PostgreSQL image to test against, as `name:tag` (`postgres:18`), in place of the
+/// pinned default. Unset or empty, the default.
+pub const POSTGRES_IMAGE_ENV: &str = "DBOS_TEST_POSTGRES_IMAGE";
+/// Names the CockroachDB image to test against, as `name:tag`
+/// (`cockroachdb/cockroach:latest-v25.2`), in place of the pinned default. Unset or empty, the
+/// default.
+pub const COCKROACH_IMAGE_ENV: &str = "DBOS_TEST_COCKROACH_IMAGE";
 
 const POSTGRES_PORT: u16 = 5432;
 const COCKROACH_PORT: u16 = 26257;
@@ -138,6 +149,59 @@ impl Backend {
             Backend::Cockroach => COCKROACH_PORT,
         }
     }
+
+    /// The image this backend's server runs: the one its environment variable names, else the
+    /// pinned default.
+    fn image(self) -> Image {
+        let (var, default, example) = match self {
+            Backend::Postgres => (POSTGRES_IMAGE_ENV, POSTGRES_IMAGE, "postgres:18"),
+            Backend::Cockroach => (
+                COCKROACH_IMAGE_ENV,
+                COCKROACH_IMAGE,
+                "cockroachdb/cockroach:latest-v25.2",
+            ),
+        };
+        // Anything set but unusable panics rather than falling back, so a run labelled with one
+        // version never passes on the default.
+        let value = match std::env::var(var) {
+            Ok(value) => value,
+            Err(std::env::VarError::NotPresent) => String::new(),
+            Err(e) => panic!("{var} is unusable: {e}"),
+        };
+        if value.trim().is_empty() {
+            return Image {
+                name: default.0.to_owned(),
+                tag: default.1.to_owned(),
+            };
+        }
+        Image::parse(value.trim()).unwrap_or_else(|| {
+            panic!("{var}={value:?} is not an image as name:tag, such as {example}")
+        })
+    }
+}
+
+/// A container image, by name and tag.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Image {
+    name: String,
+    tag: String,
+}
+
+impl Image {
+    /// Parses `name:tag`. The tag is required: an untagged name would run whatever `latest` is
+    /// that day, which is the thing pinning exists to avoid. A registry with a port
+    /// (`localhost:5000/postgres:18`) is fine, since a tag holds no `/`.
+    fn parse(value: &str) -> Option<Self> {
+        let (name, tag) = value.rsplit_once(':')?;
+        (!name.is_empty() && !tag.is_empty() && !tag.contains('/')).then(|| Image {
+            name: name.to_owned(),
+            tag: tag.to_owned(),
+        })
+    }
+
+    fn parts(&self) -> (&str, &str) {
+        (&self.name, &self.tag)
+    }
 }
 
 /// Whether a `sqlx` error carries a particular SQLSTATE.
@@ -182,9 +246,23 @@ enum Baseline {
 /// The version row is dumped as data because a database that carries the schema but not the
 /// version is not migrated as far as anything else is concerned: the runner would read 0 and
 /// apply the corpus over the top of it.
+///
+/// **The dump must not name the database it came from.** CockroachDB v25.2's `SHOW CREATE
+/// FUNCTION` prints a PL/pgSQL body's table references with the database in front
+/// (`INSERT INTO dbos_test_0.dbos.workflow_status`), where v25.4 and later print
+/// `dbos.workflow_status`.
+/// Replayed as printed, a pooled database's functions would reach into the baseline's tables, which
+/// CockroachDB refuses: `dependent relation workflow_status cannot be from another database`. So
+/// the name is stripped from each function, and the finished dump is checked for any reference
+/// left, so that a server which qualifies something else fails here, naming it, rather than at
+/// replay with an error that names neither.
 async fn dump_schema(pool: &sqlx::PgPool, schema: &str) -> String {
     let quoted = quote_identifier(schema);
     let mut sql = String::new();
+    let database: String = sqlx::query_scalar("SELECT current_database()")
+        .fetch_one(pool)
+        .await
+        .expect("failed to read the baseline database's name");
 
     let tables: Vec<String> = sqlx::query_scalar("SHOW CREATE ALL TABLES")
         .fetch_all(pool)
@@ -214,9 +292,16 @@ async fn dump_schema(pool: &sqlx::PgPool, schema: &str) -> String {
         .await
         .unwrap_or_else(|e| panic!("failed to dump function {name}: {e}"));
         for definition in definitions {
-            sql.push_str(&definition);
+            sql.push_str(&strip_database(&definition, &database));
             sql.push_str(";\n");
         }
+    }
+
+    if let Some(line) = sql.lines().find(|line| names_database(line, &database)) {
+        panic!(
+            "the schema dump still names the baseline database {database}, so replaying it would \
+             tie every pooled database to the baseline's objects: {line}"
+        );
     }
 
     let version: i64 = sqlx::query_scalar(AssertSqlSafe(format!(
@@ -230,6 +315,46 @@ async fn dump_schema(pool: &sqlx::PgPool, schema: &str) -> String {
     ));
 
     sql
+}
+
+/// Whether `c` can continue an unquoted identifier.
+fn is_identifier_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '_' || c == '$'
+}
+
+/// `statement` with `database` removed wherever it qualifies a name, bare or quoted:
+/// `db.dbos.t` and `"db".dbos.t` both become `dbos.t`.
+///
+/// Only a whole identifier counts, so the baseline `dbos_test_1` leaves `dbos_test_10.x` alone.
+fn strip_database(statement: &str, database: &str) -> String {
+    let mut stripped = String::with_capacity(statement.len());
+    let mut copied = 0;
+    for (at, _) in statement.match_indices(database) {
+        let before = &statement[..at];
+        let after = &statement[at + database.len()..];
+        if at < copied || before.ends_with(is_identifier_char) {
+            continue;
+        }
+        let (start, end) = if before.ends_with('"') && after.starts_with("\".") {
+            (at - 1, at + database.len() + 2)
+        } else if !before.ends_with('"') && after.starts_with('.') {
+            (at, at + database.len() + 1)
+        } else {
+            continue;
+        };
+        stripped.push_str(&statement[copied..start]);
+        copied = end;
+    }
+    stripped.push_str(&statement[copied..]);
+    stripped
+}
+
+/// Whether `sql` holds `database` as a whole identifier.
+fn names_database(sql: &str, database: &str) -> bool {
+    sql.match_indices(database).any(|(at, _)| {
+        !sql[..at].ends_with(is_identifier_char)
+            && !sql[at + database.len()..].starts_with(is_identifier_char)
+    })
 }
 
 /// What one server spent getting ready, and what its tests spent on databases.
@@ -408,6 +533,11 @@ mod baseline_cache {
         hash
     }
 
+    /// What the harness does to a dump on top of what the server prints. Bump it whenever
+    /// `dump_schema` changes its output, so that no file an older harness wrote is read: the key
+    /// can't see the harness's code otherwise. 2: functions no longer name the baseline database.
+    const DUMP_FORMAT: u32 = 2;
+
     /// Everything that decides what the dumped schema looks like.
     ///
     /// The migration corpus is the substance. The schema name is in every rendered statement.
@@ -416,6 +546,7 @@ mod baseline_cache {
     /// dump into another is not a thing to do by accident.
     pub(super) fn key(image: (&str, &str)) -> u64 {
         let mut hash = fnv1a(DEFAULT_SCHEMA.as_bytes(), 0xcbf2_9ce4_8422_2325);
+        hash = fnv1a(&DUMP_FORMAT.to_le_bytes(), hash);
         hash = fnv1a(image.0.as_bytes(), hash);
         hash = fnv1a(image.1.as_bytes(), hash);
         // `true` for `use_listen_notify`, matching the runner call in `baseline`. It changes
@@ -504,6 +635,9 @@ mod baseline_cache {
 /// Dropping the last `Arc` removes the container.
 pub struct TestServer {
     backend: Backend,
+    /// What the container runs. Part of the CockroachDB baseline cache's key, because the dump's
+    /// syntax belongs to the server that produced it.
+    image: Image,
     host: String,
     port: u16,
     /// How many migrated databases may exist at once.
@@ -739,13 +873,14 @@ pub async fn skewed_database(seconds: i64) -> Option<TestDatabase> {
 impl TestServer {
     async fn start(backend: Backend) -> Self {
         let timings = Timings::new();
+        let image = backend.image();
         let booting = Instant::now();
         // Wrapped before anything else can fail, so that a panic from here on drops it off the
         // runtime rather than on this thread, where removal would panic again mid-unwind.
         let container = ServerContainer(Some(
-            off_runtime(move || match backend {
+            off_runtime(|| match backend {
                 Backend::Postgres => {
-                    GenericImage::new(POSTGRES_IMAGE.0, POSTGRES_IMAGE.1)
+                    GenericImage::new(&image.name, &image.tag)
                         .with_exposed_port(POSTGRES_PORT.tcp())
                         // The readiness poll below is the real gate. This message is only a
                         // cheap first filter: Postgres logs it once while initialising the
@@ -759,7 +894,7 @@ impl TestServer {
                         .start()
                 }
                 Backend::Cockroach => {
-                    GenericImage::new(COCKROACH_IMAGE.0, COCKROACH_IMAGE.1)
+                    GenericImage::new(&image.name, &image.tag)
                         .with_exposed_port(COCKROACH_PORT.tcp())
                         // An in-memory store, because nothing here outlives the container and
                         // CockroachDB's cost is dominated by DDL: the corpus is dozens of online
@@ -779,7 +914,12 @@ impl TestServer {
                         .start()
                 }
             })
-            .expect("failed to start the database container — is Docker running?"),
+            .unwrap_or_else(|e| {
+                panic!(
+                    "failed to start a {}:{} container — is Docker running? {e}",
+                    image.name, image.tag
+                )
+            }),
         ));
         Timings::add(&timings.boot_nanos, booting.elapsed());
 
@@ -798,6 +938,7 @@ impl TestServer {
 
         let server = TestServer {
             backend,
+            image,
             host,
             port,
             permits: Arc::new(tokio::sync::Semaphore::new(POOL_SIZE)),
@@ -967,7 +1108,7 @@ impl TestServer {
                 // test binary after the first its corpus run. Cheap enough to be worth trying
                 // before starting a database: a file read against ~19s of online DDL.
                 let cache = (self.backend == Backend::Cockroach)
-                    .then(|| baseline_cache::path(COCKROACH_IMAGE))
+                    .then(|| baseline_cache::path(self.image.parts()))
                     .flatten();
                 if let Some(path) = cache.as_deref()
                     && let Some(sql) = baseline_cache::load(path)
@@ -1545,5 +1686,65 @@ pub fn step_caller<'a>(
         step_id,
         codec: &TestCodec,
         owner_xid,
+    }
+}
+
+#[cfg(test)]
+mod dump_tests {
+    use super::{Image, names_database, strip_database};
+
+    #[test]
+    fn strips_the_database_where_it_qualifies_a_name() {
+        let body = "INSERT INTO dbos_test_0.dbos.workflow_status(a) VALUES (1); \
+                    UPDATE \"dbos_test_0\".dbos.notifications SET a = 1";
+        assert_eq!(
+            strip_database(body, "dbos_test_0"),
+            "INSERT INTO dbos.workflow_status(a) VALUES (1); UPDATE dbos.notifications SET a = 1",
+        );
+    }
+
+    #[test]
+    fn leaves_other_identifiers_that_contain_the_name() {
+        let body = "SELECT dbos_test_10.x, my_dbos_test_1.y, 'dbos_test_1'";
+        assert_eq!(strip_database(body, "dbos_test_1"), body);
+    }
+
+    #[test]
+    fn finds_a_reference_left_behind() {
+        assert!(names_database("REFERENCES dbos_test_0 (id)", "dbos_test_0"));
+        assert!(names_database(
+            "nextval('dbos_test_0.dbos.seq')",
+            "dbos_test_0"
+        ));
+        assert!(!names_database(
+            "dbos.workflow_status, dbos_test_01.x",
+            "dbos_test_0"
+        ));
+        assert!(!names_database(
+            &strip_database("dbos_test_0.dbos.t", "dbos_test_0"),
+            "dbos_test_0"
+        ));
+    }
+
+    #[test]
+    fn parses_an_image() {
+        let image = |name: &str, tag: &str| {
+            Some(Image {
+                name: name.to_owned(),
+                tag: tag.to_owned(),
+            })
+        };
+        assert_eq!(Image::parse("postgres:18"), image("postgres", "18"));
+        assert_eq!(
+            Image::parse("cockroachdb/cockroach:latest-v25.2"),
+            image("cockroachdb/cockroach", "latest-v25.2"),
+        );
+        assert_eq!(
+            Image::parse("localhost:5000/postgres:18"),
+            image("localhost:5000/postgres", "18"),
+        );
+        assert_eq!(Image::parse("postgres"), None);
+        assert_eq!(Image::parse("localhost:5000/postgres"), None);
+        assert_eq!(Image::parse("postgres:"), None);
     }
 }
