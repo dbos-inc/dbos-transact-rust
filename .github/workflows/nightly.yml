@@ -1,0 +1,217 @@
+name: Nightly databases
+
+# The full suite against every database version DBOS supports, listed in
+# `.github/database-versions.json`. The CI workflow tests one pinned version of each database on
+# every pull request; this finds what only another version shows, such as a migration an older
+# CockroachDB line refuses, and it is why the matrix runs the whole suite rather than chosen tests:
+# a failure in the migrations is one no feature test points at. Not a required check.
+#
+# The `build` job compiles every test target first, so a break that isn't about any database, such
+# as a new toolchain lint, is one issue rather than one per version. Then each failing version gets
+# an issue of its own, assigned to the owner below, and a Slack post when it opens or closes
+# (`.github/scripts/nightly-report.sh`). The `database-versions` job keeps the
+# list honest: it opens an issue when a vendor releases a version or ends support for one
+# (`.github/scripts/check-database-versions.sh`).
+#
+# Slack needs the `SLACK_NIGHTLY_WEBHOOK_URL` secret, an incoming webhook for the channel; without
+# it the issues are still filed and the posts are skipped with a notice.
+#
+# Only a run on main files issues: a manual run on a branch, to try a change to this workflow, says
+# what it found in its own jobs and files nothing.
+
+on:
+  schedule:
+    # 09:41 UTC: 1:41 AM Pacific in winter, 2:41 AM in summer. Off the hour, when GitHub's
+    # scheduled runs queue and get delayed.
+    - cron: "41 9 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -D warnings
+  # As in CI, for the same reason: linking the test binaries is most of a test job's build.
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+  # Who triages a red nightly. New issues are assigned to this login.
+  NIGHTLY_OWNER: devhawk
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build the tests
+    runs-on: ubuntu-24.04
+    outputs:
+      include: ${{ steps.matrix.outputs.include }}
+    steps:
+      - uses: actions/checkout@v7
+      # A leg per PostgreSQL version. Two per CockroachDB version, splitting the `migrations`
+      # binary off as CI does, because on CockroachDB it takes a third of the suite's time.
+      - id: matrix
+        run: |
+          include=$(jq -c '[.databases[] as $db | $db.versions[] as $v
+            | ($db.image | gsub("\\{version\\}"; $v)) as $image
+            | ($db.label | gsub("\\{version\\}"; $v)) as $label
+            | if $db.cockroach then
+                {label: $label, leg: "cockroach-\($v)", image: $image, cockroach: "true",
+                 tests: "all-but-migrations"},
+                {label: $label, leg: "cockroach-\($v)-migrations", image: $image,
+                 cockroach: "true", tests: "migrations"}
+              else
+                {label: $label, leg: "postgres-\($v)", image: $image, cockroach: "false",
+                 tests: "all"}
+              end]' .github/database-versions.json)
+          echo "include=$include" >> "$GITHUB_OUTPUT"
+          jq . <<<"$include"
+          # A build that passed with nothing to test would report nothing, and pass.
+          if [ "$(jq length <<<"$include")" -eq 0 ]; then
+            echo "::error::.github/database-versions.json lists no versions to test"
+            exit 1
+          fi
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --workspace --all-features --no-run
+      - name: Record the result
+        if: always()
+        env:
+          OUTCOME: ${{ job.status }}
+        run: |
+          mkdir -p result
+          jq -n --arg outcome "$OUTCOME" \
+            '{label: "the build of main", leg: "build", outcome: $outcome}' > result/build.json
+      - name: Upload the result
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: result-build
+          path: result/build.json
+          # A re-run of failed jobs uploads again under the same name.
+          overwrite: true
+
+  test:
+    name: Test (${{ matrix.label }}, ${{ matrix.tests }})
+    needs: build
+    runs-on: ubuntu-24.04
+    # A backstop. The hang guard is the test step's own timeout below, which fails the step rather
+    # than cancelling the job, so the leg still records a failure.
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.build.outputs.include) }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Test
+        timeout-minutes: 30
+        env:
+          DBOS_TEST_USE_COCKROACH_DB: ${{ matrix.cockroach }}
+          # Only the backend this leg runs reads its variable; the other is left empty, which is
+          # its default.
+          DBOS_TEST_POSTGRES_IMAGE: ${{ matrix.cockroach == 'false' && matrix.image || '' }}
+          DBOS_TEST_COCKROACH_IMAGE: ${{ matrix.cockroach == 'true' && matrix.image || '' }}
+          DBOS_TEST_TIMINGS: ${{ github.workspace }}/harness-timings.jsonl
+          RUNNER_TEST_LOG: ${{ github.workspace }}/test-output.log
+          TESTS: ${{ matrix.tests }}
+        run: .github/scripts/test.sh
+      - name: Upload the ${{ matrix.leg }} test run
+        if: always()
+        # A failed upload is not a failed database.
+        continue-on-error: true
+        uses: actions/upload-artifact@v7
+        with:
+          name: test-run-${{ matrix.leg }}
+          path: |
+            ${{ github.workspace }}/test-output.log
+            ${{ github.workspace }}/harness-timings.jsonl
+          if-no-files-found: warn
+          overwrite: true
+      - name: No containers left behind
+        run: |
+          filter='label=dev.dbos.test-harness=true'
+          remaining=$(docker ps -aq --filter "$filter" | wc -l)
+          if [ "$remaining" -ne 0 ]; then
+            echo "::error::$remaining test container(s) left behind by the suite"
+            docker ps -a --filter "$filter"
+            exit 1
+          fi
+      # What the report reads. After every step that decides the outcome, so that `job.status`
+      # covers them.
+      - name: Record the result
+        if: always()
+        env:
+          LABEL: ${{ matrix.label }}
+          LEG: ${{ matrix.leg }}
+          OUTCOME: ${{ job.status }}
+        run: |
+          mkdir -p result
+          jq -n --arg label "$LABEL" --arg leg "$LEG" --arg outcome "$OUTCOME" \
+            '{label: $label, leg: $leg, outcome: $outcome}' > "result/$LEG.json"
+      - name: Upload the result
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: result-${{ matrix.leg }}
+          path: result/${{ matrix.leg }}.json
+          overwrite: true
+
+  report:
+    name: Report failures
+    needs: [build, test]
+    # Also when tests failed, which is the point, but not when the run was cancelled.
+    if: ${{ !cancelled() && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v7
+        with:
+          pattern: result-*
+          path: results
+          merge-multiple: true
+      # The build, and the versions only when it passed: when it failed no leg ran, and the
+      # versions' issues are left as they are rather than each told it failed.
+      - name: Open, update or close an issue per failure
+        env:
+          BUILD: ${{ needs.build.result }}
+          VERSIONS: ${{ needs.build.outputs.include }}
+          RESULTS_DIR: results
+          OWNER: ${{ env.NIGHTLY_OWNER }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          GH_REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_NIGHTLY_WEBHOOK_URL }}
+        run: |
+          EXPECTED=$(jq -nc --arg build "$BUILD" --argjson versions "${VERSIONS:-[]}" '
+            [{label: "the build of main", leg: "build", kind: "build"}]
+            + (if $build == "success" then $versions else [] end)')
+          export EXPECTED
+          .github/scripts/nightly-report.sh
+
+  database-versions:
+    name: Database versions are current
+    # Independent of the tests: endoflife.date being down fails this job and nothing else. Off
+    # main it only prints what it finds.
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@v7
+      - name: Compare with endoflife.date
+        env:
+          VERSIONS_FILE: .github/database-versions.json
+          DRY_RUN: ${{ github.ref != 'refs/heads/main' && '1' || '' }}
+          OWNER: ${{ env.NIGHTLY_OWNER }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          GH_REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+          SLACK_WEBHOOK_URL: ${{ secrets.SLACK_NIGHTLY_WEBHOOK_URL }}
+        run: .github/scripts/check-database-versions.sh
