@@ -33,7 +33,8 @@ use crate::sysdb::types::{NewWorkflow, Timestamp, WorkflowIdReusePolicy};
 use crate::workflow::{
     Debounced, DuplicationPolicy, ENQUEUE_OPERATION, OwnedQueueRequest, OwnedStart, PendingStart,
     QueueRequest, Role, TargetVersion, Timeout, create, encode_attributes, insert_enqueued,
-    new_workflow, placed_workflow_id, refused_start, spawn_tracked, validate_start,
+    new_workflow, placed_workflow_id, refuse_start_nuls, refused_start, spawn_tracked,
+    validate_start,
 };
 use crate::{Client, DBOS, Executor, QualifiedWorkflowName};
 
@@ -196,6 +197,7 @@ impl<'a> EnqueueOptions<'a> {
                 ),
             });
         }
+        refuse_start_nuls(Some(self.queue_name), "app_version", self.app_version)?;
         validate_start(
             Some(&self.queue_request()),
             self.timeout.budget(),

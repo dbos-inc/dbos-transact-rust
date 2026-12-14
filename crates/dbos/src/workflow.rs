@@ -601,6 +601,8 @@ impl<'a> QueueRequest<'a> {
     ///
     /// - **A deduplication id or a partition key must be absent rather than empty**, as the insert
     ///   also says, but before a workflow caller's step id is taken.
+    /// - **The queue name, the deduplication id and the partition key must not hold a NUL**, which
+    ///   the database can't store, again before the step id.
     /// - **[`DuplicationPolicy::ReturnExisting`] needs a deduplication id**, since with no key
     ///   there is no collision to resolve.
     /// - **A priority must be at least 1.** `0` is the stored sentinel for unprioritised, so
@@ -620,7 +622,7 @@ impl<'a> QueueRequest<'a> {
         let refuse = |message: String| Err(refused(message));
 
         // Refused here as well as by the insert, so an empty key costs a workflow caller no step:
-        // the insert's refusal comes after the parent's step id is taken, and is recorded there.
+        // the insert's refusal comes after the parent's step id is taken, leaving it unused.
         for (field, value) in [
             ("deduplication_id", self.deduplication_id),
             ("partition_key", self.partition_key),
@@ -629,6 +631,9 @@ impl<'a> QueueRequest<'a> {
                 return refuse(format!("`{field}` must be absent rather than empty"));
             }
         }
+        refuse_start_nuls(Some(self.name), "name", [self.name])?;
+        refuse_start_nuls(Some(self.name), "deduplication_id", self.deduplication_id)?;
+        refuse_start_nuls(Some(self.name), "partition_key", self.partition_key)?;
         if self.duplication_policy == DuplicationPolicy::ReturnExisting
             && self.deduplication_id.is_none()
         {
@@ -694,6 +699,21 @@ fn start_refusal(queue: Option<&str>, detail: String) -> Error {
     }
 }
 
+/// A start's refusal of any of `values` holding a NUL, through [`start_refusal`]: the system
+/// database's own check, asked before the start writes anything or takes a step id. `field` is
+/// spelled as the start's API spells it.
+pub(crate) fn refuse_start_nuls<'s>(
+    queue: Option<&str>,
+    field: &'static str,
+    values: impl IntoIterator<Item = &'s str>,
+) -> Result<()> {
+    crate::sysdb::types::refuse_nuls(field, values).map_err(|error| {
+        Error::from_refusal(error, |field, detail| {
+            start_refusal(queue, refusal_detail(field, &detail))
+        })
+    })
+}
+
 /// A start's error, with the system database's refusal of its arguments reported as the start's
 /// own, through [`start_refusal`].
 ///
@@ -752,6 +772,7 @@ pub(crate) fn validate_start(
             "`workflow_id` must not be empty".to_owned(),
         ));
     }
+    refuse_start_nuls(queue.map(|queue| queue.name), "workflow_id", workflow_id)?;
     if reuse_policy == WorkflowIdReusePolicy::Reject && workflow_id.is_none() {
         return Err(start_refusal(
             queue.map(|queue| queue.name),

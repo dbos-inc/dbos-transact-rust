@@ -958,30 +958,62 @@ async fn a_name_holding_a_nul_is_refused() {
     dbos.shutdown().await;
 }
 
-/// **A NUL in a durable call's topic or key is refused at the call**, rather than sent to a
-/// database that would refuse it on every attempt. The workflow gets the refusal back and goes on.
+/// **A NUL in a durable call's arguments is refused where the call is written**, before it takes a
+/// step id, rather than sent to a database that would refuse it on every attempt. The workflow gets
+/// the refusal back and goes on.
 #[dbos_test_support::test]
 async fn a_durable_call_given_a_nul_is_refused() {
+    // The id the call claimed, and what it answered.
+    macro_rules! refused {
+        ($call:expr) => {{
+            let pending = $call;
+            let step_id = pending.step_id();
+            let answer = pending.await.map(|_| ());
+            format!("{step_id:?} {answer:?}")
+        }};
+    }
+
     let db = test_database().await;
     let dbos = DBOS::new(config("nul-call-app", &db));
+    let child = dbos.register_workflow("greet", greet).unwrap();
     let calls = dbos
-        .register_workflow("calls", async |()| {
-            let sent: dbos::Result<()> = dbos::send_with(
-                dbos::SendMessage {
-                    topic: Some("to\0pic"),
-                    ..dbos::SendMessage::new("nowhere", &1u32)
-                },
-                dbos::SendOptions::default(),
-            )
-            .await;
-            let set: dbos::Result<()> = dbos::set_event("k\0ey", &1u32).await;
-            let written: dbos::Result<()> = dbos::write_stream("str\0eam", &1u32).await;
-            Ok::<_, Error>(
-                [sent, set, written]
-                    .into_iter()
-                    .map(|result| format!("{result:?}"))
-                    .collect::<Vec<_>>(),
-            )
+        .register_workflow("calls", move |()| {
+            let child = child.clone();
+            async move {
+                let short = Duration::from_millis(10);
+                Ok::<_, Error>(vec![
+                    refused!(dbos::send_with::<_, Error>(
+                        dbos::SendMessage {
+                            topic: Some("to\0pic"),
+                            ..dbos::SendMessage::new("nowhere", &1u32)
+                        },
+                        dbos::SendOptions::default(),
+                    )),
+                    refused!(dbos::send::<_, Error>("now\0here", &1u32)),
+                    refused!(dbos::set_event::<_, Error>("k\0ey", &1u32)),
+                    refused!(dbos::write_stream::<_, Error>("str\0eam", &1u32)),
+                    refused!(dbos::close_stream::<Error>("str\0eam")),
+                    refused!(dbos::recv::<u32, Error>(Some("to\0pic"), short)),
+                    refused!(dbos::get_event::<u32, Error>("nowhere", "k\0ey", short)),
+                    refused!(child.start_with(
+                        (),
+                        StartOptions {
+                            workflow_id: Some("ch\0ild"),
+                            ..StartOptions::default()
+                        },
+                    )),
+                    refused!(child.start_with(
+                        (),
+                        StartOptions {
+                            queue: Some(QueueRequest {
+                                deduplication_id: Some("k\0ey"),
+                                ..QueueRequest::new("queue")
+                            }),
+                            ..StartOptions::default()
+                        },
+                    )),
+                ])
+            }
         })
         .unwrap();
     dbos.launch().await.expect("launch failed");
@@ -993,7 +1025,7 @@ async fn a_durable_call_given_a_nul_is_refused() {
         .unwrap();
     for refusal in refusals {
         assert!(
-            refusal.starts_with("Err(") && refusal.contains("NUL"),
+            refusal.starts_with("None Err(InvalidArgument") && refusal.contains("NUL"),
             "{refusal}"
         );
     }

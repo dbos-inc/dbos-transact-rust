@@ -30,7 +30,9 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 
 use crate::DBOS;
-use crate::checkpoint::{AnswerCodec, Built, PendingStep, RecordedOutput, StepPlacement};
+use crate::checkpoint::{
+    AnswerCodec, Built, PendingStep, RecordedOutput, StepPlacement, refuse_nul_argument,
+};
 use crate::client_step::{names as client_names, not_through_conductor};
 use crate::context::Ctx;
 use crate::db_connection::{DbConnection, Owner};
@@ -160,8 +162,9 @@ impl<T> StreamWrite<'_, T> {
 
 /// A write or a close as a [`PendingStep`].
 ///
-/// Refuses outside a workflow, then encodes a value, then takes the step id — in that order, so a
-/// value that cannot be encoded is a write that never happens and moves no counter.
+/// Refuses outside a workflow, then refuses a key holding a NUL, then encodes a value, then takes
+/// the step id — in that order, so a write refused or unencodable never happens and moves no
+/// counter.
 fn pending_write<'a, T, E>(key: &'a str, write: StreamWrite<'_, T>) -> PendingStep<'a, (), E>
 where
     T: Serialize,
@@ -173,6 +176,7 @@ where
             operation: write.operation().into(),
         })
         .and_then(|ctx| {
+            refuse_nul_argument(write.operation(), "key", [key])?;
             // `None` is the close, and is only ever made here, from the write it stands for.
             let encoded = match write {
                 StreamWrite::Value(value, serialization) => {
@@ -798,8 +802,11 @@ impl ReadOf {
         }
     }
 
-    /// Refuses an offset or a polling interval no read can use, naming `operation`.
+    /// Refuses an offset or a polling interval no read can use, or a workflow id or key holding a
+    /// NUL, which no row can, naming `operation`.
     fn validate(&self, offset: i32, operation: &'static str) -> Result<()> {
+        refuse_nul_argument(operation, "workflow_id", [self.workflow_id.as_str()])?;
+        refuse_nul_argument(operation, "key", [self.key.as_str()])?;
         if offset < 0 {
             return Err(Error::InvalidArgument {
                 operation: operation.into(),

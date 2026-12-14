@@ -33,7 +33,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use tracing::Instrument;
 
-use crate::checkpoint::{PendingStep, StepPlacement};
+use crate::checkpoint::{PendingStep, StepPlacement, refuse_nul_argument};
 use crate::client::Client;
 use crate::enqueue::EnqueueOptions;
 use crate::error::{DurableError, EngineOnly, Error, Result};
@@ -211,6 +211,13 @@ fn lost_the_key(result: &Result<impl Sized>) -> bool {
             crate::sysdb::Error::QueueDeduplicated { .. }
         ))
     )
+}
+
+/// Refuses a key or a workflow id holding a NUL, which the database can't store, before the
+/// debounce writes anything or takes a step id.
+fn refuse_debounce_nuls(key: &str, call: DebounceOptions<'_>) -> Result<()> {
+    refuse_nul_argument(DEBOUNCE_OPERATION, "key", [key])?;
+    refuse_nul_argument(DEBOUNCE_OPERATION, "workflow_id", call.workflow_id)
 }
 
 /// Refuses a period or a debounce timeout of zero, or one too long to store.
@@ -422,7 +429,7 @@ where
     ) -> PendingStart<'b, R, E> {
         let deduplication_id = deduplication_id(self.workflow.qualified_name(), key);
         let built = self
-            .place(period)
+            .place(period, key, options)
             .map(|(executor, bounce, start)| ((executor, start), bounce));
         PendingStart::from_step(PendingStep::placed(
             step_names::DEBOUNCE,
@@ -446,8 +453,14 @@ where
     /// ones it can act on, and the two step ids it starts with.
     ///
     /// The checks come first, so a refused debounce moves no step counter.
-    fn place(&self, period: Duration) -> Result<(Arc<Executor>, StepPlacement, StepPlacement)> {
+    fn place(
+        &self,
+        period: Duration,
+        key: &str,
+        call: DebounceOptions<'_>,
+    ) -> Result<(Arc<Executor>, StepPlacement, StepPlacement)> {
         let executor = self.workflow.executor(DEBOUNCE_OPERATION)?;
+        refuse_debounce_nuls(key, call)?;
         // A debounce names no workflow id of its own here: one call's is `DebounceOptions`'.
         validate_start(
             Some(&self.queue_request()),
@@ -749,6 +762,7 @@ impl<'a> DebouncerClient<'a> {
         // The app name first: the enqueue's own checks would refuse a bad one too, but as an
         // enqueue's rather than this debounce's.
         refuse_app_name(DEBOUNCE_OPERATION, self.app_name)?;
+        refuse_debounce_nuls(key, call)?;
         let options = self.enqueue_options();
         options.validate(&self.workflow)?;
         refuse_durations(period, self.debounce_timeout)?;

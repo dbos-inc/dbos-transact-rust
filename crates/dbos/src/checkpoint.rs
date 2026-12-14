@@ -577,6 +577,21 @@ pub(crate) fn refuse_nul_workflow_name(
         .try_for_each(|part| refuse_nul_name(operation, part))
 }
 
+/// [`Error::InvalidArgument`] to `operation` for any of `values` holding a NUL, which the database
+/// can't store.
+///
+/// The system database refuses the same values, but only once the call has taken its step id; a
+/// surface asks here first, so that a refusal takes none. It is the system database's own check,
+/// so the two can't disagree.
+pub(crate) fn refuse_nul_argument<'s, E>(
+    operation: &'static str,
+    field: &'static str,
+    values: impl IntoIterator<Item = &'s str>,
+) -> Result<(), Error<E>> {
+    crate::sysdb::types::refuse_nuls(field, values)
+        .map_err(|error| Error::refused_argument(operation, error))
+}
+
 /// Where a durable call stands: which of the workflow's step ids it occupies, if any.
 ///
 /// **One type for both kinds of step.** A *user step* is what [`step`](crate::step()) and
