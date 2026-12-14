@@ -16,8 +16,8 @@ name: Nightly databases
 # Slack needs the `SLACK_NIGHTLY_WEBHOOK_URL` secret, an incoming webhook for the channel; without
 # it the issues are still filed and the posts are skipped with a notice.
 #
-# Only runs on main report: a manual run on a branch, to try a change to this workflow, says what
-# it found in its own jobs and files nothing.
+# Only a run on main files issues: a manual run on a branch, to try a change to this workflow, says
+# what it found in its own jobs and files nothing.
 
 on:
   schedule:
@@ -67,6 +67,11 @@ jobs:
               end]' .github/database-versions.json)
           echo "include=$include" >> "$GITHUB_OUTPUT"
           jq . <<<"$include"
+          # A build that passed with nothing to test would report nothing, and pass.
+          if [ "$(jq length <<<"$include")" -eq 0 ]; then
+            echo "::error::.github/database-versions.json lists no versions to test"
+            exit 1
+          fi
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --workspace --all-features --no-run
@@ -84,6 +89,8 @@ jobs:
         with:
           name: result-build
           path: result/build.json
+          # A re-run of failed jobs uploads again under the same name.
+          overwrite: true
 
   test:
     name: Test (${{ matrix.label }}, ${{ matrix.tests }})
@@ -123,6 +130,7 @@ jobs:
             ${{ github.workspace }}/test-output.log
             ${{ github.workspace }}/harness-timings.jsonl
           if-no-files-found: warn
+          overwrite: true
       - name: No containers left behind
         run: |
           filter='label=dev.dbos.test-harness=true'
@@ -132,7 +140,8 @@ jobs:
             docker ps -a --filter "$filter"
             exit 1
           fi
-      # What the report reads. Last, so that `job.status` covers every step above.
+      # What the report reads. After every step that decides the outcome, so that `job.status`
+      # covers them.
       - name: Record the result
         if: always()
         env:
@@ -149,6 +158,7 @@ jobs:
         with:
           name: result-${{ matrix.leg }}
           path: result/${{ matrix.leg }}.json
+          overwrite: true
 
   report:
     name: Report failures

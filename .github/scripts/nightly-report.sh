@@ -53,6 +53,13 @@ if [ ${#files[@]} -gt 0 ]; then
   results=$(jq -s '.' "${files[@]}")
 fi
 
+# The list of legs must be one this script can report on: anything else would report nothing, or
+# close issues it shouldn't, and pass.
+jq -e 'type == "array" and length > 0 and all(.[];
+    type == "object" and (.label | type) == "string" and .label != ""
+    and (.leg | type) == "string" and .leg != "" and ((.kind // "build") == "build"))' \
+  <<<"$EXPECTED" >/dev/null || { echo "::error::EXPECTED is not a list of legs: $EXPECTED"; exit 1; }
+
 # What to report, one JSON object a line: label, kind, and what failed (empty when nothing did).
 # Built whole before anything is reported, so that malformed input fails here, under `set -e`.
 report=$(jq -c --argjson results "$results" --arg all "$ALL" '
@@ -82,7 +89,7 @@ issues=$(gh issue list --label "$LABEL" --state open --limit 200 --json number,t
 
 body() { # label kind problems
   case "$2" in
-    build) printf '%s' "The nightly's $1 fails, in $RUN_URL, so no database version was tested:
+    build) printf '%s' "In $RUN_URL, $1 fails, so no database version was tested:
 
 $3
 
@@ -102,9 +109,9 @@ get issues of their own." ;;
 $3
 
 Each leg's cargo output is in that run's artifacts. Every nightly run comments here while $1 \
-fails, and the first run where it passes closes this issue. If DBOS will not support $1, list it \
-under \`excluded\` in \`.github/database-versions.json\` in dbos-transact-rust, with the reason; \
-the next run then closes this issue." ;;
+fails, and the first run where it passes closes this issue. If the cause is that DBOS can't \
+support $1 at all, list it under \`excluded\` in \`.github/database-versions.json\` in \
+dbos-transact-rust, with the reason; the next run then closes this issue." ;;
   esac
 }
 
