@@ -5,7 +5,7 @@
 // `dbos::__rt`: a direct tokio call would panic there. `clippy.toml` lists what that rules out.
 #![deny(clippy::disallowed_methods, clippy::disallowed_types)]
 
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -92,8 +92,9 @@ impl StandIn {
         }
         sqlx::query(AssertSqlSafe(format!(
             "UPDATE {} SET status = 'SUSPENDED', suspend_key = $2, delay_until_epoch_ms = $3, \
-             owner_xid = NULL WHERE workflow_uuid = $1",
-            postgres.table("workflow_status")
+             owner_xid = NULL, updated_at = {} WHERE workflow_uuid = $1",
+            postgres.table("workflow_status"),
+            postgres.now_ms()
         )))
         .bind(owner.workflow_id)
         .bind(topic)
@@ -163,7 +164,9 @@ impl SuspendBackend for StandIn {
         .await?;
         sqlx::query(AssertSqlSafe(format!(
             "UPDATE {table} SET status = 'SUSPENDED', suspend_key = $2, \
-             delay_until_epoch_ms = NULL, owner_xid = NULL WHERE workflow_uuid = $1"
+             delay_until_epoch_ms = NULL, owner_xid = NULL, updated_at = {now} \
+             WHERE workflow_uuid = $1",
+            now = postgres.now_ms()
         )))
         .bind(owner.workflow_id)
         .bind(suspend_key)
@@ -243,6 +246,164 @@ impl SuspendBackend for Unacknowledged {
 
     async fn transition_suspended_workflows(&self) -> Result<u64, dbos::sysdb::Error> {
         self.0.transition_suspended_workflows().await
+    }
+}
+
+/// [`Suspends`], whose first result suspend that commits loses its acknowledgement, and is retried
+/// only once what it awaits has finished. It sets `committed` when the commit lands, for the test
+/// to finish the awaited workflows then.
+struct LosesAcknowledgementPastAFinish(Arc<AtomicBool>);
+
+#[async_trait]
+impl EnterpriseProvider for LosesAcknowledgementPastAFinish {
+    async fn request_entitlements(
+        &self,
+        _: EntitlementRequest,
+    ) -> Result<EntitlementAnswer, EntitlementFailure> {
+        entitled()
+    }
+
+    fn suspend(&self, engine: EnterpriseEngine) -> dbos::Result<Box<dyn SuspendBackend>> {
+        Ok(Box::new(UnacknowledgedPastAFinish {
+            inner: StandIn(engine),
+            committed: Arc::clone(&self.0),
+        }))
+    }
+}
+
+/// See [`LosesAcknowledgementPastAFinish`].
+struct UnacknowledgedPastAFinish {
+    inner: StandIn,
+    committed: Arc<AtomicBool>,
+}
+
+impl UnacknowledgedPastAFinish {
+    /// Waits until every one of `awaited` has finished.
+    async fn finished(&self, awaited: &[&str]) -> Result<(), dbos::sysdb::Error> {
+        let postgres = self.inner.0.postgres();
+        let unfinished = format!(
+            "SELECT count(*) FROM {} WHERE workflow_uuid = ANY($1::text[]) \
+             AND status NOT IN ('SUCCESS', 'ERROR', 'CANCELLED', 'MAX_RECOVERY_ATTEMPTS_EXCEEDED')",
+            postgres.table("workflow_status")
+        );
+        within(async {
+            loop {
+                let left: i64 = sqlx::query_scalar(AssertSqlSafe(unfinished.as_str()))
+                    .bind(awaited)
+                    .fetch_one(postgres.pool())
+                    .await?;
+                if left == 0 {
+                    return Ok(());
+                }
+                dbos::__rt::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+    }
+}
+
+#[async_trait]
+impl SuspendBackend for UnacknowledgedPastAFinish {
+    async fn suspend_recv(
+        &self,
+        owner: WorkflowOwner<'_>,
+        topic: &str,
+        wake_at: Timestamp,
+    ) -> Result<bool, dbos::sysdb::Error> {
+        self.inner.suspend_recv(owner, topic, wake_at).await
+    }
+
+    async fn suspend_sleep(
+        &self,
+        owner: WorkflowOwner<'_>,
+        wake_at: Timestamp,
+    ) -> Result<(), dbos::sysdb::Error> {
+        self.inner.suspend_sleep(owner, wake_at).await
+    }
+
+    async fn suspend_result(
+        &self,
+        owner: WorkflowOwner<'_>,
+        awaited: &[&str],
+        suspend_key: &str,
+    ) -> Result<bool, dbos::sysdb::Error> {
+        let suspended = self
+            .inner
+            .suspend_result(owner, awaited, suspend_key)
+            .await?;
+        if !suspended || self.committed.swap(true, Ordering::SeqCst) {
+            return Ok(suspended);
+        }
+        self.finished(awaited).await?;
+        self.inner.suspend_result(owner, awaited, suspend_key).await
+    }
+
+    async fn transition_suspended_workflows(&self) -> Result<u64, dbos::sysdb::Error> {
+        self.inner.transition_suspended_workflows().await
+    }
+}
+
+/// [`Suspends`], keeping each result suspend's answer in order.
+struct KeepsAnswers(Arc<Mutex<Vec<bool>>>);
+
+#[async_trait]
+impl EnterpriseProvider for KeepsAnswers {
+    async fn request_entitlements(
+        &self,
+        _: EntitlementRequest,
+    ) -> Result<EntitlementAnswer, EntitlementFailure> {
+        entitled()
+    }
+
+    fn suspend(&self, engine: EnterpriseEngine) -> dbos::Result<Box<dyn SuspendBackend>> {
+        Ok(Box::new(Answering {
+            inner: StandIn(engine),
+            answers: Arc::clone(&self.0),
+        }))
+    }
+}
+
+/// See [`KeepsAnswers`].
+struct Answering {
+    inner: StandIn,
+    answers: Arc<Mutex<Vec<bool>>>,
+}
+
+#[async_trait]
+impl SuspendBackend for Answering {
+    async fn suspend_recv(
+        &self,
+        owner: WorkflowOwner<'_>,
+        topic: &str,
+        wake_at: Timestamp,
+    ) -> Result<bool, dbos::sysdb::Error> {
+        self.inner.suspend_recv(owner, topic, wake_at).await
+    }
+
+    async fn suspend_sleep(
+        &self,
+        owner: WorkflowOwner<'_>,
+        wake_at: Timestamp,
+    ) -> Result<(), dbos::sysdb::Error> {
+        self.inner.suspend_sleep(owner, wake_at).await
+    }
+
+    async fn suspend_result(
+        &self,
+        owner: WorkflowOwner<'_>,
+        awaited: &[&str],
+        suspend_key: &str,
+    ) -> Result<bool, dbos::sysdb::Error> {
+        let suspended = self
+            .inner
+            .suspend_result(owner, awaited, suspend_key)
+            .await?;
+        self.answers.lock().unwrap().push(suspended);
+        Ok(suspended)
+    }
+
+    async fn transition_suspended_workflows(&self) -> Result<u64, dbos::sysdb::Error> {
+        self.inner.transition_suspended_workflows().await
     }
 }
 
@@ -722,8 +883,8 @@ async fn a_suspend_whose_acknowledgement_is_lost_leaves_nothing_running() {
     assert!(before.elapsed() < DEADLINE / 2, "shutdown waited for it");
 }
 
-/// With suspend mode off, both calls are refused on a replay too, even of a wait that finished
-/// while it was on.
+/// With suspend mode off, every suspending call is refused on a replay too, even of a wait that
+/// finished while it was on.
 #[dbos_test_support::test]
 async fn a_suspending_call_is_refused_on_replay_with_suspend_mode_off() {
     let db = test_database().await;
@@ -747,13 +908,41 @@ async fn a_suspending_call_is_refused_on_replay_with_suspend_mode_off() {
                 Ok::<_, Error>(None::<String>)
             })
             .unwrap();
-        (receives, sleeps)
+        let quick = dbos
+            .register_workflow("quick", |()| async {
+                Ok::<_, Error>(Some("done".to_owned()))
+            })
+            .unwrap();
+        let awaits = {
+            let quick = quick.clone();
+            dbos.register_workflow("awaits", move |()| {
+                let quick = quick.clone();
+                async move { start_child(&quick, "awaited").await?.result_suspend().await }
+            })
+            .unwrap()
+        };
+        let selects = dbos
+            .register_workflow("selects", move |()| {
+                let quick = quick.clone();
+                async move {
+                    start_child(&quick, "selected").await?;
+                    let winner = dbos::select_workflow_suspend::<EngineOnly>(&["selected"]).await?;
+                    Ok::<_, Error>(Some(winner))
+                }
+            })
+            .unwrap();
+        [receives, sleeps, awaits, selects]
     };
     let on = suspending("suspend-turned-off-app", &db);
     let dbos = DBOS::new(on.clone());
-    let (receives, sleeps) = register(&dbos);
+    let [receives, sleeps, awaits, selects] = register(&dbos);
     dbos.launch().await.expect("launch failed");
-    for (waits, id) in [(&receives, "receives"), (&sleeps, "sleeps")] {
+    for (waits, id) in [
+        (&receives, "receives"),
+        (&sleeps, "sleeps"),
+        (&awaits, "awaits"),
+        (&selects, "selects"),
+    ] {
         let options = StartOptions {
             workflow_id: Some(id),
             ..StartOptions::default()
@@ -770,12 +959,17 @@ async fn a_suspending_call_is_refused_on_replay_with_suspend_mode_off() {
     register(&dbos);
     dbos.launch().await.expect("launch failed");
     // The receive's steps are the send, the receive and its deadline: forked past all of them and
-    // from the receive. The sleep's one step: forked past it and from it.
+    // from the receive. The sleep's one step: forked past it and from it. The awaits' steps are the
+    // child's start and the wait: forked past both and from the wait.
     for (id, start_step, call) in [
         ("receives", 3, "recv_suspend"),
         ("receives", 1, "recv_suspend"),
         ("sleeps", 1, "sleep_suspend"),
         ("sleeps", 0, "sleep_suspend"),
+        ("awaits", 2, "result_suspend"),
+        ("awaits", 1, "result_suspend"),
+        ("selects", 2, "select_workflow_suspend"),
+        ("selects", 1, "select_workflow_suspend"),
     ] {
         let refused = dbos
             .fork::<Option<String>, EngineOnly>(id, start_step)
@@ -1590,10 +1784,15 @@ async fn a_wait_suspends_on_each_other_workflow_once() {
 }
 
 /// A wait that names a workflow with no row does not suspend, and waits in memory for the others.
+/// The answer is had before anything else finishes, so it is the missing row's.
 #[dbos_test_support::test]
 async fn a_wait_on_a_workflow_that_does_not_exist_does_not_suspend() {
     let db = test_database().await;
-    let dbos = DBOS::new(suspending("select-missing-app", &db));
+    let answers = Arc::new(Mutex::new(Vec::new()));
+    let dbos = DBOS::new(Config {
+        enterprise: Some(Enterprise::new(KeepsAnswers(Arc::clone(&answers)))),
+        ..suspending("select-missing-app", &db)
+    });
     let child = register_child(&dbos);
     let runs = Arc::new(AtomicU32::new(0));
     let counted = Arc::clone(&runs);
@@ -1603,7 +1802,6 @@ async fn a_wait_on_a_workflow_that_does_not_exist_does_not_suspend() {
             let child = child.clone();
             async move {
                 start_child(&child, CHILD).await?;
-                dbos::step("reached", || async { Ok::<_, Error>(()) }).await?;
                 dbos::select_workflow_suspend::<EngineOnly>(&["nobody", CHILD]).await
             }
         })
@@ -1615,10 +1813,14 @@ async fn a_wait_on_a_workflow_that_does_not_exist_does_not_suspend() {
         ..StartOptions::default()
     };
     let handle = races.start_with((), options).await.expect("start failed");
+    within(async {
+        while answers.lock().unwrap().is_empty() {
+            dbos::__rt::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    assert_eq!(*answers.lock().unwrap(), [false]);
     let reader = reader(&db).await;
-    await_output_at(&reader, PARENT, 1).await;
-    // Time to reach the wait, and to suspend there if it would.
-    dbos::__rt::sleep(Duration::from_millis(500)).await;
     let row = reader.get_workflow(PARENT).await.expect("read failed");
     assert_eq!(row.expect("no row").status, WorkflowState::Pending);
     assert_eq!(waiters_of(&db, CHILD).await, None);
@@ -1671,6 +1873,106 @@ async fn a_result_suspend_whose_acknowledgement_is_lost_ends_as_a_suspend() {
     dbos.shutdown().await;
 }
 
+/// A result suspend whose commit's acknowledgement is lost, and whose retry finds the child
+/// finished, still ends its execution as a suspend: the retry is refused for the lost ownership
+/// before it can answer that the child finished, which would have this execution wait on beside
+/// the one the finish resumes.
+#[dbos_test_support::test]
+async fn a_lost_acknowledgement_ends_as_a_suspend_though_the_child_finished_since() {
+    let db = test_database().await;
+    let committed = Arc::new(AtomicBool::new(false));
+    let dbos = DBOS::new(Config {
+        enterprise: Some(Enterprise::new(LosesAcknowledgementPastAFinish(
+            Arc::clone(&committed),
+        ))),
+        ..suspending("result-unacknowledged-finished-app", &db)
+    });
+    let child = register_child(&dbos);
+    let (ended, has_ended) = tokio::sync::oneshot::channel();
+    let ended = Arc::new(Mutex::new(Some(ended)));
+    let runs = Arc::new(AtomicU32::new(0));
+    let counted = Arc::clone(&runs);
+    let awaits = dbos
+        .register_workflow("awaits", move |()| {
+            counted.fetch_add(1, Ordering::SeqCst);
+            let child = child.clone();
+            let ended = ended.lock().unwrap().take();
+            async move {
+                let handle = start_child(&child, CHILD).await?;
+                let found = handle.result_suspend().await;
+                let suspended = matches!(found, Err(Error::WorkflowSuspended { .. }));
+                ended.map(|ended| ended.send(suspended));
+                found
+            }
+        })
+        .unwrap();
+    dbos.launch().await.expect("launch failed");
+
+    start_parent(&awaits).await;
+    within(async {
+        while !committed.load(Ordering::SeqCst) {
+            dbos::__rt::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    send(&dbos, CHILD, "approved").await;
+    assert!(
+        within(has_ended).await.unwrap(),
+        "it did not end as suspended"
+    );
+    assert_eq!(parent_result(&dbos).await, Some("approved".to_owned()));
+    assert_eq!(runs.load(Ordering::SeqCst), 2);
+    dbos.shutdown().await;
+}
+
+/// A later wait on a workflow that already lists the waiter, from an earlier wait it was not woken
+/// by, suspends without listing it twice.
+#[dbos_test_support::test]
+async fn a_wait_on_a_workflow_that_lists_the_waiter_already_lists_it_once() {
+    let db = test_database().await;
+    let dbos = DBOS::new(suspending("result-listed-app", &db));
+    let child = register_child(&dbos);
+    let runs = Arc::new(AtomicU32::new(0));
+    let counted = Arc::clone(&runs);
+    let awaits = dbos
+        .register_workflow("awaits", move |()| {
+            counted.fetch_add(1, Ordering::SeqCst);
+            let child = child.clone();
+            async move {
+                let a = start_child(&child, "a").await?;
+                start_child(&child, "b").await?;
+                let first = dbos::select_workflow_suspend::<EngineOnly>(&["a", "b"]).await?;
+                let found = a.result_suspend().await?;
+                Ok::<_, Error>((first, found))
+            }
+        })
+        .unwrap();
+    dbos.launch().await.expect("launch failed");
+
+    let options = StartOptions {
+        workflow_id: Some(PARENT),
+        ..StartOptions::default()
+    };
+    let handle = awaits.start_with((), options).await.expect("start failed");
+    let reader = reader(&db).await;
+    await_suspended(&reader, PARENT).await;
+    send(&dbos, "b", "first").await;
+    // Woken by "b", it records "b" as the winner and suspends again on "a".
+    within(async {
+        while suspend_key_of(&db, PARENT).await.as_deref() != Some("__dbos_result__:a") {
+            dbos::__rt::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    assert_eq!(waiters_of(&db, "a").await, Some(vec![PARENT.to_owned()]));
+
+    send(&dbos, "a", "second").await;
+    let expected = ("b".to_owned(), Some("second".to_owned()));
+    assert_eq!(within(handle.result()).await.expect("it failed"), expected);
+    assert_eq!(runs.load(Ordering::SeqCst), 3);
+    dbos.shutdown().await;
+}
+
 /// A child that fails, or is cancelled, resumes the workflow suspended on it as one that succeeds
 /// does, and the workflow is told what `result` tells it.
 #[dbos_test_support::test]
@@ -1698,7 +2000,7 @@ async fn a_failed_or_cancelled_child_resumes_its_suspended_parent() {
 
     let reader = reader(&db).await;
     let mut handles = Vec::new();
-    for (parent, child) in [("fails-parent", "fails"), ("cancelled-parent", "cancelled")] {
+    for (parent, child) in [("fails-parent", "fails"), ("halted-parent", "halted")] {
         let options = StartOptions {
             workflow_id: Some(parent),
             ..StartOptions::default()
@@ -1711,7 +2013,7 @@ async fn a_failed_or_cancelled_child_resumes_its_suspended_parent() {
         handles.push(handle);
     }
     send(&dbos, "fails", "fail").await;
-    dbos.cancel("cancelled").await.expect("cancel failed");
+    dbos.cancel("halted").await.expect("cancel failed");
 
     let told: Vec<String> = [
         within(handles.remove(0).result()).await,
@@ -1721,9 +2023,13 @@ async fn a_failed_or_cancelled_child_resumes_its_suspended_parent() {
     .map(|told| told.expect("the parent failed"))
     .collect();
     assert!(told[0].contains("the child failed"), "{}", told[0]);
-    assert!(told[1].contains("cancelled"), "{}", told[1]);
+    // `AwaitedWorkflowCancelled`, not the `WorkflowCancelled` that would stop the parent itself.
+    assert_eq!(
+        told[1],
+        "the workflow halted this one was awaiting was cancelled"
+    );
     assert_eq!(runs.load(Ordering::SeqCst), 4);
-    for parent in ["fails-parent", "cancelled-parent"] {
+    for parent in ["fails-parent", "halted-parent"] {
         assert_eq!(
             steps(&reader, parent).await,
             [(0, "child".to_owned()), (1, "DBOS.getResult".to_owned())],

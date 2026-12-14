@@ -298,15 +298,16 @@ where
     /// The calling workflow's execution then ends with [`Error::WorkflowSuspended`], which the body
     /// should return, as from [`recv_suspend`](crate::recv_suspend). This workflow's finish makes
     /// the caller due, and its next execution replays up to this call, which then finds the
-    /// outcome. Where this workflow has finished already, or names no row, it does not suspend, and
-    /// waits as [`result`](Self::result) does.
+    /// outcome. Where this workflow has finished already, names no row, or is the calling workflow
+    /// itself, it does not suspend, and waits as [`result`](Self::result) does.
     ///
     /// It records what [`result`](Self::result) records, `DBOS.getResult`, so a workflow may switch
     /// between the two from one execution to the next.
     ///
     /// Only a finish that wakes the workflows listed in its `result_waiter_ids` resumes the caller,
     /// as every finish this SDK writes does. A finish that does not leaves the caller suspended
-    /// until it is resumed.
+    /// until it is resumed. So does a delete of this workflow, which wakes nobody: deleting a
+    /// workflow something still awaits is undefined, as [`result`](Self::result) says.
     ///
     /// Suspend mode, a Transact Enterprise feature, must be on: [`Error::Config`] without it, on a
     /// replay too. Only for workflow bodies: [`Error::NotInWorkflow`] outside one, and

@@ -232,15 +232,15 @@ pub fn select_workflow<'a, E: crate::DurableError + 'a>(
 /// The calling workflow's execution then ends with [`Error::WorkflowSuspended`], which the body
 /// should return, as from [`recv_suspend`](crate::recv_suspend). The first of the workflows to
 /// finish makes the caller due, and its next execution replays up to this call, which then finds
-/// that one finished. Where one has finished already, or one names no row, it does not suspend,
-/// and waits as [`select_workflow`](fn@select_workflow) does.
+/// that one finished. Where one has finished already, one names no row, or none is a workflow but
+/// the calling one, it does not suspend, and waits as [`select_workflow`](fn@select_workflow) does.
 ///
 /// It records what [`select_workflow`](fn@select_workflow) records, `DBOS.selectWorkflow` with the
 /// winner's id, so a workflow may switch between the two from one execution to the next.
 ///
 /// Only a finish that wakes the workflows listed in its `result_waiter_ids` resumes the caller, as
 /// every finish this SDK writes does. A finish that does not leaves the caller suspended until it
-/// is resumed.
+/// is resumed. So does a delete of one of them, which wakes nobody.
 ///
 /// Suspend mode, a Transact Enterprise feature, must be on: [`Error::Config`] without it, on a
 /// replay too. Only for workflow bodies: [`Error::NotInWorkflow`] outside one, and

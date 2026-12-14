@@ -68,8 +68,8 @@ pub(crate) enum Wait<'a> {
 }
 
 /// Suspends `ctx`'s workflow on `wait`, answering with the error that ends its execution, or `None`
-/// where the wait is already over: a message is there to receive, or an awaited workflow has
-/// finished.
+/// where it does not suspend: a message is there to receive, an awaited workflow has finished or
+/// has no row, or a wait on results names no workflow but the waiting one.
 ///
 /// Suspending gives up the execution's ownership of the workflow, so a child's start the body began
 /// and dropped is waited for first: its write would otherwise be refused, with nobody to see it.

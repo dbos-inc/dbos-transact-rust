@@ -228,13 +228,16 @@ pub trait SuspendBackend: Send + Sync + 'static {
     /// not hold the suspending workflow. A finish wakes the workflows listed in its
     /// `result_waiter_ids` that are suspended under `suspend_key`.
     ///
-    /// Locks the awaited workflows' rows before the suspending workflow's own, the order a finish
-    /// of one of them takes the two in, and in one order across every call, so that two waits on
-    /// overlapping sets take them alike. Then checks that `owner` still owns its workflow, before
-    /// answering anything: where it does not, the answer is `WorkflowConflict` even where one of
-    /// them has finished, so a retry of a suspend whose commit was not acknowledged ends the
-    /// execution whatever has finished since. Adds the workflow to each awaited one's
-    /// `result_waiter_ids`, unless it is listed already.
+    /// Locks the awaited workflows' rows with a lock a finish's `UPDATE` waits for (`FOR NO KEY
+    /// UPDATE` or stronger; `FOR KEY SHARE` is not), before the suspending workflow's own, the
+    /// order a finish of one of them takes the two in, and in one order across every call, so that
+    /// two waits on overlapping sets take them alike. Then checks that `owner` still owns its
+    /// workflow, before answering anything: where it does not, the answer is the refusal any of its
+    /// writes gets, [`WorkflowConflict`](crate::sysdb::Error::WorkflowConflict) or
+    /// [`WorkflowCancelled`](crate::sysdb::Error::WorkflowCancelled), even where one of them has
+    /// finished, so a retry of a suspend whose commit was not acknowledged ends the execution
+    /// whatever has finished since. Adds the workflow to each awaited one's `result_waiter_ids`,
+    /// unless it is listed already. Where it does not suspend, it writes nothing.
     ///
     /// A finish of several workflows at once may take rows in another order, as a cancellation of
     /// the waiting workflow and its children does, or a finish that wakes a waiter this call also

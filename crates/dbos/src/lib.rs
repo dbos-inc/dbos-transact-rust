@@ -531,10 +531,9 @@ pub use wait::{join_workflows, select_workflow, select_workflow_suspend};
 /// was meant. A fork, a resume and a rewind hand back a [`PendingStart`] too: each sets a workflow
 /// running, so whether it runs would follow the race. The suspending calls, such as
 /// [`recv_suspend`], are refused too: suspending ends the execution, and the other branches with
-/// it. The type stops only
-/// those. A losing branch
-/// that committed has still done its work, so a cancel, a delete, a delay brought forward, or a
-/// bulk fork or resume (which stay steps) are no better branches, though the type allows them.
+/// it. The type stops only those. A losing branch that committed has still done its work, so a
+/// cancel, a delete, a delay brought forward, or a bulk fork or resume (which stay steps) are no
+/// better branches, though the type allows them.
 ///
 /// **What losing means.** A losing step is dropped mid-body and records nothing, so a replay never
 /// runs it; its [`cancellation_token`] fires on the way out, as it does for a timeout, so work it
