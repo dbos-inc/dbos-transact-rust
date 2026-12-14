@@ -86,7 +86,7 @@ Each file under `crates/dbos/tests/` compiles to its own binary, and the first t
 rest, so CI passes `--no-fail-fast`. Use it locally too when you want the whole picture rather
 than the first failure.
 
-The harness recognises four environment variables:
+The harness recognises six environment variables:
 
 | Variable | Effect |
 | --- | --- |
@@ -94,11 +94,38 @@ The harness recognises four environment variables:
 | `DBOS_TEST_RUNTIME` | Run `#[dbos_test_support::test]` tests on `tokio` (the default), `smol` or `async-global-executor`. See below |
 | `DBOS_TEST_TIMINGS` | Write per-binary setup costs as JSON lines to the given path |
 | `DBOS_TEST_NO_BASELINE_CACHE` | Skip the cached schema baseline and migrate from scratch. The escape hatch for anything that smells like a schema difference |
+| `DBOS_TEST_POSTGRES_IMAGE` | Test against this PostgreSQL image, as `name:tag` (`postgres:18`), instead of the pinned default |
+| `DBOS_TEST_COCKROACH_IMAGE` | Test against this CockroachDB image, as `name:tag` (`cockroachdb/cockroach:latest-v25.2`), instead of the pinned default |
 
 The CockroachDB leg is worth knowing about even if you rarely run it locally, since it has
 already caught integer-width divergences that reading the SQL would not have surfaced. It is also
 the slower leg by a wide margin, because its cost is baseline migration per test binary rather
 than the queries themselves.
+
+### Database versions
+
+Pull requests test one pinned version of each database, set in `crates/test-support/src/lib.rs`.
+The nightly workflow (`.github/workflows/nightly.yml`) runs the full suite against every version
+listed in `.github/database-versions.json`: PostgreSQL 15 to 19 and CockroachDB v25.2 to v26.4.
+DBOS requires CockroachDB v25.2 or later; v24.3 cannot run migration 36. dbos-enterprise-rust's
+nightly reads the same file.
+
+A failing version gets a GitHub issue labelled `nightly`, closed by the first run where it passes.
+A failure that isn't about any one database gets a single issue instead: the build, compiled once
+before any database runs, or every version failing at once.
+The nightly also compares the file with [endoflife.date](https://endoflife.date) and opens an issue
+when a version is released or reaches end of life. To check the file by hand:
+
+```bash
+DRY_RUN=1 VERSIONS_FILE=.github/database-versions.json .github/scripts/check-database-versions.sh
+```
+
+To reproduce a nightly failure, run the suite with the version's image:
+
+```bash
+DBOS_TEST_USE_COCKROACH_DB=true DBOS_TEST_COCKROACH_IMAGE=cockroachdb/cockroach:latest-v25.2 \
+  cargo test --all-features --test suspend
+```
 
 ### Test hooks
 
