@@ -156,7 +156,7 @@ impl SuspendBackend for StandIn {
             "UPDATE {table} \
              SET result_waiter_ids = array_append(COALESCE(result_waiter_ids, '{{}}'), $1) \
              WHERE workflow_uuid = ANY($2::text[]) \
-               AND NOT ($1 = ANY(COALESCE(result_waiter_ids, '{{}}')))"
+               AND NOT COALESCE($1 = ANY(COALESCE(result_waiter_ids, '{{}}')), FALSE)"
         )))
         .bind(owner.workflow_id)
         .bind(awaited)
