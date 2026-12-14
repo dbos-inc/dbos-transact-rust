@@ -975,10 +975,15 @@ async fn a_durable_call_given_a_nul_is_refused() {
 
     let db = test_database().await;
     let dbos = DBOS::new(config("nul-call-app", &db));
+    // A client's handle takes its id on faith, so it is the one way left to hold a NUL id.
+    let client = dbos::Client::connect(dbos::ClientConfig::new(db.url()))
+        .await
+        .expect("connect failed");
     let child = dbos.register_workflow("greet", greet).unwrap();
     let calls = dbos
         .register_workflow("calls", move |()| {
             let child = child.clone();
+            let client = client.clone();
             async move {
                 let short = Duration::from_millis(10);
                 Ok::<_, Error>(vec![
@@ -997,8 +1002,18 @@ async fn a_durable_call_given_a_nul_is_refused() {
                     refused!(dbos::get_event::<u32, Error>("nowhere", "k\0ey", short)),
                     refused!(dbos::select_workflow::<Error>(&["nowhere", "w\0f"])),
                     refused!(dbos::select_workflow_suspend::<Error>(&["w\0f"])),
+                    format!(
+                        "None {:?}",
+                        dbos::retrieve_workflow::<String, Error>("w\0f").map(|_| ())
+                    ),
                     refused!(
-                        dbos::retrieve_workflow::<String, dbos::EngineOnly>("w\0f")?
+                        client
+                            .retrieve_workflow::<String, dbos::EngineOnly>("w\0f")
+                            .result()
+                    ),
+                    refused!(
+                        client
+                            .retrieve_workflow::<String, dbos::EngineOnly>("w\0f")
                             .result_suspend()
                     ),
                     refused!(child.start_with(
@@ -1035,6 +1050,13 @@ async fn a_durable_call_given_a_nul_is_refused() {
             "{refusal}"
         );
     }
+    assert!(
+        matches!(
+            dbos.retrieve_workflow::<String, Error>("w\0f"),
+            Err(Error::InvalidArgument { .. })
+        ),
+        "a handle can't hold a NUL id"
+    );
 
     dbos.shutdown().await;
 }

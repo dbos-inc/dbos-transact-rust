@@ -690,7 +690,7 @@ fn start_refusal(queue: Option<&str>, detail: String) -> Error {
     match queue {
         Some(queue) => Error::InvalidArgument {
             operation: ENQUEUE_OPERATION.into(),
-            detail: format!("queue `{queue}`: {detail}"),
+            detail: format!("queue `{}`: {detail}", queue.escape_debug()),
         },
         None => Error::InvalidArgument {
             operation: START_OPERATION.into(),

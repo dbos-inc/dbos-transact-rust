@@ -6708,6 +6708,7 @@ impl SystemDatabase for PostgresSystemDatabase {
         timing: Option<StepTiming>,
         owner_xid: &str,
     ) -> Result<(), Error> {
+        refuse_nul("child_workflow_id", child_workflow_id)?;
         let pool = &self.pool;
         with_retry(&self.retry, "record_child_result", move || async move {
             let mut tx = pool.begin().await?;

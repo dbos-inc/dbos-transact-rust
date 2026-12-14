@@ -175,7 +175,10 @@ impl<'a> EnqueueOptions<'a> {
         if workflow.name().is_empty() {
             return Err(Error::InvalidArgument {
                 operation: ENQUEUE_OPERATION.into(),
-                detail: format!("queue `{}`: `workflow` must not be empty", self.queue_name),
+                detail: format!(
+                    "queue `{}`: `workflow` must not be empty",
+                    self.queue_name.escape_debug()
+                ),
             });
         }
         refuse_nul_workflow_name(ENQUEUE_OPERATION, workflow)?;
@@ -193,7 +196,7 @@ impl<'a> EnqueueOptions<'a> {
                 operation: ENQUEUE_OPERATION.into(),
                 detail: format!(
                     "queue `{}`: `app_version` must be absent rather than empty",
-                    self.queue_name
+                    self.queue_name.escape_debug()
                 ),
             });
         }

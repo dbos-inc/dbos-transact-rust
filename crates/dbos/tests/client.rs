@@ -529,7 +529,8 @@ async fn a_client_call_given_a_nul_is_refused_by_its_api_name() {
         assert!(
             matches!(&result, Err(Error::InvalidArgument { operation: op, detail })
                 if op == operation
-                    && detail.contains(&format!("`{field}` must not contain a NUL character"))),
+                    && detail.contains(&format!("`{field}` must not contain a NUL character"))
+                    && !detail.contains('\0')),
             "{operation} {field}: {result:?}"
         );
     }
