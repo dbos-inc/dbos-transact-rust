@@ -14435,6 +14435,13 @@ fn refused_by_serializable(error: &Error) -> bool {
     matches!(error, Error::Backend(backend) if backend.sqlstate.as_deref() == Some("40001"))
 }
 
+/// Whether a budgeted claim on CockroachDB lost its race: refused by `SERIALIZABLE`, or, on some
+/// versions, by its `FOR UPDATE NOWAIT` finding the head locked (`55P03`).
+fn lost_budgeted_claim(error: &Error) -> bool {
+    refused_by_serializable(error)
+        || matches!(error, Error::Backend(backend) if backend.sqlstate.as_deref() == Some("55P03"))
+}
+
 /// The limits a claimer that misses a new head is tested under.
 enum MissedHead {
     /// `concurrency = 1`, and the new head outranks the one the paused claimer took.
@@ -14557,7 +14564,7 @@ async fn a_claimer_missing_a_new_head_does_not_overspend(case: MissedHead) {
         // No claim lock there: `SERIALIZABLE` refuses whichever claimer would overspend.
         for result in [&claimed_a, &claimed_b] {
             if let Err(error) = result {
-                assert!(refused_by_serializable(error), "{error}");
+                assert!(lost_budgeted_claim(error), "{error}");
             }
         }
         assert!(

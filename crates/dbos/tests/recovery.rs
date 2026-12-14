@@ -1131,7 +1131,7 @@ async fn recover_workflows_reaches_every_application_version() {
 /// empty list, and the workflow is still `PENDING` on the dead executor.
 #[dbos_test_support::test]
 async fn recover_workflows_fails_with_the_statements_error() {
-    // A database of its own, never pooled: the test renames a column and leaves it renamed.
+    // A database of its own, never pooled: the test adds a constraint and leaves it there.
     let db = raw_database().await;
     let dbos = DBOS::new(Config {
         migrate: true,
@@ -1156,23 +1156,28 @@ async fn recover_workflows_fails_with_the_statements_error() {
     assert_eq!(handle.result().await.expect("the workflow failed"), 5);
     mark_pending(&db, id, "dead-executor").await;
 
-    // The statement sets this column, so with it renamed the statement fails.
+    // The statement moves the row to `ENQUEUED`, which this refuses. A constraint rather than a
+    // renamed column: CockroachDB v25.2 and v25.4 refuse to rename a column that `send_message`
+    // depends on.
     let mut admin = db.admin_connection().await;
     sqlx::query(
         "ALTER TABLE dbos.workflow_status \
-         RENAME COLUMN started_at_epoch_ms TO started_at_epoch_ms_hidden",
+         ADD CONSTRAINT refuse_enqueued CHECK (status <> 'ENQUEUED')",
     )
     .execute(&mut admin)
     .await
-    .expect("rename failed");
+    .expect("adding the constraint failed");
     let result = dbos::__rt::timeout(DEADLINE, dbos.recover_workflows(&["dead-executor"]))
         .await
         .expect("recovery never returned");
 
     let err = result.expect_err("a failed re-enqueue was reported as a recovery");
     assert!(matches!(err, Error::SystemDatabase(_)), "{err}");
-    let (status, executor_id): (String, String) = sqlx::query_as(
-        "SELECT status, executor_id FROM dbos.workflow_status WHERE workflow_uuid = $1",
+    // Nothing the statement writes changed: not the status the constraint refuses, and not the
+    // queue it would have put the row on either.
+    let (status, executor_id, queue_name): (String, String, Option<String>) = sqlx::query_as(
+        "SELECT status, executor_id, queue_name FROM dbos.workflow_status \
+         WHERE workflow_uuid = $1",
     )
     .bind(id)
     .fetch_one(&mut admin)
@@ -1180,6 +1185,7 @@ async fn recover_workflows_fails_with_the_statements_error() {
     .expect("read failed");
     assert_eq!(status, "PENDING");
     assert_eq!(executor_id, "dead-executor");
+    assert_eq!(queue_name, None);
 
     dbos.shutdown().await;
 }
