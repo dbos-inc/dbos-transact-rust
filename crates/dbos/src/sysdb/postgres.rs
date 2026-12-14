@@ -11509,11 +11509,11 @@ mod tests {
     /// follow the heap's order make index fetches look costly, so both are set up here.
     ///
     /// The plan with the values bound, as the sweep's executions are planned, must use the index
-    /// and scan nothing. The generic plan (`EXPLAIN (GENERIC_PLAN)`, Postgres 16 and later) must
-    /// still reach the expired rows through the index: with no values, only the literal statuses
-    /// let the planner prove the index's predicate. It isn't held to no scan: with the batch
-    /// limit unknown, the planner may join the chosen ids back to this small table by scanning it,
-    /// a plan that costs more than the custom one on any table large enough to matter.
+    /// and scan nothing. The generic plan must still reach the expired rows through the index:
+    /// with no values, only the literal statuses let the planner prove the index's predicate. It
+    /// isn't held to no scan: with the batch limit unknown, the planner may join the chosen ids
+    /// back to this small table by scanning it, a plan that costs more than the custom one on any
+    /// table large enough to matter.
     #[tokio::test]
     async fn the_timeout_sweep_plans_through_the_deadline_index() {
         let db = dbos_test_support::test_database().await;
@@ -11557,14 +11557,21 @@ mod tests {
             .expect("EXPLAIN failed");
             custom.push((format!("custom, application {application_name:?}"), plan));
         }
-        // A generic plan keeps `$1` and `$2` as placeholders, so it is sent unprepared.
+        // The generic plan, which keeps `$1` and `$2` as placeholders: a prepared statement
+        // forced to it, on one connection since both the setting and the statement belong to the
+        // session. Not `EXPLAIN (GENERIC_PLAN)`, which PostgreSQL 15 lacks.
+        let mut conn = pool.acquire().await.unwrap();
         let generic: Vec<String> = sqlx::raw_sql(AssertSqlSafe(format!(
-            "EXPLAIN (GENERIC_PLAN) {}",
+            "SET plan_cache_mode = force_generic_plan; \
+             PREPARE timeout_sweep_probe (text, bigint) AS {}; \
+             EXPLAIN EXECUTE timeout_sweep_probe (NULL, 10); \
+             DEALLOCATE timeout_sweep_probe; \
+             RESET plan_cache_mode",
             timed_out_sweep_sql(table)
         )))
-        .fetch_all(&pool)
+        .fetch_all(&mut *conn)
         .await
-        .expect("EXPLAIN (GENERIC_PLAN) failed")
+        .expect("explaining the generic plan failed")
         .iter()
         .map(|row| sqlx::Row::get::<String, _>(row, 0))
         .collect();
