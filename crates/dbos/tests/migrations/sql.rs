@@ -1344,52 +1344,39 @@ async fn assert_migrations_132_to_136(pool: &PgPool, schema: &str, backend: Back
     assert!(!condition.contains("not"), "{definition}");
 }
 
-/// Migrations 132 to 136 take effect on a new database, and on one migrated up from 131 with
-/// migration 113's `enqueue_workflow`, the timestamp defaults on the transaction's clock, and none
-/// of the new columns or the index.
+/// Migrations 132 to 136 take effect on a database migrated up from 131, holding workflows
+/// written there, with migration 113's `enqueue_workflow`, the timestamp defaults on the
+/// transaction's clock, and none of the new columns or the index: the upgrade an existing
+/// deployment makes. A new database runs the same migrations in the same order.
 #[tokio::test]
 async fn migrations_132_to_136_stamp_at_statement_time_and_add_the_archive_and_waiter_columns() {
     let db = raw_database().await;
     let pool = db.pool().await;
     let schema = dbos::sysdb::DEFAULT_SCHEMA;
-    dbos::sysdb::migrations::runner::run(&pool, schema, true)
-        .await
-        .expect("migration failed");
-    assert_migrations_132_to_136(&pool, schema, db.backend(), "new").await;
-
-    // Back to the schema 131 left. The statements run one at a time, as CockroachDB applies each
-    // schema change as its own job.
     let quoted = dbos::sysdb::migrations::quote_identifier(schema);
-    let enqueue_113 = dbos::sysdb::migrations::render(
-        dbos::sysdb::migrations::source("113_enqueue_workflow_input_table.sql")
-            .expect("migration 113 is registered")
-            .sql,
-        dbos::sysdb::migrations::Placeholders {
-            schema: &quoted,
-            concurrently: "",
-        },
-    )
-    .expect("migration 113 renders");
+    let migrations = build_migrations(schema, dialect_for(db.backend()), true);
+    let through_131 = migrations
+        .iter()
+        .position(|m| m.version == 132)
+        .expect("migration 132 is registered");
+    let outcome = dbos::sysdb::migrations::runner::apply(&pool, schema, &migrations[..through_131])
+        .await
+        .expect("migrating to 131 failed");
+    assert_eq!(outcome.to_version, 131);
+
+    // A workflow written at 131, so the upgrade runs over a table that holds rows.
     for statement in [
-        enqueue_113,
         format!(
-            "ALTER TABLE {quoted}.workflow_status \
-             ALTER COLUMN created_at SET DEFAULT (EXTRACT(epoch FROM now())::numeric * 1000)::bigint, \
-             ALTER COLUMN updated_at SET DEFAULT (EXTRACT(epoch FROM now())::numeric * 1000)::bigint"
+            "INSERT INTO {quoted}.workflow_status (workflow_uuid, status, name) \
+             VALUES ($1, 'SUCCESS', 'a-workflow')"
         ),
-        format!(
-            "ALTER TABLE {quoted}.workflow_input \
-             ALTER COLUMN retention_timestamp SET DEFAULT (EXTRACT(epoch FROM now()) * 1000.0)::bigint"
-        ),
-        format!("DROP INDEX {quoted}.idx_workflow_status_archive_pending"),
-        format!("ALTER TABLE {quoted}.workflow_status DROP COLUMN archive_pending"),
-        format!("ALTER TABLE {quoted}.workflow_status DROP COLUMN result_waiter_ids"),
-        format!("UPDATE {quoted}.dbos_migrations SET version = 131"),
+        format!("INSERT INTO {quoted}.workflow_input (workflow_uuid, inputs) VALUES ($1, 'in')"),
     ] {
-        sqlx::raw_sql(sqlx::AssertSqlSafe(statement.clone()))
+        sqlx::query(sqlx::AssertSqlSafe(statement))
+            .bind("before-132")
             .execute(&pool)
             .await
-            .unwrap_or_else(|e| panic!("reverting to 131 failed: {e}\n---\n{statement}"));
+            .expect("writing a workflow at 131 failed");
     }
 
     let outcome = dbos::sysdb::migrations::runner::run(&pool, schema, true)
@@ -1397,4 +1384,26 @@ async fn migrations_132_to_136_stamp_at_statement_time_and_add_the_archive_and_w
         .expect("migrating from 131 failed");
     assert_eq!(outcome.applied, [132, 133, 134, 135, 136]);
     assert_migrations_132_to_136(&pool, schema, db.backend(), "upgraded").await;
+
+    // The workflow written at 131 is still there, with the new columns NULL.
+    let (status, pending, waiters): (String, Option<bool>, Option<Vec<String>>) =
+        sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT status, archive_pending, result_waiter_ids FROM {quoted}.workflow_status \
+             WHERE workflow_uuid = $1"
+        )))
+        .bind("before-132")
+        .fetch_one(&pool)
+        .await
+        .expect("the workflow written at 131 is gone");
+    assert_eq!(status, "SUCCESS");
+    assert_eq!(pending, None);
+    assert_eq!(waiters, None);
+    let inputs: String = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT inputs FROM {quoted}.workflow_input WHERE workflow_uuid = $1"
+    )))
+    .bind("before-132")
+    .fetch_one(&pool)
+    .await
+    .expect("the input written at 131 is gone");
+    assert_eq!(inputs, "in");
 }
