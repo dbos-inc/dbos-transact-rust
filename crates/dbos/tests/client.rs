@@ -1389,6 +1389,19 @@ async fn a_bad_configuration_is_refused_at_connect() {
         .await,
         Error::Config(_)
     ));
+    // The listener would keep the only connection.
+    assert!(matches!(
+        refused(ClientConfig {
+            connection: ClientConnection::Database(ClientDatabase {
+                max_connections: 1,
+                use_listen_notify: true,
+                ..ClientDatabase::new("postgres://localhost/nothing")
+            }),
+            ..ClientConfig::new("")
+        })
+        .await,
+        Error::Config(_)
+    ));
 }
 
 /// **The operator's case: a client stops work it did not start, and starts it again.**
