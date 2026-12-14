@@ -13,7 +13,9 @@ use std::sync::Arc;
 use serde::de::DeserializeOwned;
 
 use crate::Executor;
-use crate::checkpoint::{PendingStep, StepPlacement, StepPosition, StepWriter};
+use crate::checkpoint::{
+    PendingStep, StepPlacement, StepPosition, StepWriter, refuse_nul_argument,
+};
 use crate::client::Transport;
 use crate::client_step::{AsValue, client_step, names as client_names};
 use crate::context::Ctx;
@@ -329,6 +331,8 @@ where
     fn suspend_placement(&self) -> Result<((Arc<Executor>, ChildResultPlacement), StepPlacement)> {
         const OPERATION: &str = "result_suspend";
         let ctx = Ctx::require_workflow_body(OPERATION)?;
+        // A handle's id can come from its caller, and the suspend writes it.
+        refuse_nul_argument(OPERATION, "workflow_id", [self.workflow_id.as_str()])?;
         let db_conn = match &self.transport {
             Transport::Database(db_conn) if db_conn.owner() == Owner::Application => db_conn,
             _ => {

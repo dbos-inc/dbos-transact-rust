@@ -167,7 +167,7 @@
 
 use std::sync::Arc;
 
-use crate::checkpoint::{PendingStep, StepPlacement, StepPosition, revive};
+use crate::checkpoint::{PendingStep, StepPlacement, StepPosition, refuse_nul_argument, revive};
 use crate::client::Transport;
 use crate::client_step::{AsValue, client_step, names as client_names};
 use crate::context::Ctx;
@@ -220,8 +220,13 @@ use crate::sysdb::types::{Outcome, Timestamp, step_names};
 pub fn select_workflow<'a, E: crate::DurableError + 'a>(
     workflow_ids: &'a [&'a str],
 ) -> PendingStep<'a, String, E> {
-    let built = StepPlacement::ambient_db_connection("select_workflow")
-        .and_then(|db_conn| DbConnection::placed(&db_conn, "select_workflow"));
+    let built = refuse_nul_argument(
+        "select_workflow",
+        "workflow_ids",
+        workflow_ids.iter().copied(),
+    )
+    .and_then(|()| StepPlacement::ambient_db_connection("select_workflow"))
+    .and_then(|db_conn| DbConnection::placed(&db_conn, "select_workflow"));
     DbConnection::pending_select_workflow(built, workflow_ids)
 }
 
@@ -250,7 +255,8 @@ pub fn select_workflow_suspend<'a, E: crate::DurableError + 'a>(
 ) -> PendingSuspend<'a, String, E> {
     const OPERATION: &str = "select_workflow_suspend";
     let built = Ctx::require_workflow_body(OPERATION)
-        .and_then(|_| StepPlacement::ambient_db_connection(OPERATION))
+        .and_then(|_| refuse_nul_argument(OPERATION, "workflow_ids", workflow_ids.iter().copied()))
+        .and_then(|()| StepPlacement::ambient_db_connection(OPERATION))
         .and_then(|db_conn| DbConnection::placed(&db_conn, OPERATION));
     PendingSuspend::from_step(PendingStep::placed(
         step_names::SELECT_WORKFLOW,
@@ -609,9 +615,13 @@ impl DBOS {
     /// usable before every enqueue has committed — and what makes a mistyped id a wait that never
     /// ends. The bound on that is dropping the future.
     pub fn select_workflow<'a>(&self, workflow_ids: &'a [&'a str]) -> PendingStep<'a, String> {
-        let built = self
-            .executor("select_workflow")
-            .and_then(|executor| DbConnection::placed(executor.db_connection(), "select_workflow"));
+        let built = refuse_nul_argument(
+            "select_workflow",
+            "workflow_ids",
+            workflow_ids.iter().copied(),
+        )
+        .and_then(|()| self.executor("select_workflow"))
+        .and_then(|executor| DbConnection::placed(executor.db_connection(), "select_workflow"));
         DbConnection::pending_select_workflow(built, workflow_ids)
     }
 
@@ -676,7 +686,11 @@ impl crate::Client {
         let transport = self.transport().clone();
         client_step(
             client_names::WAIT_FIRST,
-            Ok(()),
+            refuse_nul_argument(
+                "select_workflow",
+                "workflow_ids",
+                workflow_ids.iter().copied(),
+            ),
             move |()| async move {
                 match transport {
                     Transport::Database(db_conn) => {

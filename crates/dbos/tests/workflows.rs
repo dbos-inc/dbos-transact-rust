@@ -995,6 +995,12 @@ async fn a_durable_call_given_a_nul_is_refused() {
                     refused!(dbos::close_stream::<Error>("str\0eam")),
                     refused!(dbos::recv::<u32, Error>(Some("to\0pic"), short)),
                     refused!(dbos::get_event::<u32, Error>("nowhere", "k\0ey", short)),
+                    refused!(dbos::select_workflow::<Error>(&["nowhere", "w\0f"])),
+                    refused!(dbos::select_workflow_suspend::<Error>(&["w\0f"])),
+                    refused!(
+                        dbos::retrieve_workflow::<String, dbos::EngineOnly>("w\0f")?
+                            .result_suspend()
+                    ),
                     refused!(child.start_with(
                         (),
                         StartOptions {

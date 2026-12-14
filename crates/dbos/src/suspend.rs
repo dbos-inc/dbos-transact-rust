@@ -83,6 +83,16 @@ pub(crate) async fn suspend<E>(
         workflow_id: ctx.workflow_id(),
         owner_xid: ctx.owner_xid(),
     };
+    // The backend writes these and checks none of them, and the database would refuse a NUL on
+    // every attempt. Each surface refuses one before it takes its step id; this is the backstop.
+    let refused = match &wait {
+        Wait::Message { topic, .. } => crate::sysdb::types::refuse_nuls("topic", *topic),
+        Wait::Sleep { .. } => Ok(()),
+        Wait::Result { awaited } => {
+            crate::sysdb::types::refuse_nuls("workflow_ids", awaited.iter().copied())
+        }
+    };
+    refused.map_err(Error::from_sysdb)?;
     let suspended = match wait {
         Wait::Message { topic, deadline } => {
             let topic = topic.unwrap_or(crate::sysdb::NULL_TOPIC);
