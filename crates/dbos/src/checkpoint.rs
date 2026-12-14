@@ -56,13 +56,15 @@
 //! sets out the rule and what to reach for instead, and
 //! [determinism in workflows](crate#determinism-in-workflows) lists each runtime's forms.
 //!
-//! Two kinds of call are kept out of a durable race by their own types:
+//! Three kinds of call are kept out of a durable race by their own types. Two are
 //! [`PendingStart`](crate::PendingStart) and [`PendingRun`](crate::PendingRun) *set a workflow
 //! running* — a start, and a fork, resume or rewind — and a race polls in source order and stops
 //! at the first branch that is ready, so whether that workflow runs at all would follow the timing
-//! of some other branch. Set it running outside the race; race what observes the result.
+//! of some other branch. Set it running outside the race; race what observes the result. The third
+//! is [`PendingSuspend`](crate::PendingSuspend), which can end the execution, the other branches
+//! with it.
 //! [`select_step!`](crate::select_step) pushes each branch onto a set that takes a [`PendingStep`],
-//! so a start handed to one is a type error rather than a paragraph ignored. What no type stops is
+//! so any of them handed to one is a type error rather than a paragraph ignored. What no type stops is
 //! a runtime's own race, such as `tokio::select!`, which takes any future — there the prose is what
 //! stands between a body and the mistake.
 

@@ -9,7 +9,7 @@
 //! |---|---|---|
 //! | [`send`] | free function | [`DBOS::send`], [`Client::send`](crate::Client::send) |
 //! | [`send_bulk`] | free function | [`DBOS::send_bulk`], [`Client::send_bulk`](crate::Client::send_bulk) |
-//! | [`recv`] | free function | — |
+//! | [`recv`], [`recv_suspend`] | free function | — |
 //!
 //! **[`recv`] has no form outside a workflow, and that is structural rather than an omission.** A
 //! receive consumes: the message is marked consumed in the same transaction that records the step
@@ -77,6 +77,7 @@ use crate::db_connection::DbConnection;
 use crate::error::{DurableError, Error, Result};
 use crate::remote::Remote;
 use crate::serialization::{PayloadEncoding, SerializationFormat, decode_tagged, encode};
+use crate::suspend::{PendingSuspend, Wait, suspend, suspend_mode_off};
 use crate::sysdb::types::Message as SysdbMessage;
 use crate::sysdb::types::{StepCaller, step_names};
 
@@ -282,65 +283,162 @@ where
 {
     PendingStep::placed(
         step_names::RECV,
-        place_recv(),
+        place_recv("recv"),
         move |(executor, timeout_step_id), placement| async move {
-            // `recv` is refused anywhere that records nothing, so the placement is always
-            // `Recorded` here — `sysdb::recv` takes a required caller for the same reason, there
-            // being no uncheckpointed form of a call that consumes.
-            let Some(StepWriter {
-                workflow_id,
-                step_id,
-                owner_xid,
-            }) = placement.step_writer()
-            else {
-                unreachable!("recv is refused outside a workflow and inside a step")
-            };
-            let found = executor
-                .sysdb()
-                .recv(
-                    StepCaller {
-                        workflow_id,
-                        step_id,
-                        codec: executor.serializer(),
-                        owner_xid,
-                    },
-                    timeout_step_id,
-                    topic,
-                    timeout,
-                )
-                .await
-                .map_err(Error::from_sysdb)?;
-            match found {
-                None => Ok(None),
-                Some(found) => decode_tagged(
-                    Some(&found.value),
-                    found.serialization.as_deref(),
-                    executor.serializer(),
-                    "message",
-                )
-                .map(Some),
-            }
+            receive(&executor, &placement, timeout_step_id, topic, timeout).await
         },
     )
 }
 
-/// Everything [`recv`] settles before it has run anything: the two refusals, and then both ids.
+/// [`recv`], suspending the workflow where that would wait: nothing of it stays in memory and it
+/// holds no queue slot until the message arrives or `timeout` passes. For a wait that may be long.
+///
+/// Needs [`Config::suspend_mode`](crate::Config::suspend_mode), a Transact Enterprise feature, and
+/// is [`Error::Config`] without it, on a replay too. Only for workflow bodies:
+/// [`Error::NotInWorkflow`] elsewhere, and [`Error::InsideStep`] inside a step.
+///
+/// Where it would wait, this returns [`Error::WorkflowSuspended`], which the workflow must return
+/// with `?`. A message on the topic or the end of the timeout re-enqueues the workflow, usually
+/// within a second, and an execution replays it up to this call, which then returns what [`recv`]
+/// would have. Where a message is already waiting, or the timeout is zero, this doesn't suspend.
+///
+/// It takes the step ids [`recv`] does and records the same steps, so one may replace the other in
+/// a workflow's code while executions of it are in flight.
+///
+/// **Await it on its own**, for the reason [`PendingSuspend`] gives.
+///
+/// ```no_run
+/// # use std::time::Duration;
+/// async fn approval(_: ()) -> dbos::Result<bool> {
+///     let week = Duration::from_secs(7 * 24 * 60 * 60);
+///     Ok(dbos::recv_suspend::<bool, _>(Some("approval"), week).await?.unwrap_or(false))
+/// }
+/// ```
+pub fn recv_suspend<'a, T, E>(
+    topic: Option<&'a str>,
+    timeout: Duration,
+) -> PendingSuspend<'a, Option<T>, E>
+where
+    T: DeserializeOwned + 'a,
+    E: DurableError + 'a,
+{
+    PendingSuspend::from_step(PendingStep::placed(
+        step_names::RECV,
+        place_recv("recv_suspend"),
+        move |(executor, timeout_step_id), placement| async move {
+            let StepPlacement::Recorded { ctx, step_id } = &placement else {
+                unreachable!("recv_suspend is refused outside a workflow and inside a step")
+            };
+            // Refused after the ids are taken, so a workflow's steps keep their ids either way.
+            let Some(backend) = executor.suspend_backend() else {
+                return Err(suspend_mode_off("recv_suspend"));
+            };
+            let recorded = executor
+                .sysdb()
+                .recorded_recv(StepCaller {
+                    workflow_id: ctx.workflow_id(),
+                    step_id: *step_id,
+                    codec: executor.serializer(),
+                    owner_xid: ctx.owner_xid(),
+                })
+                .await
+                .map_err(Error::from_sysdb)?;
+            if let Some(found) = recorded {
+                return decode_message(&executor, found);
+            }
+            // A zero timeout waits for nothing.
+            if !timeout.is_zero() {
+                let deadline = executor
+                    .sysdb()
+                    .record_recv_deadline(ctx.owner(), timeout_step_id, timeout)
+                    .await
+                    .map_err(Error::from_sysdb)?;
+                if deadline.arrives() > crate::rt::now() {
+                    let wait = Wait::Message {
+                        topic,
+                        deadline: deadline.at,
+                    };
+                    if let Some(suspended) = suspend(ctx, backend.as_ref(), wait).await? {
+                        return Err(suspended);
+                    }
+                }
+            }
+            receive(&executor, &placement, timeout_step_id, topic, timeout).await
+        },
+    ))
+}
+
+/// The receive itself, once something polls it.
+async fn receive<T, E>(
+    executor: &crate::Executor,
+    placement: &StepPlacement,
+    timeout_step_id: i32,
+    topic: Option<&str>,
+    timeout: Duration,
+) -> crate::Result<Option<T>, E>
+where
+    T: DeserializeOwned,
+    E: DurableError,
+{
+    // `recv` is refused anywhere that records nothing, so the placement is always
+    // `Recorded` here — `sysdb::recv` takes a required caller for the same reason, there
+    // being no uncheckpointed form of a call that consumes.
+    let Some(StepWriter {
+        workflow_id,
+        step_id,
+        owner_xid,
+    }) = placement.step_writer()
+    else {
+        unreachable!("recv is refused outside a workflow and inside a step")
+    };
+    let found = executor
+        .sysdb()
+        .recv(
+            StepCaller {
+                workflow_id,
+                step_id,
+                codec: executor.serializer(),
+                owner_xid,
+            },
+            timeout_step_id,
+            topic,
+            timeout,
+        )
+        .await
+        .map_err(Error::from_sysdb)?;
+    decode_message(executor, found)
+}
+
+/// A received message as `T`, or `None` for a receive that timed out.
+fn decode_message<T, E>(
+    executor: &crate::Executor,
+    found: Option<crate::sysdb::types::EncodedValue>,
+) -> crate::Result<Option<T>, E>
+where
+    T: DeserializeOwned,
+    E: DurableError,
+{
+    match found {
+        None => Ok(None),
+        Some(found) => decode_tagged(
+            Some(&found.value),
+            found.serialization.as_deref(),
+            executor.serializer(),
+            "message",
+        )
+        .map(Some),
+    }
+}
+
+/// Everything [`recv`] or [`recv_suspend`], the `operation`, settles before it has run anything: the
+/// two refusals, and then both ids.
 ///
 /// **Two ids, and only one of them fits in a [`StepPlacement`].** Field order is the contract, as
 /// it is for [`get_event`](crate::get_event)'s caller: the read's id first, the deadline's second,
 /// matching what every SDK records and what a replay looks up. So the deadline's id comes from the
 /// counter immediately behind the one the placement took.
-fn place_recv() -> Built<(Arc<crate::Executor>, i32)> {
-    let Some(ctx) = Ctx::current() else {
-        return Err(Error::NotInWorkflow {
-            operation: "recv".into(),
-        });
-    };
-    if ctx.in_step() {
-        return Err(Error::InsideStep {
-            operation: "recv".into(),
-        });
-    }
+fn place_recv(operation: &'static str) -> Built<(Arc<crate::Executor>, i32)> {
+    let ctx = Ctx::require_workflow_body(operation)?;
     // The refusals above settled that this stands at a step boundary of its own workflow, served
     // by its own executor, so there is no second connection to disagree with and the placement
     // cannot fail. It takes the context those refusals read rather than reading it again.

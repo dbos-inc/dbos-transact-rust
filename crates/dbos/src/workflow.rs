@@ -2328,6 +2328,7 @@ async fn execute(
     // Kept for the outcome write, which only lands while this execution still owns the workflow.
     let owner_xid = ctx.owner_xid().to_owned();
     let starts = ctx.starts().clone();
+    let execution = ctx.clone();
     let outcome = match run_until_deadline(
         expires,
         Ctx::scope(ctx, async move {
@@ -2351,6 +2352,14 @@ async fn execute(
         Ended::Body(outcome) => outcome,
         Ended::DeadlinePassed => return time_out(executor, workflow_id, &owner_xid, slot).await,
     };
+
+    // Whatever the body made of the error its suspension returned: the row is already `SUSPENDED`,
+    // for a later execution to finish.
+    if execution.is_suspended() {
+        return Err(Failure::Control(Error::WorkflowSuspended {
+            workflow_id: workflow_id.to_owned(),
+        }));
+    }
 
     let write = match &outcome {
         Ok(output) => {

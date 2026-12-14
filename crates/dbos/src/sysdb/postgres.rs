@@ -2386,14 +2386,18 @@ const STREAM_OFFSET_ATTEMPTS: u32 = 16;
 /// The database's clock, in epoch milliseconds, as a SQL expression.
 ///
 /// **The stamps that record when a row was written or changed state come from here**, or from a
-/// column default that computes the same value: `created_at`, `updated_at`, `completed_at`, the
-/// claim's `started_at_epoch_ms`, and the payload rows' `retention_timestamp`. Stamps written by
-/// different executors are compared with each other. A rate limit stamps `started_at_epoch_ms` on
-/// the row it claims and the next dequeue measures its window back from now; if the two executors
-/// read their own clocks, a host running fast writes starts that a peer judges to be outside its
-/// window and both admit a full allowance. A retention sweep compares a workflow's `created_at`
-/// with its payloads' stamps the same way. One clock, so these comparisons mean the same thing
-/// everywhere.
+/// column default on the same database clock: `created_at`, `updated_at`, `completed_at`, the
+/// claim's `started_at_epoch_ms`, and the payload rows' `retention_timestamp`. The defaults of
+/// `workflow_status`'s `created_at` and `updated_at` and of `workflow_input`'s
+/// `retention_timestamp` read `clock_timestamp()`, the statement's time rather than the
+/// transaction's start, so a row one of them stamps in the same transaction as a stamp from here is
+/// stamped at or after it. The `retention_timestamp` defaults of `workflow_output` and
+/// `operation_outputs` read `now()`, the same instant as here. Stamps written by different
+/// executors are compared with each other. A rate limit stamps `started_at_epoch_ms` on the row it
+/// claims and the next dequeue measures its window back from now; if the two executors read their
+/// own clocks, a host running fast writes starts that a peer judges to be outside its window and
+/// both admit a full allowance. A retention sweep compares a workflow's `created_at` with its
+/// payloads' stamps the same way. One clock, so these comparisons mean the same thing everywhere.
 ///
 /// Workflow deadlines are on this clock too: a timeout becomes one at the insert or the claim, and
 /// the sweep and a run's own timeout compare against it. So are relative delays and debounce
@@ -2597,6 +2601,50 @@ fn cancelled_set_sql() -> String {
     )
 }
 
+/// The `suspend_key` of a workflow `SUSPENDED` awaiting `workflow_id`'s result. A format every SDK
+/// on the database writes and matches.
+fn result_suspend_key(workflow_id: &str) -> String {
+    format!("__dbos_result__:{workflow_id}")
+}
+
+/// The `suspend_key` of a workflow `SUSPENDED` awaiting the first of several workflows, which any
+/// one's completion wakes. Shared by every SDK, like [`result_suspend_key`].
+const WAIT_FIRST_SUSPEND_KEY: &str = "__dbos_wait_first__";
+
+/// What a write that moves workflows to a terminal status returns, read by [`finished_from_row`].
+const FINISHED_RETURNING: &str = "workflow_uuid, result_waiter_ids";
+
+/// A workflow a write has just moved to a terminal status, and the workflows that listed themselves
+/// as awaiting its result.
+struct Finished {
+    workflow_id: String,
+    /// Workflows that suspended awaiting this one's result. Entries are never removed, so one may
+    /// have moved on since; the wake checks each against its own `suspend_key`.
+    result_waiter_ids: Vec<String>,
+}
+
+/// A `NULL` entry in `result_waiter_ids` names no workflow, so it is dropped rather than failing
+/// the read, which would fail the write that finishes the workflow along with it.
+fn finished_from_row(row: &sqlx::postgres::PgRow) -> Result<Finished, Error> {
+    let workflow_id: String = row.try_get("workflow_uuid")?;
+    let listed = row
+        .try_get::<Option<Vec<Option<String>>>, _>("result_waiter_ids")?
+        .unwrap_or_default();
+    let listed_len = listed.len();
+    let result_waiter_ids: Vec<String> = listed.into_iter().flatten().collect();
+    if result_waiter_ids.len() < listed_len {
+        tracing::warn!(
+            workflow_id,
+            dropped = listed_len - result_waiter_ids.len(),
+            "ignoring NULL entries in result_waiter_ids"
+        );
+    }
+    Ok(Finished {
+        workflow_id,
+        result_waiter_ids,
+    })
+}
+
 /// Which rows have timed out: active, with a deadline the database's clock has passed.
 ///
 /// The database's clock, so every executor deciding on the same rows agrees on when a deadline has
@@ -2624,7 +2672,7 @@ fn timed_out_sweep_sql(workflow_table: &str) -> String {
            ORDER BY workflow_deadline_epoch_ms \
            LIMIT $2 \
            FOR UPDATE SKIP LOCKED) \
-         RETURNING workflow_uuid",
+         RETURNING {FINISHED_RETURNING}",
         set = cancelled_set_sql(),
         timed_out = timed_out_where_sql(),
         application_scope = application_scope_sql(1),
@@ -3192,7 +3240,13 @@ impl PostgresSystemDatabase {
         conn: &mut sqlx::PgConnection,
         owner: WorkflowOwner<'_>,
     ) -> Result<DatabaseTime, Error> {
-        check_owner_in_table(conn, self.tables.workflow_status.as_str(), owner).await
+        check_owner_in_table(
+            conn,
+            self.tables.workflow_status.as_str(),
+            owner,
+            "FOR NO KEY UPDATE",
+        )
+        .await
     }
 
     /// The one statement behind every recorded step, against a caller's connection.
@@ -3325,9 +3379,12 @@ impl PostgresSystemDatabase {
     ///
     /// The terminal-status guard is what makes cancellation safe to repeat: a workflow that has
     /// already succeeded keeps its result rather than being overwritten with `CANCELLED`.
+    ///
+    /// Wakes the workflows suspended awaiting the cancelled ones' results.
     async fn cancel_batch<S>(
         &self,
         conn: &mut sqlx::PgConnection,
+        dialect: migrations::Dialect,
         workflow_ids: &[S],
     ) -> Result<Vec<String>, Error>
     where
@@ -3335,17 +3392,15 @@ impl PostgresSystemDatabase {
     {
         let workflow_table = &self.tables.workflow_status;
         let ids: Vec<&str> = workflow_ids.iter().map(AsRef::as_ref).collect();
-        let cancelled: Vec<String> = sqlx::query_scalar(AssertSqlSafe(format!(
+        let cancel = sqlx::query(AssertSqlSafe(format!(
             "UPDATE {workflow_table} SET {set} \
              WHERE workflow_uuid = ANY($1) \
                AND status NOT IN ('SUCCESS', 'ERROR', 'CANCELLED') \
-             RETURNING workflow_uuid",
+             RETURNING {FINISHED_RETURNING}",
             set = cancelled_set_sql(),
         )))
-        .bind(ids)
-        .fetch_all(&mut *conn)
-        .await?;
-        Ok(cancelled)
+        .bind(ids);
+        self.finish_workflows(conn, dialect, cancel).await
     }
 
     /// The workflows whose parent is one of these.
@@ -3510,10 +3565,9 @@ fn step_from_row(row: &sqlx::postgres::PgRow, workflow_id: &str) -> Result<StepR
 impl PostgresSystemDatabase {
     /// [`record_sleep`](SystemDatabase::record_sleep), for both kinds of caller.
     ///
-    /// The trait exposes only the sleep. The deadline a blocking read registers is the same
-    /// checkpoint — same step name, same recorded wake time, same replay — differing in the
-    /// `completed_at` it is stamped with, and [`SleepKind`] says why that is a distinction worth
-    /// making.
+    /// The deadline a blocking read registers is the same checkpoint — same step name, same
+    /// recorded wake time, same replay — differing in the `completed_at` it is stamped with, and
+    /// [`SleepKind`] says why that is a distinction worth making.
     async fn checkpoint_sleep(
         &self,
         workflow_id: &str,
@@ -3772,6 +3826,85 @@ impl PostgresSystemDatabase {
         .bind(&topics)
         .execute(conn)
         .await?;
+        Ok(())
+    }
+
+    /// Runs `write`, which moves workflows to a terminal status and returns
+    /// [`FINISHED_RETURNING`], on `conn`, then wakes the workflows suspended awaiting their
+    /// results. Returns the ids it moved.
+    ///
+    /// The caller runs it in a transaction, so the wake commits with the write that warrants it,
+    /// and resolves `dialect` before opening that transaction: an unresolved one would be asked on
+    /// a second connection while this one is held.
+    async fn finish_workflows(
+        &self,
+        conn: &mut sqlx::PgConnection,
+        dialect: migrations::Dialect,
+        write: sqlx::query::Query<'_, sqlx::Postgres, sqlx::postgres::PgArguments>,
+    ) -> Result<Vec<String>, Error> {
+        let finished = write
+            .fetch_all(&mut *conn)
+            .await?
+            .iter()
+            .map(finished_from_row)
+            .collect::<Result<Vec<_>, _>>()?;
+        if dialect == migrations::Dialect::Postgres {
+            self.wake_result_waiters(conn, &finished).await?;
+        }
+        Ok(finished.into_iter().map(|f| f.workflow_id).collect())
+    }
+
+    /// Wakes the workflows `SUSPENDED` awaiting the results of `finished`, in the transaction
+    /// that finished them: a `delay_until_epoch_ms` of 0 makes a waiter due again. Postgres only:
+    /// no workflow suspends awaiting a result on CockroachDB.
+    ///
+    /// A listed waiter is woken only while it is `SUSPENDED` under the result key of a workflow
+    /// that lists it, or under the wait-first key. That key names no workflows, so a waiter that
+    /// has moved on to the first of another set is woken too: spuriously, as it replays its wait
+    /// and suspends again. Any other waiter that has moved on keeps its delay.
+    ///
+    /// One statement per finished workflow that lists waiters, since each is awaited under its own
+    /// key.
+    ///
+    /// The status and key are tested in `SET`, and `WHERE` matches on the id alone. At `READ
+    /// COMMITTED`, a row whose version in the statement's snapshot fails `WHERE` is skipped and
+    /// never looked at again, while a row that passes it but was changed by a writer committing
+    /// after the snapshot is re-read once that writer commits, and `SET` is computed on the
+    /// newest version. With the test in `WHERE`, a waiter that suspended after the snapshot would
+    /// be skipped. Here the snapshot is taken after the finish has locked the rows it finished,
+    /// and a waiter lists itself and suspends in one transaction holding the row it awaits, so a
+    /// waiter `RETURNING` saw has already committed; the test in `SET` keeps the wake right
+    /// whenever the snapshot is taken all the same. It also makes the statement probe the primary
+    /// key rather than scan `idx_workflow_status_suspended`.
+    ///
+    /// No waiter is missed: one that lists itself after the finish took the row it awaits waits
+    /// for this transaction, and then finds the workflow finished. A finish and a waiter listing
+    /// itself both take the awaited row before the waiter's, so they cannot deadlock. Two finishes
+    /// can, when one holds a row the other wakes: a cancel cascade holds a parent awaiting its
+    /// child when it takes the child, while the child's own finish holds the child when it wakes
+    /// the parent. Two batch finishes that share waiters can too, since neither takes the waiters
+    /// in any set order. The deadlock is retried, as any is.
+    async fn wake_result_waiters(
+        &self,
+        conn: &mut sqlx::PgConnection,
+        finished: &[Finished],
+    ) -> Result<(), Error> {
+        let table = self.tables.workflow_status.as_str();
+        let wake = format!(
+            "UPDATE {table} \
+             SET delay_until_epoch_ms = \
+                 CASE WHEN status = 'SUSPENDED' \
+                       AND (suspend_key = $2 OR suspend_key = '{WAIT_FIRST_SUSPEND_KEY}') \
+                      THEN 0 ELSE delay_until_epoch_ms END \
+             WHERE workflow_uuid = ANY($1::text[])"
+        );
+        for finished in finished.iter().filter(|f| !f.result_waiter_ids.is_empty()) {
+            sqlx::query(AssertSqlSafe(wake.as_str()))
+                .bind(&finished.result_waiter_ids)
+                .bind(result_suspend_key(&finished.workflow_id))
+                .execute(&mut *conn)
+                .await?;
+        }
         Ok(())
     }
 
@@ -4147,8 +4280,9 @@ impl PostgresSystemDatabase {
         let initial_attempts = i64::from(!queued);
         // Everything below is generated **outside** the retry, and that is the whole reason the
         // retry is a wrapper rather than a loop around the statement.
-        // `created_at` and `updated_at` come from the database clock, inside the statement, as
-        // the input row's `retention_timestamp` does through its column default. A retention sweep
+        // `created_at` and `updated_at` come from the database clock, inside the statement. The
+        // input row's `retention_timestamp` comes from its column default, which reads the same
+        // clock at the input's own statement, so it is at or after `created_at`. A retention sweep
         // run by any executor sharing this database relies on that: a payload stamped before its
         // workflow's `created_at` can be swept while the workflow is live, and a process clock
         // running ahead of the database's would do exactly that. A retry re-reads `now()`, which
@@ -5176,6 +5310,8 @@ impl SystemDatabase for PostgresSystemDatabase {
         let (output, error) = outcome.columns();
 
         with_retry(&self.retry, "record_workflow_outcome", move || async move {
+            // Resolved before the transaction: see `finish_workflows`.
+            let dialect = self.dialect().await?;
             let mut tx = pool.begin().await?;
 
             // The `status = 'PENDING'` and owner predicates are the whole mechanism: an execution
@@ -5193,21 +5329,22 @@ impl SystemDatabase for PostgresSystemDatabase {
             // fall back to them column by column, so a workflow that failed under the old layout
             // and then succeeded — resumed, say — would otherwise go on reporting its old error
             // beside its new output.
-            let updated = sqlx::query(AssertSqlSafe(format!(
+            //
+            // The workflows suspended awaiting this one's result are woken with it.
+            let finish = sqlx::query(AssertSqlSafe(format!(
                 "UPDATE {workflow_table} SET status = $2, output = NULL, error = NULL, \
                  updated_at = {NOW_MS_SQL}, completed_at = {NOW_MS_SQL}, \
                  deduplication_id = NULL, owner_xid = NULL \
                  WHERE workflow_uuid = $1 AND status = 'PENDING' \
-                   AND owner_xid = $3"
+                   AND owner_xid = $3 \
+                 RETURNING {FINISHED_RETURNING}"
             )))
             .bind(workflow_id)
             .bind(outcome.status().as_str())
-            .bind(owner_xid)
-            .execute(&mut *tx)
-            .await?
-            .rows_affected();
+            .bind(owner_xid);
+            let updated = self.finish_workflows(&mut tx, dialect, finish).await?;
 
-            if updated == 0 {
+            if updated.is_empty() {
                 tracing::debug!(
                     workflow_id,
                     "outcome not recorded; the workflow is no longer this run's to finish"
@@ -5642,19 +5779,22 @@ impl SystemDatabase for PostgresSystemDatabase {
         let workflow_table = &self.tables.workflow_status;
         let (workflow_table, pool) = (workflow_table.as_str(), &self.pool);
         with_retry(&self.retry, "dead_letter_workflows", move || async move {
-            let ids: Vec<String> = sqlx::query_scalar(AssertSqlSafe(format!(
+            // In a transaction with the wake of the workflows suspended awaiting their results.
+            let dialect = self.dialect().await?;
+            let mut tx = pool.begin().await?;
+            let dead_letter = sqlx::query(AssertSqlSafe(format!(
                 "UPDATE {workflow_table} \
                  SET status = 'MAX_RECOVERY_ATTEMPTS_EXCEEDED', owner_xid = NULL, \
                      deduplication_id = NULL, started_at_epoch_ms = NULL, \
                      updated_at = {NOW_MS_SQL}, completed_at = {NOW_MS_SQL} \
                  WHERE workflow_uuid = ANY($1) AND status = 'PENDING' \
                    AND recovery_attempts >= $2 \
-                 RETURNING workflow_uuid"
+                 RETURNING {FINISHED_RETURNING}"
             )))
             .bind(workflow_ids)
-            .bind(min_recovery_attempts)
-            .fetch_all(pool)
-            .await?;
+            .bind(min_recovery_attempts);
+            let ids = self.finish_workflows(&mut tx, dialect, dead_letter).await?;
+            tx.commit().await?;
             Ok(ids)
         })
         .await
@@ -5664,18 +5804,21 @@ impl SystemDatabase for PostgresSystemDatabase {
         let workflow_table = &self.tables.workflow_status;
         let (workflow_table, pool) = (workflow_table.as_str(), &self.pool);
         with_retry(&self.retry, "cancel_if_timed_out", move || async move {
-            let moved = sqlx::query(AssertSqlSafe(format!(
+            // In a transaction with the wake of the workflows suspended awaiting its result.
+            let dialect = self.dialect().await?;
+            let mut tx = pool.begin().await?;
+            let cancel = sqlx::query(AssertSqlSafe(format!(
                 "UPDATE {workflow_table} SET {set} \
-                 WHERE workflow_uuid = $1 AND owner_xid = $2 AND {timed_out}",
+                 WHERE workflow_uuid = $1 AND owner_xid = $2 AND {timed_out} \
+                 RETURNING {FINISHED_RETURNING}",
                 set = cancelled_set_sql(),
                 timed_out = timed_out_where_sql(),
             )))
             .bind(workflow_id)
-            .bind(owner_xid)
-            .execute(pool)
-            .await?
-            .rows_affected();
-            Ok(moved > 0)
+            .bind(owner_xid);
+            let moved = self.finish_workflows(&mut tx, dialect, cancel).await?;
+            tx.commit().await?;
+            Ok(!moved.is_empty())
         })
         .await
     }
@@ -5690,12 +5833,15 @@ impl SystemDatabase for PostgresSystemDatabase {
             "cancel_timed_out_workflows",
             move || async move {
                 // The cutoff is read per attempt, so a retry cancels whatever has since expired.
-                let cancelled: Vec<String> =
-                    sqlx::query_scalar(AssertSqlSafe(timed_out_sweep_sql(workflow_table)))
-                        .bind(application_name)
-                        .bind(limit)
-                        .fetch_all(pool)
-                        .await?;
+                // In a transaction with the wake of the workflows suspended awaiting their
+                // results.
+                let dialect = self.dialect().await?;
+                let mut tx = pool.begin().await?;
+                let sweep = sqlx::query(AssertSqlSafe(timed_out_sweep_sql(workflow_table)))
+                    .bind(application_name)
+                    .bind(limit);
+                let cancelled = self.finish_workflows(&mut tx, dialect, sweep).await?;
+                tx.commit().await?;
                 Ok(cancelled)
             },
         )
@@ -5770,6 +5916,8 @@ impl SystemDatabase for PostgresSystemDatabase {
         // without the transaction a failed attempt would leave part of the tree cancelled and
         // invisible to the next one, and the ids would have to survive the retry in a `Mutex`.
         let cancelled = with_retry(&self.retry, "cancel_workflows", move || async move {
+            // Resolved before the transaction: see `finish_workflows`.
+            let dialect = self.dialect().await?;
             self.run_transactional_step(
                 caller,
                 step_names::CANCEL_WORKFLOW,
@@ -5788,7 +5936,7 @@ impl SystemDatabase for PostgresSystemDatabase {
                     // still running can commit a child after `direct_children` has passed its
                     // level. Each level's read simply takes a later snapshot than the last. See
                     // the trait method.
-                    let mut cancelled = self.cancel_batch(&mut tx, workflow_ids).await?;
+                    let mut cancelled = self.cancel_batch(&mut tx, dialect, workflow_ids).await?;
                     if !cancel_children {
                         return Ok((tx, cancelled));
                     }
@@ -5820,7 +5968,7 @@ impl SystemDatabase for PostgresSystemDatabase {
                                 ),
                             });
                         }
-                        cancelled.extend(self.cancel_batch(&mut tx, &frontier).await?);
+                        cancelled.extend(self.cancel_batch(&mut tx, dialect, &frontier).await?);
                         let children = self.direct_children(&mut tx, &frontier).await?;
                         frontier = children
                             .into_iter()
@@ -6622,6 +6770,35 @@ impl SystemDatabase for PostgresSystemDatabase {
             duration,
             SleepKind::Durable(caller.codec),
             caller.owner_xid,
+        )
+        .await
+    }
+
+    async fn recorded_recv(
+        &self,
+        caller: StepCaller<'_>,
+    ) -> Result<Option<Option<EncodedValue>>, Error> {
+        match self
+            .check_step(caller.workflow_id, caller.step_id, step_names::RECV)
+            .await?
+        {
+            Some(step) => replayed_read(step, caller, step_names::RECV).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    async fn record_recv_deadline(
+        &self,
+        owner: WorkflowOwner<'_>,
+        timeout_step_id: i32,
+        timeout: Duration,
+    ) -> Result<WakeTime, Error> {
+        self.checkpoint_sleep(
+            owner.workflow_id,
+            timeout_step_id,
+            timeout,
+            SleepKind::Deadline,
+            owner.owner_xid,
         )
         .await
     }
@@ -10182,19 +10359,20 @@ impl PostgresSystemDatabase {
 }
 
 /// [`check_owner_on`](PostgresSystemDatabase::check_owner_on), against `workflow_table`: the quoted,
-/// schema-qualified `workflow_status` table.
+/// schema-qualified `workflow_status` table, whose row it locks with `lock`.
 pub(crate) async fn check_owner_in_table(
     conn: &mut sqlx::PgConnection,
     workflow_table: &str,
     owner: WorkflowOwner<'_>,
+    lock: &str,
 ) -> Result<DatabaseTime, Error> {
-    // The clock in the outer select, over the locking one: in a flat `SELECT … FOR NO KEY
-    // UPDATE` PostgreSQL evaluates the select list in the scan, below the lock, so the reading
+    // The clock in the outer select, over the locking one: in a flat locking `SELECT`
+    // PostgreSQL evaluates the select list in the scan, below the lock, so the reading
     // would predate any wait for the lock and fall behind the database's clock by that wait.
     let current: Option<(Option<String>, String, i64)> = sqlx::query_as(AssertSqlSafe(format!(
         "SELECT owner_xid, status, {CLOCK_MS_SQL} FROM ( \
                  SELECT owner_xid, status FROM {workflow_table} \
-                 WHERE workflow_uuid = $1 FOR NO KEY UPDATE \
+                 WHERE workflow_uuid = $1 {lock} \
              ) locked"
     )))
     .bind(owner.workflow_id)

@@ -266,6 +266,9 @@ pub trait SystemDatabase: Send + Sync {
     /// one that has been handed off gets `AlreadyFinished` too, and adopts the new owner's outcome.
     /// The write clears the owner.
     ///
+    /// A recorded outcome wakes the workflows `SUSPENDED` awaiting this one's result, in the same
+    /// transaction.
+    ///
     /// **The workflow's last checkpoint**, so a failure of it is never the caller's answer: one
     /// that would otherwise read as an answer comes back as [`Error::Unrecorded`], a signal, since
     /// nothing recorded it.
@@ -518,7 +521,8 @@ pub trait SystemDatabase: Send + Sync {
     /// Only rows still `PENDING` with at least `min_recovery_attempts` recorded move: the caller
     /// read that count from the row it claimed, so a row a resume reset, or another execution
     /// settled, since then is left alone. Clears what leaving a queue clears, and `owner_xid`, so
-    /// no execution still holds it.
+    /// no execution still holds it. Wakes the workflows `SUSPENDED` awaiting the results of those
+    /// that moved, in the same transaction.
     async fn dead_letter_workflows(
         &self,
         workflow_ids: &[&str],
@@ -543,7 +547,8 @@ pub trait SystemDatabase: Send + Sync {
     /// claimed, a `SUSPENDED` one another executor suspended, or a `PENDING` one whose executor
     /// died. Scoped to this application's rows and unclaimed ones, like the other sweeps.
     ///
-    /// - **Writes what a cancel writes**, so no execution still holds the row.
+    /// - **Writes what a cancel writes**, so no execution still holds the row, and wakes what a
+    ///   cancel wakes.
     /// - **Children are not cascaded.** A child that inherited its parent's deadline holds the same
     ///   instant and is swept with it; one with its own budget or none is left alone.
     /// - **Rows another transaction has locked are skipped**, such as one a dequeue is claiming or
@@ -558,8 +563,8 @@ pub trait SystemDatabase: Send + Sync {
     ///
     /// What an execution whose local timer has fired uses, so its timeout doesn't depend on the
     /// sweep reaching the row. It writes what
-    /// [`cancel_timed_out_workflows`](Self::cancel_timed_out_workflows) writes, and decides
-    /// expiry on the same clock.
+    /// [`cancel_timed_out_workflows`](Self::cancel_timed_out_workflows) writes and wakes, and
+    /// decides expiry on the same clock.
     ///
     /// **Only while `owner_xid` still owns the workflow**, like every other write an execution
     /// makes. A run that has lost the workflow leaves its timeout to the sweep and to the new owner.
@@ -574,6 +579,9 @@ pub trait SystemDatabase: Send + Sync {
     /// Cancelling clears the deduplication key and the start time, so a cancelled workflow cannot
     /// hold a deduplication key against a later workflow that wants it. **The queue is kept**: a
     /// cancelled row is never dequeued, and a later resume puts the workflow back where it was.
+    ///
+    /// Wakes the workflows `SUSPENDED` awaiting the results of those that moved, in the same
+    /// transaction.
     ///
     /// With `cancel_children`, the cascade **cancels each level before discovering the next**,
     /// and repeats until it finds nothing new. Cancelling a parent first is what stops it
@@ -1174,8 +1182,7 @@ pub trait SystemDatabase: Send + Sync {
     /// The deadline [`get_event`](Self::get_event) registers is the same checkpoint with the
     /// opposite stamping, since a read that answers in milliseconds under a minute's timeout has
     /// not taken a minute. That is the implementation's business rather than a flag on this method,
-    /// because no caller of *this* method wants it — a caller registering a deadline is calling the
-    /// blocking read, not recording a sleep by hand.
+    /// because no caller of *this* method wants it.
     ///
     /// A `duration` whose wake time cannot be stored as epoch milliseconds in an `i64` is
     /// [`Error::InvalidInput`] — but only once the record has been looked for, and the refusal is
@@ -1186,6 +1193,29 @@ pub trait SystemDatabase: Send + Sync {
         &self,
         caller: StepCaller<'_>,
         duration: Duration,
+    ) -> Result<WakeTime, Error>;
+
+    /// A [`recv`](Self::recv)'s replay, if it is recorded at `caller`'s step: `Some` with the
+    /// message it took, or `None` for its timeout. A recorded failure is the error. For a receive
+    /// that suspends its workflow, which must not suspend where the receive is over.
+    ///
+    /// A replay gate, as [`check_step`](Self::check_step) is, with its checks.
+    async fn recorded_recv(
+        &self,
+        caller: StepCaller<'_>,
+    ) -> Result<Option<Option<EncodedValue>>, Error>;
+
+    /// Checkpoints the deadline of a [`recv`](Self::recv) ahead of it, returning the instant it
+    /// passes: what `recv` itself records at `timeout_step_id`, and reads back there if this came
+    /// first. For a receive that suspends its workflow, which needs the deadline before it would
+    /// wait.
+    ///
+    /// Not for a zero timeout, whose `recv` records no deadline.
+    async fn record_recv_deadline(
+        &self,
+        owner: types::WorkflowOwner<'_>,
+        timeout_step_id: i32,
+        timeout: Duration,
     ) -> Result<WakeTime, Error>;
 
     /// Publishes a key/value on a workflow, for another workflow to read.

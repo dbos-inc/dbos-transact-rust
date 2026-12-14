@@ -8,7 +8,7 @@
 
 use std::future::Future;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicI32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, AtomicUsize, Ordering};
 
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
@@ -225,6 +225,9 @@ struct ExecutionState {
     /// hear so: the child would never exist, and nothing would record why. Waiting here is what
     /// makes a dropped start keep its promise to start the child.
     starts: Arc<Starts>,
+    /// Whether this execution suspended the workflow, and so is over whatever its body goes on to
+    /// do.
+    suspended: AtomicBool,
 }
 
 impl ExecutionState {
@@ -308,6 +311,7 @@ impl Ctx {
                 encoding,
                 next_step_id: AtomicI32::new(0),
                 starts: Arc::default(),
+                suspended: AtomicBool::new(false),
             }),
             step: None,
         }
@@ -387,6 +391,32 @@ impl Ctx {
     /// the caller did not already have.
     pub(crate) fn is_same_execution(&self, other: &Ctx) -> bool {
         Arc::ptr_eq(&self.workflow, &other.workflow)
+    }
+
+    /// The context of the workflow body `operation` is called in, or the refusal: outside a
+    /// workflow, or inside a step.
+    pub(crate) fn require_workflow_body(operation: &'static str) -> crate::Result<Ctx> {
+        let Some(ctx) = Self::current() else {
+            return Err(crate::Error::NotInWorkflow {
+                operation: operation.into(),
+            });
+        };
+        if ctx.in_step() {
+            return Err(crate::Error::InsideStep {
+                operation: operation.into(),
+            });
+        }
+        Ok(ctx)
+    }
+
+    /// Notes that this execution suspended the workflow.
+    pub(crate) fn set_suspended(&self) {
+        self.workflow.suspended.store(true, Ordering::Release);
+    }
+
+    /// Whether this execution suspended the workflow.
+    pub(crate) fn is_suspended(&self) -> bool {
+        self.workflow.suspended.load(Ordering::Acquire)
     }
 
     /// The child starts this workflow has in flight. A start holds a token from it for as long as
@@ -702,6 +732,7 @@ mod tests {
             encoding: PayloadEncoding::Native,
             next_step_id: AtomicI32::new(0),
             starts: Arc::default(),
+            suspended: AtomicBool::new(false),
         }
     }
 

@@ -15,7 +15,7 @@
 //!   render with [`render`]. Single braces are literal, so `'{}'::JSON` and plpgsql's own
 //!   `%s` format strings need no escaping.
 //! - Give whole files to the driver. Splitting statements on `;` breaks the `$$`-quoted blocks
-//!   in migrations 1, 14, 38, 39, 105, 113, and 130.
+//!   in migrations 1, 14, 38, 39, 105, 113, 130, and 132.
 //!
 //! Applying the corpus to both backends is what verifies it; reading the SQL is not enough.
 
@@ -445,6 +445,33 @@ sources![
         Applies::Postgres
     ),
     (131, "131_create_external_objects.sql", Applies::Always),
+    (132, "132_update_enqueue_workflow.sql", Applies::Always),
+    (
+        132,
+        "132_set_enqueue_workflow_search_path.sql",
+        Applies::Postgres
+    ),
+    (
+        132,
+        "132_set_workflow_status_clock_defaults.sql",
+        Applies::Always
+    ),
+    (
+        133,
+        "133_set_workflow_input_retention_clock_default.sql",
+        Applies::Always
+    ),
+    (
+        134,
+        "134_add_workflow_status_archive_pending.sql",
+        Applies::Always
+    ),
+    (135, "135_create_archive_pending_index.sql", Applies::Always),
+    (
+        136,
+        "136_add_workflow_status_result_waiter_ids.sql",
+        Applies::Always
+    ),
 ];
 
 /// Asks whether the `notifications` primary key already exists, so migration 10 can skip its
@@ -560,7 +587,7 @@ pub struct Migration {
 
 /// Assembles the ordered migration list for a dialect and configuration.
 ///
-/// Eleven migrations vary. The variance is declared with each file, as its [`Applies`], or added
+/// Twelve migrations vary. The variance is declared with each file, as its [`Applies`], or added
 /// here:
 ///
 /// - **1** gains its LISTEN/NOTIFY half only when notifications are on and supported.
@@ -578,6 +605,9 @@ pub struct Migration {
 ///   tail.
 /// - **130** replaces the `send_message` that 14 defined, and appends a `search_path` tail of its
 ///   own.
+/// - **132** replaces `enqueue_workflow` again and appends the same `search_path` tail, then moves
+///   the `workflow_status` timestamp defaults to statement time on every dialect. The defaults
+///   follow the tail, so the statements run in one order on every database sharing the schema.
 ///
 /// A migration that does not apply renders empty rather than being dropped: versions are
 /// positional, so removing one would renumber everything after it.
@@ -671,9 +701,9 @@ mod tests {
         assert_ne!(pg_notify[&28], crdb[&28]);
         assert!(!crdb[&28].is_empty());
 
-        // 38 and 105 each define enqueue_workflow and then pin its search_path, a tail
+        // 38, 105 and 132 each define enqueue_workflow and then pin its search_path, a tail
         // CockroachDB does not take — so the function is still defined there, unhardened.
-        for version in [38, 105] {
+        for version in [38, 105, 132] {
             assert!(pg_plain[&version].contains("ALTER FUNCTION"));
             assert!(!crdb[&version].contains("ALTER FUNCTION"));
             assert!(
@@ -681,6 +711,15 @@ mod tests {
                 "{version} still defines the function on CockroachDB",
             );
         }
+        // 132's timestamp defaults apply on both dialects, after the search_path tail where
+        // there is one.
+        for migration in [&pg_plain[&132], &crdb[&132]] {
+            assert!(migration.contains("ALTER COLUMN \"created_at\" SET DEFAULT"));
+        }
+        assert!(
+            pg_plain[&132].find("ALTER FUNCTION") < pg_plain[&132].find("ALTER TABLE"),
+            "132's defaults follow its search_path tail",
+        );
         // 130 replaces send_message the same way.
         assert!(pg_plain[&130].contains("ALTER FUNCTION"));
         assert!(!crdb[&130].contains("ALTER FUNCTION"));
@@ -760,9 +799,9 @@ mod tests {
 
     #[test]
     fn corpus_has_its_history_and_the_shared_series() {
-        // 87 files: 86 the runner applies, plus the migration-10 probe, which is bound
+        // 94 files: 93 the runner applies, plus the migration-10 probe, which is bound
         // separately so it cannot be applied by mistake.
-        assert_eq!(SOURCES.len(), 86);
+        assert_eq!(SOURCES.len(), 93);
 
         let mut versions: Vec<u32> = SOURCES.iter().map(|s| s.version).collect();
         versions.sort_unstable();
@@ -777,12 +816,13 @@ mod tests {
             "the corpus should cover its own history and the shared series, and nothing between",
         );
 
-        // Seven files share a version with another: the LISTEN/NOTIFY halves of migrations 1
-        // and 20, the CockroachDB form of 28, and the search-path halves of 38, 105, 113 and 130.
+        // Nine files share a version with another: the LISTEN/NOTIFY halves of migrations 1
+        // and 20, the CockroachDB form of 28, the search-path halves of 38, 105, 113, 130 and
+        // 132, and 132's timestamp defaults.
         assert_eq!(
             SOURCES.len() - versions.len(),
-            7,
-            "expected 7 variant files"
+            9,
+            "expected 9 variant files"
         );
     }
 
@@ -838,7 +878,7 @@ mod tests {
         }
         // Every file less migration 1's two, which open with a description rather than a
         // numbered header.
-        assert_eq!(checked, 85, "expected 85 files to carry a numbered header");
+        assert_eq!(checked, 92, "expected 92 files to carry a numbered header");
     }
 
     #[test]
@@ -851,7 +891,7 @@ mod tests {
             online,
             [
                 22, 23, 24, 25, 26, 27, 29, 30, 31, 32, 34, 35, 37, 45, 46, 47, 107, 111, 114, 115,
-                116, 117, 118, 119, 120, 122, 124, 125, 127, 128, 129
+                116, 117, 118, 119, 120, 122, 124, 125, 127, 128, 129, 135
             ],
         );
         // 106 is the counterexample in the shared series: an index whose predicate matches
@@ -905,7 +945,7 @@ mod tests {
 
     /// plpgsql's own `%s` format strings survive untouched.
     ///
-    /// Migrations 14, 38 and 105 raise errors through `format('Workflow %s ...')`. Because `%`
+    /// Migrations 14, 38, 105 and 132 raise errors through `format('Workflow %s ...')`. Because `%`
     /// has no meaning to this renderer, they need no escaping and cannot be consumed by it.
     #[test]
     fn plpgsql_format_strings_pass_through() {
@@ -913,6 +953,7 @@ mod tests {
             "14_add_pgsql_client_functions.sql",
             "38_update_enqueue_workflow.sql",
             "105_enqueue_workflow_application_name.sql",
+            "132_update_enqueue_workflow.sql",
         ] {
             let s = source(name).unwrap();
             assert!(
@@ -929,7 +970,7 @@ mod tests {
 
     /// Single braces are literal, so JSON defaults survive.
     ///
-    /// Migrations 14, 38 and 105 declare `named_args JSON DEFAULT '{}'::JSON`.
+    /// Migrations 14, 38, 105 and 132 declare `named_args JSON DEFAULT '{}'::JSON`.
     #[test]
     fn single_braces_are_literal() {
         assert_eq!(
@@ -940,6 +981,7 @@ mod tests {
             "14_add_pgsql_client_functions.sql",
             "38_update_enqueue_workflow.sql",
             "105_enqueue_workflow_application_name.sql",
+            "132_update_enqueue_workflow.sql",
         ] {
             let rendered = render(source(name).unwrap().sql, VALUES).unwrap();
             assert!(
@@ -1085,6 +1127,7 @@ mod tests {
             "105_enqueue_workflow_application_name.sql",
             "113_enqueue_workflow_input_table.sql",
             "130_update_send_message.sql",
+            "132_update_enqueue_workflow.sql",
         ];
         let found: Vec<&str> = SOURCES
             .iter()

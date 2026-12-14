@@ -1,0 +1,33 @@
+{
+  "_about": [
+    "The database versions the nightly workflow tests, in this repository and in dbos-enterprise-rust,",
+    "which reads this file from main. Pull requests test only the pinned default of each, in",
+    "crates/test-support/src/lib.rs. `image` is the image to run, with {version} replaced; `excluded`",
+    "lists versions the vendor still supports that DBOS does not, each with the reason. The nightly's",
+    "`database-versions` job compares this file with endoflife.date and opens an issue when a version",
+    "is released or reaches end of life; update the lists here, and `reviewed`, when it does."
+  ],
+  "reviewed": "2026-12-14",
+  "databases": [
+    {
+      "name": "PostgreSQL",
+      "endoflife": "postgresql",
+      "label": "PostgreSQL {version}",
+      "image": "postgres:{version}",
+      "cockroach": false,
+      "versions": ["15", "16", "17", "18", "19"],
+      "excluded": {}
+    },
+    {
+      "name": "CockroachDB",
+      "endoflife": "cockroachdb",
+      "label": "CockroachDB v{version}",
+      "image": "cockroachdb/cockroach:latest-v{version}",
+      "cockroach": true,
+      "versions": ["25.2", "25.4", "26.2", "26.3", "26.4"],
+      "excluded": {
+        "24.3": "DBOS requires CockroachDB v25.2 or later. v24.3 cannot run migration 36 (36_add_completed_at.sql), which adds workflow_status.completed_at and a partial index on it in one transaction: 0A000 cannot create partial index on column \"completed_at\" which is not public."
+      }
+    }
+  ]
+}

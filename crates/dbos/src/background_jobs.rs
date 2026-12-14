@@ -17,6 +17,9 @@
 //!   clock agrees it has passed. Only when that clock hasn't yet does the execution wait for the
 //!   sweep. See `run_until_deadline` and `time_out` in the workflow module.
 //!
+//! - **Re-enqueueing suspended workflows**, where [suspend mode](crate::Config::suspend_mode) is on.
+//!   A `SUSPENDED` row whose wake time has passed, or that a message made due, becomes `ENQUEUED`.
+//!
 //! **One lock per application version**, so each version that is running has a holder, and the
 //! newest code always runs the jobs; they tolerate two versions running them at once. The loop
 //! records whether its process holds the lock in the executor's [`BackgroundLease`].
@@ -43,6 +46,7 @@ use std::time::Duration;
 use tracing::Instrument;
 
 use crate::dequeue::random_unit;
+use crate::enterprise::SuspendBackend;
 use crate::instance::Executor;
 use crate::sysdb::{BackgroundJobLock, Error, SystemDatabase};
 use crate::workflow::{Role, spawn_tracked};
@@ -176,15 +180,20 @@ pub(crate) struct BackgroundJobs {
     pub(crate) jobs: Vec<Job>,
 }
 
-/// Starts this executor's background-jobs loop: the delayed release and the timeout sweep, under
-/// its version's lock, setting the executor's lease. Called once, by `launch`.
+/// Starts this executor's background-jobs loop: the delayed release, the timeout sweep and, with
+/// suspend mode on, the re-enqueueing of suspended workflows, under its version's lock, setting the
+/// executor's lease. Called once, by `launch`.
 pub(crate) fn spawn(executor: Arc<Executor>) {
+    let mut jobs = vec![release_delayed(&executor), sweep_timeouts(&executor)];
+    if let Some(backend) = executor.suspend_backend() {
+        jobs.push(wake_suspended(Arc::clone(backend)));
+    }
     let background_jobs = BackgroundJobs {
         lock_name: lock_name(executor.app_version()),
         interval: interval(),
         hold: HOLD,
         idle_timeout: LOCK_IDLE_TIMEOUT,
-        jobs: vec![release_delayed(&executor), sweep_timeouts(&executor)],
+        jobs,
     };
     spawn_tracked(
         &executor,
@@ -211,6 +220,20 @@ fn release_delayed(executor: &Arc<Executor>) -> Job {
             let moved = executor.sysdb().transition_delayed_workflows().await?;
             if moved > 0 {
                 tracing::debug!(workflows = moved, "delayed workflows are now enqueued");
+            }
+            Ok(())
+        }
+    })
+}
+
+/// Re-enqueues the application's suspended workflows that are due.
+fn wake_suspended(backend: Arc<dyn SuspendBackend>) -> Job {
+    Job::new("suspended_workflows", move || {
+        let backend = Arc::clone(&backend);
+        async move {
+            let woken = backend.transition_suspended_workflows().await?;
+            if woken > 0 {
+                tracing::debug!(workflows = woken, "suspended workflows are now enqueued");
             }
             Ok(())
         }
