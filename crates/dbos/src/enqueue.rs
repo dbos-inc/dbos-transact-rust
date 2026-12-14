@@ -18,7 +18,7 @@ use std::time::Duration;
 use serde::Serialize;
 use tracing::Instrument;
 
-use crate::checkpoint::{PendingStep, StepPlacement, revive};
+use crate::checkpoint::{PendingStep, StepPlacement, refuse_nul_workflow_name, revive};
 use crate::client::Transport;
 use crate::client_step::names;
 use crate::db_connection::DbConnection;
@@ -177,6 +177,7 @@ impl<'a> EnqueueOptions<'a> {
                 detail: format!("queue `{}`: `workflow` must not be empty", self.queue_name),
             });
         }
+        refuse_nul_workflow_name(ENQUEUE_OPERATION, workflow)?;
         // Here rather than left to the insert, which reports the column under the name a
         // start's `QueueRequest` gives it.
         if self.queue_name.is_empty() {

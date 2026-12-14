@@ -16,6 +16,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 
 use crate::alert::AlertHandler;
+use crate::checkpoint::refuse_nul_workflow_name;
 use crate::error::{DurableError, EncodedError, EngineOnly, Failure};
 use crate::instance::ExecutorSlot;
 use crate::serialization::{PayloadEncoding, SerializationFormat, decode_input, encode};
@@ -114,10 +115,11 @@ struct State {
     frozen: bool,
 }
 
-/// [`Error::InvalidArgument`] for a name nothing can be registered as: one that is empty, or
-/// with a config but no class, since a configured instance belongs to a class. Either can be
-/// read from a row, which is why [`QualifiedWorkflowName`] holds them at all.
+/// [`Error::InvalidArgument`] for a name nothing can be registered as: one that is empty, holds a
+/// NUL, or has a config but no class, since a configured instance belongs to a class. The first
+/// and last can be read from a row, which is why [`QualifiedWorkflowName`] holds them at all.
 fn refuse_unregistrable(name: &QualifiedWorkflowName) -> Result<()> {
+    refuse_nul_workflow_name("register a workflow", name)?;
     let detail = if name.name().is_empty() {
         "a workflow needs a name"
     } else if name.config_name().is_some() && name.class_name().is_none() {

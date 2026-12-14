@@ -889,3 +889,71 @@ async fn a_caught_primitive_failure_replays_on_the_same_branch() {
 
     dbos.shutdown().await;
 }
+
+async fn run_as<R>(workflow: &dbos::WorkflowRef<(), R>, id: &str) -> dbos::Result<R>
+where
+    R: serde::Serialize + serde::de::DeserializeOwned + Send + 'static,
+{
+    workflow
+        .run_with(
+            (),
+            RunOptions {
+                workflow_id: Some(id),
+                ..RunOptions::default()
+            },
+        )
+        .await
+}
+
+/// **A name holding a NUL is refused before anything runs**, since nothing can be recorded under
+/// it: a step's, a patch's and a workflow's.
+#[dbos_test_support::test]
+async fn a_name_holding_a_nul_is_refused() {
+    fn refused<T: std::fmt::Debug>(result: Result<T, Error>) {
+        assert!(
+            matches!(&result, Err(Error::InvalidArgument { detail, .. }) if detail.contains("NUL")),
+            "{result:?}"
+        );
+    }
+
+    let db = test_database().await;
+    let dbos = DBOS::new(config("nul-name-app", &db));
+    let ran = Arc::new(AtomicU32::new(0));
+    let step = dbos
+        .register_workflow("step", {
+            let ran = Arc::clone(&ran);
+            move |()| {
+                let ran = Arc::clone(&ran);
+                async move {
+                    dbos::step("ch\0arge", || async {
+                        ran.fetch_add(1, Ordering::SeqCst);
+                        Ok::<(), Error>(())
+                    })
+                    .await
+                }
+            }
+        })
+        .unwrap();
+    let patch = dbos
+        .register_workflow("patch", async |()| {
+            dbos::patch::<dbos::EngineOnly>("ch\0anged").await
+        })
+        .unwrap();
+    refused(dbos.register_workflow("na\0me", greet));
+    dbos.launch().await.expect("launch failed");
+
+    let id = format!("nul-step-{}", uuid::Uuid::new_v4());
+    refused(run_as(&step, &id).await);
+    assert_eq!(ran.load(Ordering::SeqCst), 0, "the body ran");
+    let reader = reader(&db).await;
+    let row = reader.get_workflow(&id).await.unwrap().unwrap();
+    assert_eq!(row.status, WorkflowState::Error);
+    let id = format!("nul-patch-{}", uuid::Uuid::new_v4());
+    refused(run_as(&patch, &id).await);
+    refused(
+        dbos.enqueue::<_, (), dbos::EngineOnly>("na\0me", "queue", ())
+            .await,
+    );
+
+    dbos.shutdown().await;
+}

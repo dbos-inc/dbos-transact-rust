@@ -81,7 +81,9 @@ use crate::db_connection::{DbConnection, Owner};
 use crate::error::{DurableError, EncodedError, EngineOnly, Error};
 use crate::instance::Executor;
 use crate::serialization::{PayloadEncoding, Serializer, decode_error, encode, encode_error};
-use crate::sysdb::types::{Outcome, StepRecord, StepTiming, Timestamp, WorkflowOwner};
+use crate::sysdb::types::{
+    Outcome, QualifiedWorkflowName, StepRecord, StepTiming, Timestamp, WorkflowOwner,
+};
 
 /// What a recorded call writes of its answer: the output column and the tag it is encoded under.
 pub(crate) struct RecordedOutput<'a> {
@@ -239,25 +241,13 @@ pub struct PendingStep<'a, T, E = crate::EngineOnly> {
 }
 
 impl<'a, T, E> PendingStep<'a, T, E> {
-    pub(crate) fn new(
-        name: Arc<str>,
-        placement: StepPlacement,
-        running: impl Future<Output = crate::Result<T, E>> + Send + 'a,
-    ) -> Self {
-        Self {
-            name,
-            placement: Some(placement),
-            running: Box::pin(running),
-        }
-    }
-
     /// A durable call whose placement was decided at the call, running whatever `built` carried.
     ///
-    /// **The one constructor every non-step durable call goes through**, so the shape they share
-    /// is written once. `built` is what the call worked out before it had run anything: the
-    /// placement it took, with whatever the run will need beside it — an executor, a second step
-    /// id, an encoded payload — or the error that stopped it getting that far. Polled, it reports
-    /// that error and only then hands the placement to `run`.
+    /// **The one constructor every durable call with anything to run goes through**, so the shape
+    /// they share is written once. `built` is what the call worked out before it had run anything:
+    /// the placement it took, with whatever the run will need beside it — an executor, a second
+    /// step id, an encoded payload — or the error that stopped it getting that far. Polled, it
+    /// reports that error and only then hands the placement to `run`.
     ///
     /// **Nothing here allocates.** The id was spent by whoever built `built`, in the caller's own
     /// sequential order, which is the whole point of the exercise: a set of these built and then
@@ -560,6 +550,31 @@ fn encode_step_error<E: DurableError>(
             (recorded.encoded, replayed)
         }
     }
+}
+
+/// [`Error::InvalidArgument`] for a name holding a NUL, which the database can't store.
+///
+/// Refused at the call rather than by the database. A step is recorded under its name, so there
+/// would be nowhere to record the database's refusal, and the step's body would have run.
+pub(crate) fn refuse_nul_name<E>(operation: &'static str, name: &str) -> Result<(), Error<E>> {
+    if name.contains('\0') {
+        return Err(Error::InvalidArgument {
+            operation: operation.into(),
+            detail: format!("a name cannot contain a NUL character, got {name:?}"),
+        });
+    }
+    Ok(())
+}
+
+/// [`refuse_nul_name`] for each part of a workflow's name.
+pub(crate) fn refuse_nul_workflow_name(
+    operation: &'static str,
+    name: &QualifiedWorkflowName,
+) -> crate::Result<()> {
+    [Some(name.name()), name.class_name(), name.config_name()]
+        .into_iter()
+        .flatten()
+        .try_for_each(|part| refuse_nul_name(operation, part))
 }
 
 /// Where a durable call stands: which of the workflow's step ids it occupies, if any.
