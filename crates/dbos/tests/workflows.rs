@@ -1002,6 +1002,11 @@ async fn a_durable_call_given_a_nul_is_refused() {
                     refused!(dbos::get_event::<u32, Error>("nowhere", "k\0ey", short)),
                     refused!(dbos::select_workflow::<Error>(&["nowhere", "w\0f"])),
                     refused!(dbos::select_workflow_suspend::<Error>(&["w\0f"])),
+                    refused!(client.join_workflows(&["w\0f"])),
+                    format!(
+                        "None {:?}",
+                        dbos::join_workflows::<Error>(&["nowhere", "w\0f"]).await
+                    ),
                     format!(
                         "None {:?}",
                         dbos::retrieve_workflow::<String, Error>("w\0f").map(|_| ())

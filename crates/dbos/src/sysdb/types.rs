@@ -1066,6 +1066,9 @@ mod tests {
             r#"{"a": "b\u0000"}"#,
             r#"{"a": ["b", {"c\u0000": 1}]}"#,
             r#"{"a": {"b": ["\u0000"]}}"#,
+            // A repeated key's earlier value, which a map would drop and the database still reads.
+            r#"{"a": "\u0000", "a": "ok"}"#,
+            r#"{"a": {"b": "\u0000", "b": "ok"}}"#,
         ] {
             assert!(refused(validate_attributes(Some(json))), "{json}");
             assert!(
@@ -2224,26 +2227,71 @@ fn parse_attributes(json: &str) -> Result<serde_json::Map<String, serde_json::Va
             field: "attributes".into(),
             detail: format!("must be a JSON object: {e}"),
         })?;
-    if attributes
-        .iter()
-        .any(|(key, value)| key.contains('\0') || holds_nul(value))
-    {
+    // Read again from the text rather than the map: the map keeps only a repeated key's last
+    // value, and the database refuses a NUL in any of them.
+    if matches!(serde_json::from_str(json), Ok(HoldsNul(true))) {
         return Err(nul_in_attributes());
     }
     Ok(attributes)
 }
 
-/// Whether a NUL is in any string or key of `value`. Recursion is bounded by the parser's own
-/// nesting limit.
-fn holds_nul(value: &serde_json::Value) -> bool {
-    use serde_json::Value;
-    match value {
-        Value::String(text) => text.contains('\0'),
-        Value::Array(items) => items.iter().any(holds_nul),
-        Value::Object(fields) => fields
-            .iter()
-            .any(|(key, value)| key.contains('\0') || holds_nul(value)),
-        Value::Null | Value::Bool(_) | Value::Number(_) => false,
+/// Whether a NUL is in any key or string of the JSON it is read from, a repeated key's every
+/// value included. Recursion is bounded by the parser's own nesting limit.
+struct HoldsNul(bool);
+
+impl<'de> serde::Deserialize<'de> for HoldsNul {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_any(HoldsNulVisitor)
+    }
+}
+
+struct HoldsNulVisitor;
+
+impl<'de> serde::de::Visitor<'de> for HoldsNulVisitor {
+    type Value = HoldsNul;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("any JSON value")
+    }
+
+    fn visit_bool<E>(self, _: bool) -> Result<HoldsNul, E> {
+        Ok(HoldsNul(false))
+    }
+
+    fn visit_i64<E>(self, _: i64) -> Result<HoldsNul, E> {
+        Ok(HoldsNul(false))
+    }
+
+    fn visit_u64<E>(self, _: u64) -> Result<HoldsNul, E> {
+        Ok(HoldsNul(false))
+    }
+
+    fn visit_f64<E>(self, _: f64) -> Result<HoldsNul, E> {
+        Ok(HoldsNul(false))
+    }
+
+    fn visit_unit<E>(self) -> Result<HoldsNul, E> {
+        Ok(HoldsNul(false))
+    }
+
+    fn visit_str<E>(self, text: &str) -> Result<HoldsNul, E> {
+        Ok(HoldsNul(text.contains('\0')))
+    }
+
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut items: A) -> Result<HoldsNul, A::Error> {
+        let mut any = false;
+        while let Some(HoldsNul(item)) = items.next_element()? {
+            any |= item;
+        }
+        Ok(HoldsNul(any))
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut fields: A) -> Result<HoldsNul, A::Error> {
+        let mut any = false;
+        while let Some((HoldsNul(key), HoldsNul(value))) = fields.next_entry()? {
+            any |= key || value;
+        }
+        Ok(HoldsNul(any))
     }
 }
 

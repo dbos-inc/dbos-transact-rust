@@ -717,7 +717,8 @@ impl crate::Client {
         let transport = self.transport().clone();
         client_step(
             client_names::WAIT_ALL,
-            Ok(()),
+            // Before the step id, and before a Conductor call, which this crate can't check.
+            refuse_join_nuls(workflow_ids),
             move |()| async move {
                 match transport {
                     Transport::Database(db_conn) => {
@@ -729,6 +730,16 @@ impl crate::Client {
             AsValue,
         )
     }
+}
+
+/// [`Error::InvalidArgument`] for a NUL in any of an all-wait's ids, which the system database
+/// would refuse.
+fn refuse_join_nuls(workflow_ids: &[&str]) -> Result<()> {
+    refuse_nul_argument(
+        "join_workflows",
+        "workflow_ids",
+        workflow_ids.iter().copied(),
+    )
 }
 
 /// Names an id set for an error message, without letting a fan-out of thousands *become* the
@@ -946,6 +957,7 @@ impl DbConnection {
     /// On the connection because that is what it needs — a poll interval and the database —
     /// which is what lets a client reach it.
     pub(crate) async fn join_workflows(self: &Arc<Self>, workflow_ids: &[&str]) -> Result<()> {
+        refuse_join_nuls(workflow_ids)?;
         self.sysdb()
             .await_workflow_ids(workflow_ids, self.outcome_poll_interval())
             .await
