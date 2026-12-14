@@ -385,8 +385,7 @@ impl Error {
     /// Never recorded:
     ///
     /// - **A connection loss or a conflict.** Accidents of the moment: the work rolled back, and
-    ///   [`with_retry`](super::retry::with_retry) runs it again. A caller that has turned those
-    ///   retries off gets the failure back, still unrecorded.
+    ///   [`with_retry`](super::retry::with_retry) runs it again.
     /// - **Signals about the calling execution** — cancelled, no longer the workflow's owner, or
     ///   replaying code that has changed — which end the run rather than answer the call.
     ///
@@ -464,15 +463,14 @@ impl std::fmt::Display for BackendError {
 pub enum BackendErrorKind {
     /// The connection failed, or the server cannot serve requests right now.
     ///
-    /// Retried by default. A caller that would rather see the failure than block can opt out
-    /// with [`super::retry::RetryPolicy::retry_connection_errors`].
+    /// Retried until it can.
     Connection,
     /// A transaction conflict the database has already rolled back: a serialization failure, a
     /// deadlock, or a lock another transaction held (`NOWAIT`, or a wait past `lock_timeout`).
     ///
     /// The database is working; it asked this transaction to step aside so another could commit.
-    /// Replaying it is safe because nothing of it was kept. Replayed by default; a caller can opt
-    /// out with [`super::retry::RetryPolicy::retry_conflicts`].
+    /// Replaying it is safe because nothing of it was kept. Replayed, except by a dequeue, which
+    /// has its own answer to losing a race.
     Conflict,
     /// The database understood the request and rejected it.
     ///

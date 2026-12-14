@@ -82,7 +82,7 @@ use super::migrations::{self, quote_identifier};
 use super::notify::{
     EVENTS_CHANNEL, Registry, STREAMS_CHANNEL, event_key, message_key, stream_key,
 };
-use super::retry::{RetryPolicy, with_retry};
+use super::retry::{Retry, RetryPolicy, with_retry};
 use super::{PARTITIONED_DEQUEUE_BATCH_SIZE, PARTITIONED_DEQUEUE_SWEEP_CAP};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, OnceLock};
@@ -168,8 +168,7 @@ fn empty_to_none<S: AsRef<str>>(value: Option<S>) -> Option<S> {
 /// | anything else | the request reached the database and was rejected | permanent |
 ///
 /// `53` is grouped with connections: `53300 too_many_connections` is a failure to obtain a
-/// connection, and the difference only decides whether
-/// [`RetryPolicy::retry_connection_errors`] can opt out of it.
+/// connection.
 ///
 /// **Class `40` by exact code, every other class by prefix.** A prefix covers codes nobody has seen
 /// yet, which is right for a class whose every member means the same thing. Class `40` is not
@@ -546,7 +545,7 @@ pub struct PostgresSystemDatabase {
     /// Shared with the enterprise crate's handle on the same pool, so that it reads this answer
     /// rather than asking again, and an answer either learns first serves both.
     dialect: Arc<tokio::sync::OnceCell<migrations::Dialect>>,
-    retry: RetryPolicy,
+    retry: Retry,
     /// See [`Settings::partition_sweep_cap`].
     partition_sweep_cap: u32,
     /// See [`Settings::partition_batch_size`].
@@ -694,6 +693,7 @@ impl PostgresSystemDatabase {
                 Arc::clone(&notify),
                 config.settings.notification_coalesce,
             )),
+            retry: Retry::new(config.settings.retry),
             pool,
             notify,
             listener_task: std::sync::Mutex::default(),
@@ -701,7 +701,6 @@ impl PostgresSystemDatabase {
             tables: Tables::new(config.settings.schema),
             schema: config.settings.schema.to_owned(),
             dialect: Arc::new(tokio::sync::OnceCell::new_with(Some(dialect))),
-            retry: config.settings.retry,
             partition_sweep_cap: config.settings.partition_sweep_cap,
             partition_batch_size: config.settings.partition_batch_size,
             // Copied out: the handle outlives the borrowed configuration.
@@ -822,8 +821,8 @@ impl PostgresSystemDatabase {
 
     /// How this handle retries a statement that failed for a reason that will pass.
     #[cfg(feature = "engine")]
-    pub(crate) fn retry_policy(&self) -> RetryPolicy {
-        self.retry
+    pub(crate) fn retry(&self) -> &Retry {
+        &self.retry
     }
 
     /// The cell that holds which server this is, for a handle on the same pool to share.
@@ -857,6 +856,7 @@ impl PostgresSystemDatabase {
                 Arc::clone(&notify),
                 settings.notification_coalesce,
             )),
+            retry: Retry::new(settings.retry),
             pool,
             notify,
             listener_task: std::sync::Mutex::default(),
@@ -864,7 +864,6 @@ impl PostgresSystemDatabase {
             tables: Tables::new(settings.schema),
             schema: settings.schema.to_owned(),
             dialect: Arc::default(),
-            retry: settings.retry,
             partition_sweep_cap: settings.partition_sweep_cap,
             partition_batch_size: settings.partition_batch_size,
             // Copied out: the handle outlives the borrowed settings.
@@ -897,7 +896,7 @@ impl PostgresSystemDatabase {
 pub(crate) async fn cached_dialect(
     cell: &tokio::sync::OnceCell<migrations::Dialect>,
     pool: &PgPool,
-    retry: &RetryPolicy,
+    retry: &Retry,
 ) -> Result<migrations::Dialect, Error> {
     cell.get_or_try_init(|| {
         with_retry(retry, "detect_dialect", move || async move {
@@ -8135,25 +8134,12 @@ impl SystemDatabase for PostgresSystemDatabase {
 
         // **One short transaction per batch**, so a sweep holds at most a batch's locks, and only
         // while it claims that batch: a peer's sweep waits for none of them, it passes them by.
-        //
-        // **Only the first batch waits out a lost connection.** Once a batch has committed, its
-        // claims are `PENDING` and reach dispatch only when this sweep returns, so a later batch
-        // that blocked on a connection failure would hold them back for as long as the database
-        // is away. A later batch reports the failure instead, and the sweep returns what it has.
-        let later_batch_retry = RetryPolicy {
-            retry_connection_errors: false,
-            ..retry
-        };
         let mut started: Vec<String> = Vec::new();
         for batch in partitions.chunks(self.partition_batch_size.get()) {
             let lock_ids: Vec<i32> = batch.iter().map(|pk| partition_claim_lock_id(pk)).collect();
             let (version_predicate, lock_ids) = (version_predicate.as_str(), lock_ids.as_slice());
             let claimed = with_retry(
-                if started.is_empty() {
-                    &retry
-                } else {
-                    &later_batch_retry
-                },
+                &retry,
                 "start_queued_partitioned_workflows",
                 move || async move {
                     let mut tx = pool.begin_with(begin_batch).await?;
@@ -10450,9 +10436,9 @@ pub(crate) async fn check_owner_in_table(
 mod tests {
     use super::{
         AssertSqlSafe, NOW_MS_SQL, PgPool, PgSeverity, PollingConcurrency, PostgresSystemDatabase,
-        RetryPolicy, Settings, background_job_lock_name, classify_sqlstate, is_transport_failure,
-        latest_version_sql, split_database, status_list_sql, step_listing_query,
-        timed_out_sweep_sql, with_retry,
+        Retry, RetryPolicy, Settings, background_job_lock_name, classify_sqlstate,
+        is_transport_failure, latest_version_sql, split_database, status_list_sql,
+        step_listing_query, timed_out_sweep_sql, with_retry,
     };
     use crate::sysdb::lock_keys::advisory_lock_key;
     use crate::sysdb::types::{
@@ -10825,10 +10811,11 @@ mod tests {
     async fn a_malformed_statement_is_refused_not_retried() {
         let db = dbos_test_support::test_database().await;
         let pool = &db.pool().await;
+        let retry = Retry::new(RetryPolicy::default());
 
         let outcome = crate::rt::timeout(
             std::time::Duration::from_secs(10),
-            with_retry(&RetryPolicy::default(), "malformed", move || async move {
+            with_retry(&retry, "malformed", move || async move {
                 let sum: i32 = sqlx::query_scalar("SELECT $1::INT4 + $2::INT4")
                     .bind(1_i32)
                     .fetch_one(pool)
@@ -10859,22 +10846,19 @@ mod tests {
     async fn a_statement_timeout_is_refused_not_retried() {
         let db = dbos_test_support::test_database().await;
         let pool = &db.pool().await;
+        let retry = Retry::new(RetryPolicy::default());
 
         let outcome = crate::rt::timeout(
             std::time::Duration::from_secs(10),
-            with_retry(
-                &RetryPolicy::default(),
-                "statement_timeout",
-                move || async move {
-                    let mut tx = pool.begin().await?;
-                    sqlx::query("SET LOCAL statement_timeout = '50ms'")
-                        .execute(&mut *tx)
-                        .await?;
-                    sqlx::query("SELECT pg_sleep(5)").execute(&mut *tx).await?;
-                    tx.commit().await?;
-                    Ok(())
-                },
-            ),
+            with_retry(&retry, "statement_timeout", move || async move {
+                let mut tx = pool.begin().await?;
+                sqlx::query("SET LOCAL statement_timeout = '50ms'")
+                    .execute(&mut *tx)
+                    .await?;
+                sqlx::query("SELECT pg_sleep(5)").execute(&mut *tx).await?;
+                tx.commit().await?;
+                Ok(())
+            }),
         )
         .await
         .expect("a cancelled statement returns instead of being retried");

@@ -24,7 +24,7 @@ use crate::remote::{ConductorClient, ConductorClientOptions};
 use crate::sysdb::SystemDatabase;
 use crate::sysdb::migrations::{Dialect, quote_identifier};
 use crate::sysdb::postgres::PostgresSystemDatabase;
-use crate::sysdb::retry::RetryPolicy;
+use crate::sysdb::retry::Retry;
 use crate::sysdb::types::{Timestamp, WorkflowOwner};
 use crate::{Error, QualifiedWorkflowName, Result};
 
@@ -623,7 +623,7 @@ pub struct EncodedEnqueue<'a> {
 pub struct PostgresAccess {
     pool: sqlx::PgPool,
     schema: String,
-    retry: RetryPolicy,
+    retry: Retry,
     /// The system database handle's own cell, so that what it learned at launch is read here
     /// without asking, and an answer either side learns first serves both.
     dialect: Arc<tokio::sync::OnceCell<Dialect>>,
@@ -634,7 +634,7 @@ impl PostgresAccess {
         Self {
             pool: sysdb.pool().clone(),
             schema: sysdb.schema().to_owned(),
-            retry: sysdb.retry_policy(),
+            retry: sysdb.retry().clone(),
             dialect: Arc::clone(sysdb.dialect_cell()),
         }
     }

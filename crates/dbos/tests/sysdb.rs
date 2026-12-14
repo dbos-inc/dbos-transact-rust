@@ -1314,11 +1314,10 @@ async fn a_rejected_statement_is_not_retried() {
     }
 }
 
-/// A failure to reach the database is a connection failure, and opting out surfaces it.
+/// A failure to reach the database is a connection failure.
 ///
-/// With the default policy this call would block until the database came back, which is the
-/// trade the retry layer exists to make. The opt-out is what makes the classification testable
-/// without waiting for it.
+/// Asked of the pool, since a call on the system database would block until the database came
+/// back, which is the trade the retry layer exists to make.
 ///
 /// A real unreachable address rather than a closed pool: the two look alike but are not alike. A
 /// database on a port that stops answering may answer again, and waiting is the right thing; a
@@ -1328,28 +1327,18 @@ async fn a_rejected_statement_is_not_retried() {
 async fn an_unreachable_database_is_a_connection_failure() {
     let db = test_database().await;
     // Port 1 is reserved and nothing listens there.
-    let unreachable = sqlx::pool::PoolOptions::new()
+    let unreachable = sqlx::postgres::PgPoolOptions::new()
         .max_connections(1)
         .acquire_timeout(std::time::Duration::from_secs(1))
         .connect_lazy_with(db.options().port(1));
 
-    let sys = PostgresSystemDatabase::from_pool(
-        unreachable,
-        &Settings {
-            retry: RetryPolicy {
-                retry_connection_errors: false,
-                ..RetryPolicy::default()
-            },
-            ..Settings::default()
-        },
-    );
-
-    let result = tokio::time::timeout(std::time::Duration::from_secs(10), sys.get_workflow("wf-1"))
+    let failed = sqlx::query("SELECT 1")
+        .execute(&unreachable)
         .await
-        .expect("the opt-out should have returned rather than retried");
+        .expect_err("nothing listens there");
 
-    match result {
-        Err(Error::Backend(e)) => assert_eq!(
+    match Error::from(failed) {
+        Error::Backend(e) => assert_eq!(
             e.kind,
             BackendErrorKind::Connection,
             "an unreachable database may yet answer, so it is worth waiting for, got {e:?}",
@@ -1415,14 +1404,14 @@ async fn a_killed_connection_is_waited_out() {
     );
 }
 
-/// The same kill, with retrying opted out, surfaces the failure instead of waiting.
+/// The same kill, met by a query on the pool, which nothing retries, is a connection failure.
 ///
 /// This is the guard on the test above. If `kill_connections` stopped landing — a driver change,
 /// a Cockroach syntax drift — that test would still pass, having quietly proven nothing. This
 /// one fails, because it asserts the error is really there to be retried.
 #[tokio::test]
-async fn the_opt_out_surfaces_a_killed_connection() {
-    const TAG: &str = "chaos-opt-out";
+async fn a_killed_connection_is_a_connection_failure() {
+    const TAG: &str = "chaos-unretried";
     let db = test_database().await;
     let pool = db
         .pool_options()
@@ -1430,31 +1419,20 @@ async fn the_opt_out_surfaces_a_killed_connection() {
         .connect_with(db.options().application_name(TAG))
         .await
         .expect("failed to connect");
-    let sys = PostgresSystemDatabase::from_pool(
-        pool,
-        &Settings {
-            retry: RetryPolicy {
-                retry_connection_errors: false,
-                ..RetryPolicy::default()
-            },
-            ..Settings::default()
-        },
-    );
-
-    let wf = workflow("wf-chaos-optout");
-    sys.init_workflow(&wf, None, WorkflowIdReusePolicy::ReturnExisting)
-        .await
-        .expect("insert failed");
 
     db.kill_connections(TAG).await;
 
-    match sys.get_workflow("wf-chaos-optout").await {
-        Err(Error::Backend(e)) => assert_eq!(
+    let failed = sqlx::query("SELECT 1")
+        .execute(&pool)
+        .await
+        .expect_err("the connection kill did not land");
+    match Error::from(failed) {
+        Error::Backend(e) => assert_eq!(
             e.kind,
             BackendErrorKind::Connection,
             "a terminated backend should classify as a connection failure, got {e:?}",
         ),
-        other => panic!("the connection kill did not land; got {other:?}"),
+        other => panic!("expected a connection error, got {other:?}"),
     }
 }
 
@@ -3839,14 +3817,10 @@ async fn a_cancelled_workflow_refuses_to_replay_steps() {
         other => panic!("expected a cancellation error, got {other:?}"),
     }
 
-    // A workflow that never existed is a different error, not the same one. The check is a
-    // checkpoint, so it comes back unrecorded: no step of a missing workflow can record it.
+    // One with no row has been deleted, so it is no longer the execution's that asks.
     match sys.check_step("wf-ghost", 0, "charge").await {
-        Err(Error::Unrecorded(inner)) => match *inner {
-            Error::NonExistentWorkflow { workflow_ids } => assert_eq!(workflow_ids, ["wf-ghost"]),
-            other => panic!("expected a non-existent-workflow error, got {other:?}"),
-        },
-        other => panic!("expected an unrecorded non-existent-workflow error, got {other:?}"),
+        Err(Error::WorkflowConflict { workflow_id }) => assert_eq!(workflow_id, "wf-ghost"),
+        other => panic!("expected a conflict, got {other:?}"),
     }
 }
 
@@ -3896,13 +3870,8 @@ async fn the_patch_read_finds_the_first_step_at_or_past_a_position() {
         other => panic!("expected a cancellation error, got {other:?}"),
     }
     match sys.check_step_at_or_after("wf-ghost", 0).await {
-        Err(Error::Unrecorded(inner)) if matches!(&*inner, Error::NonExistentWorkflow { .. }) => {
-            let Error::NonExistentWorkflow { workflow_ids } = *inner else {
-                unreachable!()
-            };
-            assert_eq!(workflow_ids, ["wf-ghost"]);
-        }
-        other => panic!("expected a non-existent-workflow error, got {other:?}"),
+        Err(Error::WorkflowConflict { workflow_id }) => assert_eq!(workflow_id, "wf-ghost"),
+        other => panic!("expected a conflict, got {other:?}"),
     }
 }
 
@@ -14896,65 +14865,6 @@ async fn a_failed_batch_keeps_the_claims_of_the_batches_before_it() {
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
     assert_eq!(next, [last.as_str()]);
-}
-
-/// **A later batch does not wait out a lost connection while earlier claims wait to be
-/// dispatched.**
-///
-/// A connection failure is otherwise retried until the database comes back. That is right for the
-/// first batch, which has claimed nothing, but a later one would hold back the claims the batches
-/// before it committed, `PENDING` and undispatched, for as long as the database is away. So a
-/// later batch reports the failure, and the sweep returns what it has.
-#[tokio::test]
-async fn a_later_batch_does_not_wait_out_a_lost_connection() {
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    let (sys, db) = sysdb_with(&two_per_batch()).await;
-    if skip_dequeue_completeness(&db) {
-        return;
-    }
-    let name = unique_queue("sweep-batch-loses-connection");
-    let queue = partitioned_queue(&sys, name).await;
-    let ids = enqueue_across_partitions(&sys, name, 3).await;
-
-    // The second batch loses its connection once; retried, it would claim the last partition.
-    let batches = Arc::new(AtomicUsize::new(0));
-    let hook = dbos::__test_hooks::on(dbos::__test_hooks::points::PARTITION_CLAIM, name, {
-        let batches = Arc::clone(&batches);
-        move || {
-            let second = batches.fetch_add(1, Ordering::SeqCst) == 1;
-            async move {
-                if second {
-                    return Err(Error::Backend(BackendError {
-                        message: "connection lost, injected by a test hook".to_owned(),
-                        sqlstate: None,
-                        kind: BackendErrorKind::Connection,
-                    }));
-                }
-                Ok(())
-            }
-        }
-    });
-    let started = sys
-        .start_queued_partitioned_workflows(&queue, "exec-1", "v1", "claim", None)
-        .await
-        .expect("the first batch's claims should be returned");
-    assert_eq!(
-        hook.fired(),
-        2,
-        "the failed batch should not have been retried"
-    );
-    drop(hook);
-    assert_eq!(started, ids[..2]);
-    assert_eq!(
-        sys.get_workflow(ids.last().unwrap())
-            .await
-            .unwrap()
-            .unwrap()
-            .status,
-        WorkflowState::Enqueued
-    );
 }
 
 /// A batch that fails before any batch committed fails the sweep, which claimed nothing, and the
