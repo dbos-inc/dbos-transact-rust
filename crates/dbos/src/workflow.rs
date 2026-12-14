@@ -2403,6 +2403,8 @@ async fn execute(
         // noticed the cancel, and the workflow can be resumed meanwhile, so the error it returns
         // may no longer be the workflow's outcome. Reading the row answers "cancelled" at once
         // while it still is, and otherwise gives this caller what every other caller sees.
+        //
+        // **So does a delete**, where there is no row and the caller gets `WorkflowNotFound`.
         Err(Failure::Control(
             Error::SystemDatabase(crate::sysdb::Error::WorkflowConflict {
                 workflow_id: stopped,
@@ -2413,7 +2415,8 @@ async fn execute(
         )) if stopped == workflow_id => {
             tracing::warn!(
                 workflow_id,
-                "this execution was cancelled or superseded; reading the workflow's outcome"
+                "this execution was cancelled or superseded, or its workflow was deleted; \
+                 reading the workflow's outcome"
             );
             return adopt_superseded(executor, workflow_id, slot).await;
         }

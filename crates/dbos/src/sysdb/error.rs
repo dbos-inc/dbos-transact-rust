@@ -134,10 +134,10 @@ pub enum Error {
     /// This execution no longer owns its workflow, so it must stop and wait for the owner's
     /// outcome.
     ///
-    /// The workflow was handed to another execution (resumed or recovered) or suspended, and the
-    /// write that found out rolled back. Every write a workflow makes from inside its execution checks first. A
-    /// write refused because the workflow was cancelled is
-    /// [`WorkflowCancelled`](Self::WorkflowCancelled) instead.
+    /// The workflow was handed to another execution (resumed or recovered) or suspended, or it was
+    /// deleted, which leaves no outcome to wait for. A write that finds this out rolls back: every write a
+    /// workflow makes from inside its execution checks first. A write refused because the workflow
+    /// was cancelled is [`WorkflowCancelled`](Self::WorkflowCancelled) instead.
     WorkflowConflict {
         /// The workflow this execution no longer owns.
         workflow_id: String,
@@ -293,7 +293,7 @@ impl std::fmt::Display for Error {
             Error::WorkflowConflict { workflow_id } => {
                 write!(
                     f,
-                    "workflow {workflow_id} is no longer owned by this execution"
+                    "workflow {workflow_id} is no longer owned by this execution, or was deleted"
                 )
             }
             Error::NoForkPoint {

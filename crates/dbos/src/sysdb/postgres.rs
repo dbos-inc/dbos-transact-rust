@@ -3186,10 +3186,11 @@ impl PostgresSystemDatabase {
             .fetch_optional(&mut *conn)
             .await?;
 
-            // No row at all means no such workflow — the outer table drives the join.
+            // No row at all means no such workflow, since the outer table drives the join. The
+            // execution asking had one, so it was deleted, and is no longer this execution's.
             let Some(row) = row else {
-                return Err(Error::NonExistentWorkflow {
-                    workflow_ids: vec![workflow_id.to_owned()],
+                return Err(Error::WorkflowConflict {
+                    workflow_id: workflow_id.to_owned(),
                 });
             };
             let status: String = row.try_get("status")?;
@@ -6637,8 +6638,8 @@ impl SystemDatabase for PostgresSystemDatabase {
             .await?;
 
             let Some(row) = row else {
-                return Err(Error::NonExistentWorkflow {
-                    workflow_ids: vec![workflow_id.to_owned()],
+                return Err(Error::WorkflowConflict {
+                    workflow_id: workflow_id.to_owned(),
                 });
             };
             let status: String = row.try_get("status")?;

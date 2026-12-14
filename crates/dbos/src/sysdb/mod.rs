@@ -695,7 +695,7 @@ pub trait SystemDatabase: Send + Sync {
     /// That method is not built yet.
     ///
     /// The consequence for a caller: an executor running a deleted workflow finds its row gone
-    /// at the next step boundary and fails with [`Error::NonExistentWorkflow`], rather than
+    /// at the next step boundary and fails with [`Error::WorkflowConflict`], rather than
     /// being stopped cleanly. [`cancel_workflows`](Self::cancel_workflows) is the graceful form.
     ///
     /// Takes `&[&str]` rather than `&[String]`, as the other bulk methods do: a caller holding
@@ -1065,6 +1065,9 @@ pub trait SystemDatabase: Send + Sync {
     ///   of the replay is not step 3 of the original — and using its result would be silently
     ///   wrong rather than merely stale.
     ///
+    /// A workflow that does not exist raises [`Error::WorkflowConflict`]: the execution asking had
+    /// one, so it has been deleted, and is no longer this execution's.
+    ///
     /// **A checkpoint**, so a failure of it is never the caller's answer: one that would
     /// otherwise read as an answer comes back as [`Error::Unrecorded`], a signal, since nothing
     /// recorded it.
@@ -1080,7 +1083,7 @@ pub trait SystemDatabase: Send + Sync {
     ///
     /// A gate like [`check_step`](Self::check_step), with its first check: a cancelled workflow
     /// raises [`Error::WorkflowCancelled`], and one that does not exist
-    /// [`Error::NonExistentWorkflow`]. It does not compare names, because a patch asks *which*
+    /// [`Error::WorkflowConflict`]. It does not compare names, because a patch asks *which*
     /// step is there rather than claiming one.
     ///
     /// **Past the position, not only at it**, because a history can have a gap. An execution
