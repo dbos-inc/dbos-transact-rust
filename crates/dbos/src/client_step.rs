@@ -41,10 +41,10 @@ pub(crate) mod names {
     pub(crate) const UPDATE_WORKFLOW_ATTRIBUTES: &str = "DBOSClient.updateWorkflowAttributes";
     pub(crate) const LIST_WORKFLOWS: &str = "DBOSClient.listWorkflows";
     pub(crate) const LIST_WORKFLOW_STEPS: &str = "DBOSClient.listWorkflowSteps";
-    pub(crate) const WAIT_FIRST: &str = "DBOSClient.waitFirst";
-    pub(crate) const WAIT_ALL: &str = "DBOSClient.waitAll";
+    pub(crate) const SELECT_WORKFLOW: &str = "DBOSClient.selectWorkflow";
+    pub(crate) const JOIN_WORKFLOWS: &str = "DBOSClient.joinWorkflows";
     pub(crate) const READ_STREAM: &str = "DBOSClient.readStream";
-    pub(crate) const READ_STREAM_OFFSET: &str = "DBOSClient.readStreamOffset";
+    pub(crate) const READ_STREAM_VALUE: &str = "DBOSClient.readStreamValue";
     pub(crate) const REGISTER_QUEUE: &str = "DBOSClient.registerQueue";
     pub(crate) const LIST_QUEUES: &str = "DBOSClient.listQueues";
     pub(crate) const UPDATE_QUEUE: &str = "DBOSClient.updateQueue";
