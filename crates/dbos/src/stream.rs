@@ -447,7 +447,7 @@ impl crate::Client {
     /// Reads the one value at `offset` of a stream, waiting for it to be written.
     ///
     /// See [`read_stream_value`] for the answer when the stream ends first. From a workflow body
-    /// it is a step, recorded as `DBOSClient.readStreamOffset`.
+    /// it is a step, recorded as `DBOSClient.readStreamValue`.
     pub fn read_stream_value<'a, T: DeserializeOwned + 'a>(
         &self,
         workflow_id: &'a str,
@@ -706,7 +706,7 @@ where
 }
 
 /// The single-value read behind every `read_stream_value`: the one value at `offset`, as one step
-/// named `DBOS.readStreamValue`, or `DBOSClient.readStreamOffset` for a client's, and
+/// named `DBOS.readStreamValue`, or `DBOSClient.readStreamValue` for a client's, and
 /// [`Error::StreamTimeout`] if the stream ends first.
 ///
 /// The same steps as one [`StreamReader::next`] — replay, wait, record — with a page of one and
@@ -723,7 +723,7 @@ where
     E: DurableError + 'a,
 {
     let name = match &source {
-        Ok(source) if source.is_client() => client_names::READ_STREAM_OFFSET,
+        Ok(source) if source.is_client() => client_names::READ_STREAM_VALUE,
         _ => step_names::READ_STREAM_VALUE,
     };
     let read = ReadOf::new(workflow_id, key, options);
