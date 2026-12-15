@@ -145,12 +145,12 @@ const EVERY_CALL: [&str; 44] = [
     "DBOSClient.listWorkflowSteps",
     "DBOSClient.updateWorkflowAttributes",
     "DBOSClient.updateWorkflowAttributes",
-    "DBOSClient.waitFirst",
-    "DBOSClient.waitAll",
+    "DBOSClient.selectWorkflow",
+    "DBOSClient.joinWorkflows",
     "DBOSClient.readStream",
     "DBOSClient.readStream",
     "DBOSClient.readStream",
-    "DBOSClient.readStreamOffset",
+    "DBOSClient.readStreamValue",
     "DBOSClient.getStatus",
     "DBOSClient.getResult",
     "DBOSClient.registerQueue",
@@ -1195,7 +1195,7 @@ async fn a_client_stream_read_records_each_value() {
                 (1, "DBOSClient.readStream"),
                 (2, "DBOSClient.readStream"),
                 (3, "cs-stream-step"),
-                (4, "DBOSClient.readStreamOffset"),
+                (4, "DBOSClient.readStreamValue"),
             ]
         );
 
@@ -1774,7 +1774,7 @@ async fn a_control_error_from_a_client_call_is_not_recorded() {
             .unwrap();
         assert_eq!(again, awaited);
         let steps = steps_of(&db, parent).await;
-        assert_eq!(names(&steps), [(0, "DBOSClient.waitFirst")]);
+        assert_eq!(names(&steps), [(0, "DBOSClient.selectWorkflow")]);
         assert!(steps[0].error.is_none(), "the step recorded an error");
         assert_eq!(status().await, WorkflowState::Success);
 

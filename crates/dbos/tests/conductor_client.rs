@@ -1481,10 +1481,10 @@ async fn in_a_workflow_body_a_refused_stream_read_is_its_step_s_error_and_ends_i
                 .map(|step| (step.step_id, step.step_name.as_str(), step.error.is_some()))
                 .collect::<Vec<_>>(),
             [
-                (0, "DBOSClient.readStreamOffset", true),
+                (0, "DBOSClient.readStreamValue", true),
                 (1, "DBOSClient.readStream", true),
                 (2, "DBOSClient.readStream", true),
-                (3, "DBOSClient.readStreamOffset", true),
+                (3, "DBOSClient.readStreamValue", true),
             ]
         );
         let replayed: (String, String, Option<String>, String, String) =

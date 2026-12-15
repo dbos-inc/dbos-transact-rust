@@ -114,7 +114,7 @@
 //! inside a *step* it is plain too, by the leaf rule every id-allocating call in this crate
 //! follows. [`StepPlacement`] owns those rules and the argument for each. The all-wait is the same
 //! call in all of these places. A [`Client`](crate::Client)'s waits follow the same placement rules
-//! and record their own steps, named `DBOSClient.waitFirst` and `DBOSClient.waitAll`.
+//! and record their own steps, named `DBOSClient.selectWorkflow` and `DBOSClient.joinWorkflows`.
 //!
 //! # Three surfaces, split by where the caller stands
 //!
@@ -681,11 +681,11 @@ impl crate::Client {
     /// Waits until one of these workflows finishes, and reports which.
     ///
     /// See [`DBOS::select_workflow`]. From a workflow body it is a step, recorded as
-    /// `DBOSClient.waitFirst` with the winner's id.
+    /// `DBOSClient.selectWorkflow` with the winner's id.
     pub fn select_workflow<'a>(&self, workflow_ids: &'a [&'a str]) -> PendingStep<'a, String> {
         let transport = self.transport().clone();
         client_step(
-            client_names::WAIT_FIRST,
+            client_names::SELECT_WORKFLOW,
             refuse_nul_argument(
                 "select_workflow",
                 "workflow_ids",
@@ -712,11 +712,11 @@ impl crate::Client {
     /// Waits until every one of these workflows has finished.
     ///
     /// See [`DBOS::join_workflows`], which a client reaches by the same body. From a workflow body
-    /// it is a step, recorded as `DBOSClient.waitAll`, so a replay does not wait again.
+    /// it is a step, recorded as `DBOSClient.joinWorkflows`, so a replay does not wait again.
     pub fn join_workflows<'a>(&self, workflow_ids: &'a [&'a str]) -> PendingStep<'a, ()> {
         let transport = self.transport().clone();
         client_step(
-            client_names::WAIT_ALL,
+            client_names::JOIN_WORKFLOWS,
             // Before the step id, and before a Conductor call, which this crate can't check.
             refuse_join_nuls(workflow_ids),
             move |()| async move {
