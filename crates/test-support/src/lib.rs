@@ -48,7 +48,7 @@
 
 use std::future::Future;
 use std::io::Write;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
@@ -106,6 +106,9 @@ const PULL_ATTEMPTS: u32 = 3;
 
 /// How long to wait before the second pull. Each later wait is twice the one before.
 const PULL_RETRY_WAIT: Duration = Duration::from_secs(1);
+
+/// Whether a server start in this process has used up its [`PULL_ATTEMPTS`].
+static PULLS_EXHAUSTED: AtomicBool = AtomicBool::new(false);
 
 /// How many times to try creating a database from a template before giving up.
 const CREATE_DATABASE_ATTEMPTS: u32 = 10;
@@ -761,27 +764,41 @@ fn off_runtime<T: Send>(work: impl FnOnce() -> T + Send) -> T {
 /// Calls `start` until its image pull succeeds, at most [`PULL_ATTEMPTS`] times.
 ///
 /// A host without the image pulls it when the first test starts a server, and a registry or network
-/// fault there would fail that test for nothing it did. An image that doesn't exist is returned at
-/// once, since every test would otherwise wait out the attempts in turn. So is any failure but a
-/// pull's: it is the container's or Docker's, and trying again would only hide it.
+/// fault there would fail that test for nothing it did. The error for an image that doesn't exist
+/// is returned at once, because no later attempt would find it. So is any failure but a pull's: it
+/// is the container's or Docker's, and trying again would only hide it.
+///
+/// Once the attempts run out, `exhausted` is set, and every later call makes one attempt. A failed
+/// start leaves the next test to start the server, so in a registry outage every test would
+/// otherwise wait out the attempts in turn, and the run would time out instead of failing.
 ///
 /// Blocks between attempts, so call it through [`off_runtime`].
 fn with_pull_retry<T>(
+    exhausted: &AtomicBool,
     first_wait: Duration,
     mut start: impl FnMut() -> Result<T, TestcontainersError>,
 ) -> Result<T, TestcontainersError> {
+    let attempts = if exhausted.load(Ordering::Relaxed) {
+        1
+    } else {
+        PULL_ATTEMPTS
+    };
     let mut wait = first_wait;
-    for attempt in 1..PULL_ATTEMPTS {
+    for attempt in 1..attempts {
         match start() {
             Err(e) if is_retryable_pull(&e) => {
-                eprintln!("attempt {attempt} of {PULL_ATTEMPTS}: {e}; retrying in {wait:?}");
+                eprintln!("attempt {attempt} of {attempts}: {e}; retrying in {wait:?}");
                 std::thread::sleep(wait);
                 wait *= 2;
             }
             result => return result,
         }
     }
-    start()
+    let result = start();
+    if result.as_ref().is_err_and(is_retryable_pull) {
+        exhausted.store(true, Ordering::Relaxed);
+    }
+    result
 }
 
 /// Whether `error` is a failed pull of an image that may exist.
@@ -927,7 +944,7 @@ impl TestServer {
         // runtime rather than on this thread, where removal would panic again mid-unwind.
         let container = ServerContainer(Some(
             off_runtime(|| {
-                with_pull_retry(PULL_RETRY_WAIT, || match backend {
+                with_pull_retry(&PULLS_EXHAUSTED, PULL_RETRY_WAIT, || match backend {
                     Backend::Postgres => {
                         GenericImage::new(&image.name, &image.tag)
                             .with_exposed_port(POSTGRES_PORT.tcp())
@@ -1456,6 +1473,7 @@ impl TestDatabase {
 
 #[cfg(test)]
 mod pull_retry_tests {
+    use std::sync::atomic::AtomicBool;
     use std::time::Duration;
 
     use testcontainers::TestcontainersError;
@@ -1464,10 +1482,19 @@ mod pull_retry_tests {
 
     use super::{PULL_ATTEMPTS, with_pull_retry};
 
-    /// What a pull whose progress stream is cut short fails with.
-    fn cut_short() -> BollardError {
+    /// What bollard fails with when a progress stream ends with bytes it hasn't decoded, which can
+    /// happen even when the pull finished.
+    fn bytes_remaining() -> BollardError {
         BollardError::IOError {
             err: std::io::Error::other("bytes remaining on stream"),
+        }
+    }
+
+    /// The daemon answering the pull with an HTTP error.
+    fn refused(status_code: u16) -> BollardError {
+        BollardError::DockerResponseServerError {
+            status_code,
+            message: "refused".to_owned(),
         }
     }
 
@@ -1479,13 +1506,25 @@ mod pull_retry_tests {
         .into()
     }
 
+    /// How many attempts a start makes when every one fails with `error`.
+    fn attempts_at(exhausted: &AtomicBool, error: impl Fn() -> TestcontainersError) -> u32 {
+        let mut calls = 0;
+        let returned = with_pull_retry(exhausted, Duration::ZERO, || {
+            calls += 1;
+            Err::<(), _>(error())
+        })
+        .unwrap_err();
+        assert_eq!(returned.to_string(), error().to_string());
+        calls
+    }
+
     #[test]
     fn a_failed_pull_is_tried_again() {
         let mut calls = 0;
-        let started = with_pull_retry(Duration::ZERO, || {
+        let started = with_pull_retry(&AtomicBool::new(false), Duration::ZERO, || {
             calls += 1;
             if calls < PULL_ATTEMPTS {
-                Err(failed_pull(cut_short()))
+                Err(failed_pull(bytes_remaining()))
             } else {
                 Ok("started")
             }
@@ -1496,52 +1535,38 @@ mod pull_retry_tests {
 
     #[test]
     fn a_pull_that_keeps_failing_returns_its_error() {
-        let mut calls = 0;
-        let error = with_pull_retry(Duration::ZERO, || {
-            calls += 1;
-            Err::<(), _>(failed_pull(cut_short()))
-        })
-        .unwrap_err();
-        assert!(
-            matches!(
-                error,
-                TestcontainersError::Client(ClientError::PullImage { .. })
-            ),
-            "{error}"
-        );
-        assert_eq!(calls, PULL_ATTEMPTS);
+        let attempts = attempts_at(&AtomicBool::new(false), || failed_pull(bytes_remaining()));
+        assert_eq!(attempts, PULL_ATTEMPTS);
+    }
+
+    /// How the daemon reports a registry it can't reach, or one limiting its pulls.
+    #[test]
+    fn a_pull_the_daemon_fails_with_a_server_error_is_tried_again() {
+        let attempts = attempts_at(&AtomicBool::new(false), || failed_pull(refused(500)));
+        assert_eq!(attempts, PULL_ATTEMPTS);
+    }
+
+    #[test]
+    fn once_the_attempts_run_out_later_starts_make_one() {
+        let exhausted = AtomicBool::new(false);
+        let outage = || failed_pull(refused(500));
+        assert_eq!(attempts_at(&exhausted, outage), PULL_ATTEMPTS);
+        assert_eq!(attempts_at(&exhausted, outage), 1);
+        assert_eq!(attempts_at(&exhausted, outage), 1);
     }
 
     #[test]
     fn a_pull_of_an_image_that_does_not_exist_is_not_tried_again() {
-        let mut calls = 0;
-        with_pull_retry(Duration::ZERO, || {
-            calls += 1;
-            Err::<(), _>(failed_pull(BollardError::DockerResponseServerError {
-                status_code: 404,
-                message: "not found".to_owned(),
-            }))
-        })
-        .unwrap_err();
-        assert_eq!(calls, 1);
+        let attempts = attempts_at(&AtomicBool::new(false), || failed_pull(refused(404)));
+        assert_eq!(attempts, 1);
     }
 
     #[test]
     fn a_failure_other_than_a_pull_is_not_tried_again() {
-        let mut calls = 0;
-        let error = with_pull_retry(Duration::ZERO, || {
-            calls += 1;
-            Err::<(), _>(ClientError::StartContainer(cut_short()).into())
-        })
-        .unwrap_err();
-        assert!(
-            matches!(
-                error,
-                TestcontainersError::Client(ClientError::StartContainer(_))
-            ),
-            "{error}"
-        );
-        assert_eq!(calls, 1);
+        let attempts = attempts_at(&AtomicBool::new(false), || {
+            ClientError::StartContainer(bytes_remaining()).into()
+        });
+        assert_eq!(attempts, 1);
     }
 }
 
