@@ -7164,12 +7164,13 @@ impl SystemDatabase for PostgresSystemDatabase {
                 // `"offset"` is quoted because it is a reserved word, and ordering by it is what
                 // makes the result a stream rather than a bag.
                 let rows = sqlx::query(AssertSqlSafe(format!(
-                "SELECT key, \"offset\", value, serialization, function_id FROM {streams_table} \
-                 WHERE workflow_uuid = $1 ORDER BY key, \"offset\""
-            )))
-            .bind(workflow_id)
-            .fetch_all(pool)
-            .await?;
+                    "SELECT key, \"offset\", value, serialization, function_id \
+                     FROM {streams_table} \
+                     WHERE workflow_uuid = $1 ORDER BY key, \"offset\""
+                )))
+                .bind(workflow_id)
+                .fetch_all(pool)
+                .await?;
 
                 rows.iter()
                     .map(|row| {
@@ -8371,8 +8372,9 @@ impl SystemDatabase for PostgresSystemDatabase {
                 Ok(claimed) => started.extend(claimed),
                 // **Earlier batches committed, and their claims must reach dispatch**: a claimed
                 // row nobody dispatches stays `PENDING` until recovery, and gates its partition
-                // the whole time. So the sweep stops here and returns them; the next poll retries
-                // the rest.
+                // the whole time. So a batch that a peer won, or that failed for a reason waiting
+                // won't fix, stops the sweep here and returns them; the next poll retries the
+                // rest. A lost connection never lands here, since `with_retry` waits it out.
                 Err(error) if !started.is_empty() => {
                     if matches!(
                         &error,

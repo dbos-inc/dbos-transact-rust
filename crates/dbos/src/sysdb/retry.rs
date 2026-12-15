@@ -39,6 +39,9 @@ use super::{BackendErrorKind, Error};
 /// connection waits for the database to come back: one second, doubling to a minute. A transaction
 /// conflict is over as soon as the peer commits: 50 ms, doubling to two seconds. Neither has an
 /// attempt limit: giving up would report a failure for work that only had to wait.
+///
+/// So every system-database call waits for as long as the database is away. To bound one, wrap it
+/// in a timeout of your own, such as `tokio::time::timeout`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BackoffSettings {
     /// Wait before the second attempt after a connection failure.
