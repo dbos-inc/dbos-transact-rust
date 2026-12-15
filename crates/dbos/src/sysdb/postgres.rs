@@ -5343,11 +5343,11 @@ impl SystemDatabase for PostgresSystemDatabase {
                 // The workflows suspended awaiting this one's result are woken with it.
                 let finish = sqlx::query(AssertSqlSafe(format!(
                     "UPDATE {workflow_table} SET status = $2, output = NULL, error = NULL, \
-                 updated_at = {NOW_MS_SQL}, completed_at = {NOW_MS_SQL}, \
-                 deduplication_id = NULL, owner_xid = NULL \
-                 WHERE workflow_uuid = $1 AND status = 'PENDING' \
-                   AND owner_xid = $3 \
-                 RETURNING {FINISHED_RETURNING}"
+                     updated_at = {NOW_MS_SQL}, completed_at = {NOW_MS_SQL}, \
+                     deduplication_id = NULL, owner_xid = NULL \
+                     WHERE workflow_uuid = $1 AND status = 'PENDING' \
+                       AND owner_xid = $3 \
+                     RETURNING {FINISHED_RETURNING}"
                 )))
                 .bind(workflow_id)
                 .bind(outcome.status().as_str())
@@ -5368,8 +5368,8 @@ impl SystemDatabase for PostgresSystemDatabase {
                 // upsert because a resumed or rewound workflow finishes more than once.
                 sqlx::query(AssertSqlSafe(format!(
                     "INSERT INTO {output_table} (workflow_uuid, output, error) VALUES ($1, $2, $3) \
-                 ON CONFLICT (workflow_uuid) DO UPDATE \
-                 SET output = EXCLUDED.output, error = EXCLUDED.error"
+                     ON CONFLICT (workflow_uuid) DO UPDATE \
+                     SET output = EXCLUDED.output, error = EXCLUDED.error"
                 )))
                 .bind(workflow_id)
                 .bind(output)
@@ -5772,16 +5772,16 @@ impl SystemDatabase for PostgresSystemDatabase {
                 // such a row would keep `''` as its queue name and never be polled by anything.
                 let moved: Vec<String> = sqlx::query_scalar(AssertSqlSafe(format!(
                     "UPDATE {workflow_table} \
-                 SET status = 'ENQUEUED', \
-                     started_at_epoch_ms = NULL, \
-                     owner_xid = NULL, \
-                     updated_at = {NOW_MS_SQL}, \
-                     queue_name = COALESCE(NULLIF(queue_name, ''), $1) \
-                 WHERE status = 'PENDING' \
-                   AND executor_id = ANY($2) \
-                   AND ($3::text IS NULL OR application_version = $3) \
-                   AND {application_scope} \
-                 RETURNING workflow_uuid",
+                     SET status = 'ENQUEUED', \
+                         started_at_epoch_ms = NULL, \
+                         owner_xid = NULL, \
+                         updated_at = {NOW_MS_SQL}, \
+                         queue_name = COALESCE(NULLIF(queue_name, ''), $1) \
+                     WHERE status = 'PENDING' \
+                       AND executor_id = ANY($2) \
+                       AND ($3::text IS NULL OR application_version = $3) \
+                       AND {application_scope} \
+                     RETURNING workflow_uuid",
                     application_scope = application_scope_sql(4),
                 )))
                 .bind(recovery_queue)
@@ -5814,12 +5814,12 @@ impl SystemDatabase for PostgresSystemDatabase {
                 let mut tx = pool.begin().await?;
                 let dead_letter = sqlx::query(AssertSqlSafe(format!(
                     "UPDATE {workflow_table} \
-                 SET status = 'MAX_RECOVERY_ATTEMPTS_EXCEEDED', owner_xid = NULL, \
-                     deduplication_id = NULL, started_at_epoch_ms = NULL, \
-                     updated_at = {NOW_MS_SQL}, completed_at = {NOW_MS_SQL} \
-                 WHERE workflow_uuid = ANY($1) AND status = 'PENDING' \
-                   AND recovery_attempts >= $2 \
-                 RETURNING {FINISHED_RETURNING}"
+                     SET status = 'MAX_RECOVERY_ATTEMPTS_EXCEEDED', owner_xid = NULL, \
+                         deduplication_id = NULL, started_at_epoch_ms = NULL, \
+                         updated_at = {NOW_MS_SQL}, completed_at = {NOW_MS_SQL} \
+                     WHERE workflow_uuid = ANY($1) AND status = 'PENDING' \
+                       AND recovery_attempts >= $2 \
+                     RETURNING {FINISHED_RETURNING}"
                 )))
                 .bind(workflow_ids)
                 .bind(min_recovery_attempts);
@@ -5842,8 +5842,8 @@ impl SystemDatabase for PostgresSystemDatabase {
                 let mut tx = pool.begin().await?;
                 let cancel = sqlx::query(AssertSqlSafe(format!(
                     "UPDATE {workflow_table} SET {set} \
-                 WHERE workflow_uuid = $1 AND owner_xid = $2 AND {timed_out} \
-                 RETURNING {FINISHED_RETURNING}",
+                     WHERE workflow_uuid = $1 AND owner_xid = $2 AND {timed_out} \
+                     RETURNING {FINISHED_RETURNING}",
                     set = cancelled_set_sql(),
                     timed_out = timed_out_where_sql(),
                 )))
@@ -6658,13 +6658,13 @@ impl SystemDatabase for PostgresSystemDatabase {
                 // databases.
                 let row = sqlx::query(AssertSqlSafe(format!(
                     "SELECT s.status, o.function_id, o.function_name \
-                 FROM {workflow_table} s \
-                 LEFT JOIN ( \
-                   SELECT function_id, function_name FROM {steps_table} \
-                   WHERE workflow_uuid = $1 AND function_id >= $2 \
-                   ORDER BY function_id LIMIT 1 \
-                 ) o ON TRUE \
-                 WHERE s.workflow_uuid = $1"
+                     FROM {workflow_table} s \
+                     LEFT JOIN ( \
+                       SELECT function_id, function_name FROM {steps_table} \
+                       WHERE workflow_uuid = $1 AND function_id >= $2 \
+                       ORDER BY function_id LIMIT 1 \
+                     ) o ON TRUE \
+                     WHERE s.workflow_uuid = $1"
                 )))
                 .bind(workflow_id)
                 .bind(step_id)
@@ -7978,14 +7978,14 @@ impl SystemDatabase for PostgresSystemDatabase {
                 // partitions rather than the depth of the backlog.
                 let partitions: Vec<String> = sqlx::query_scalar(AssertSqlSafe(format!(
                     "WITH RECURSIVE partitions AS ( \
-                   (SELECT MIN(queue_partition_key) AS pk FROM {workflow_table} \
-                     WHERE {eligible_predicate} AND queue_partition_key IS NOT NULL) \
-                   UNION ALL \
-                   (SELECT (SELECT MIN(queue_partition_key) FROM {workflow_table} \
-                             WHERE {eligible_predicate} AND queue_partition_key > partitions.pk) \
-                    FROM partitions WHERE partitions.pk IS NOT NULL) \
-                 ) \
-                 SELECT pk FROM partitions WHERE pk IS NOT NULL"
+                       (SELECT MIN(queue_partition_key) AS pk FROM {workflow_table} \
+                         WHERE {eligible_predicate} AND queue_partition_key IS NOT NULL) \
+                       UNION ALL \
+                       (SELECT (SELECT MIN(queue_partition_key) FROM {workflow_table} \
+                                 WHERE {eligible_predicate} AND queue_partition_key > partitions.pk) \
+                        FROM partitions WHERE partitions.pk IS NOT NULL) \
+                     ) \
+                     SELECT pk FROM partitions WHERE pk IS NOT NULL"
                 )))
                 .bind(queue_name)
                 .bind(application_name)
