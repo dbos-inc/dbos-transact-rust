@@ -1,8 +1,10 @@
 //! The instance and the executor: the two halves of the public lifecycle.
 
+use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
+use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
 use crate::alert::AlertHandler;
@@ -47,6 +49,9 @@ pub struct Executor {
     active_workflows: Arc<ActiveWorkflows>,
     /// Cancelled when shutdown begins, which is what the producers' loops watch to stop.
     stopping: CancellationToken,
+    /// Per-queue wake handles so callers can wake a sleeping dequeue worker without waiting out
+    /// its polling interval.
+    queue_wakes: std::sync::Mutex<HashMap<String, Arc<Notify>>>,
     /// Whether this process holds its version's background-jobs lock.
     background_lease: Arc<BackgroundLease>,
     auto_upgrade: Option<Arc<dyn AutoUpgradePass>>, // built at launch when a workflow is enrolled
@@ -211,6 +216,7 @@ impl Executor {
             monitor_tasks: Tasks::default(),
             active_workflows,
             stopping: CancellationToken::new(),
+            queue_wakes: std::sync::Mutex::default(),
             background_lease,
             auto_upgrade,
             auto_upgrade_task: std::sync::Mutex::default(),
@@ -295,6 +301,62 @@ impl Executor {
             biased;
             () = self.stopping.cancelled() => false,
             () = crate::rt::sleep(duration) => true,
+        }
+    }
+
+    /// Returns the per-queue wake handle used by `dequeue::poll_queue`, creating it on first use.
+    pub(crate) fn queue_wake(&self, queue: &str) -> Arc<Notify> {
+        let mut wakes = self
+            .queue_wakes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Arc::clone(
+            wakes
+                .entry(queue.to_owned())
+                .or_insert_with(|| Arc::new(Notify::new())),
+        )
+    }
+
+    /// Wakes the local dequeue worker for `queue`, if any, so it polls immediately instead of
+    /// waiting out its polling interval.
+    pub(crate) fn wake_queue(&self, queue: &str) {
+        let notify = self
+            .queue_wakes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(queue)
+            .cloned();
+        if let Some(notify) = notify {
+            notify.notify_one();
+        }
+    }
+
+    /// Wakes every local dequeue worker.
+    pub(crate) fn wake_all_queues(&self) {
+        let notifies: Vec<Arc<Notify>> = self
+            .queue_wakes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .values()
+            .cloned()
+            .collect();
+        for notify in notifies {
+            notify.notify_one();
+        }
+    }
+
+    /// Waits between a queue worker's passes until shutdown begins (`None`), a wake hint arrives
+    /// (`Some(true)`), or `duration` elapses (`Some(false)`).
+    pub(crate) async fn wait_for_queue(
+        &self,
+        duration: Duration,
+        notified: std::pin::Pin<&mut tokio::sync::futures::Notified<'_>>,
+    ) -> Option<bool> {
+        tokio::select! {
+            biased;
+            () = self.stopping.cancelled() => None,
+            () = notified => Some(true),
+            () = crate::rt::sleep(duration) => Some(false),
         }
     }
 
@@ -842,6 +904,27 @@ impl DBOS {
     /// This application's DBOS Cloud id, empty off DBOS Cloud.
     pub fn app_id(&self) -> Result<String> {
         Ok(self.executor("app_id")?.app_id().to_owned())
+    }
+
+    /// Wakes the local dequeue worker for `queue`, if launched and running one, so it polls
+    /// immediately rather than waiting out its polling interval.
+    ///
+    /// Intended for hosts that already maintain an out-of-band notification path (such as
+    /// PostgreSQL `LISTEN`/`NOTIFY`) across API and worker processes. Calling this before
+    /// [`launch`](Self::launch) or for a queue without a local worker is a no-op.
+    pub fn wake_queue(&self, queue: &str) {
+        if let Some(executor) = self.read_executor() {
+            executor.wake_queue(queue);
+        }
+    }
+
+    /// Wakes every local dequeue worker currently running on this instance.
+    ///
+    /// Calling this before [`launch`](Self::launch) is a no-op.
+    pub fn wake_all_queues(&self) {
+        if let Some(executor) = self.read_executor() {
+            executor.wake_all_queues();
+        }
     }
 
     /// The running executor, or [`Error::NotLaunched`] naming the operation that wanted it.
