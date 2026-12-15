@@ -57,9 +57,11 @@ use dbos::sysdb::migrations::quote_identifier;
 use sqlx::AssertSqlSafe;
 use sqlx::ConnectOptions;
 use sqlx::postgres::PgConnectOptions;
+use testcontainers::bollard::errors::Error as BollardError;
+use testcontainers::core::error::ClientError;
 use testcontainers::core::{IntoContainerPort, WaitFor};
 use testcontainers::runners::SyncRunner;
-use testcontainers::{Container, GenericImage, ImageExt};
+use testcontainers::{Container, GenericImage, ImageExt, TestcontainersError};
 use tokio::sync::Mutex;
 
 /// The PostgreSQL image a run uses unless [`POSTGRES_IMAGE_ENV`] names another. Pinned, so a pull
@@ -98,6 +100,12 @@ pub const POOL_SIZE: usize = 4;
 /// How long to wait for the server to accept connections after the container starts.
 /// CockroachDB is the slow one; Postgres is usually ready in well under a second.
 const READY_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// How many times to try pulling the server's image before the test fails.
+const PULL_ATTEMPTS: u32 = 3;
+
+/// How long to wait before the second pull. Each later wait is twice the one before.
+const PULL_RETRY_WAIT: Duration = Duration::from_secs(1);
 
 /// How many times to try creating a database from a template before giving up.
 const CREATE_DATABASE_ATTEMPTS: u32 = 10;
@@ -750,6 +758,46 @@ fn off_runtime<T: Send>(work: impl FnOnce() -> T + Send) -> T {
     })
 }
 
+/// Calls `start` until its image pull succeeds, at most [`PULL_ATTEMPTS`] times.
+///
+/// A host without the image pulls it when the first test starts a server, and a registry or network
+/// fault there would fail that test for nothing it did. An image that doesn't exist is returned at
+/// once, since every test would otherwise wait out the attempts in turn. So is any failure but a
+/// pull's: it is the container's or Docker's, and trying again would only hide it.
+///
+/// Blocks between attempts, so call it through [`off_runtime`].
+fn with_pull_retry<T>(
+    first_wait: Duration,
+    mut start: impl FnMut() -> Result<T, TestcontainersError>,
+) -> Result<T, TestcontainersError> {
+    let mut wait = first_wait;
+    for attempt in 1..PULL_ATTEMPTS {
+        match start() {
+            Err(e) if is_retryable_pull(&e) => {
+                eprintln!("attempt {attempt} of {PULL_ATTEMPTS}: {e}; retrying in {wait:?}");
+                std::thread::sleep(wait);
+                wait *= 2;
+            }
+            result => return result,
+        }
+    }
+    start()
+}
+
+/// Whether `error` is a failed pull of an image that may exist.
+fn is_retryable_pull(error: &TestcontainersError) -> bool {
+    match error {
+        TestcontainersError::Client(ClientError::PullImage { err, .. }) => !matches!(
+            err,
+            BollardError::DockerResponseServerError {
+                status_code: 404,
+                ..
+            }
+        ),
+        _ => false,
+    }
+}
+
 /// The environment variable naming the runtime a [`test`] runs on: `tokio` (the default, also
 /// when unset), `smol`, or `async-global-executor`.
 ///
@@ -878,41 +926,44 @@ impl TestServer {
         // Wrapped before anything else can fail, so that a panic from here on drops it off the
         // runtime rather than on this thread, where removal would panic again mid-unwind.
         let container = ServerContainer(Some(
-            off_runtime(|| match backend {
-                Backend::Postgres => {
-                    GenericImage::new(&image.name, &image.tag)
-                        .with_exposed_port(POSTGRES_PORT.tcp())
-                        // The readiness poll below is the real gate. This message is only a
-                        // cheap first filter: Postgres logs it once while initialising the
-                        // data directory and again once it is actually listening, so waiting
-                        // on it alone is a well-known way to connect too early.
-                        .with_wait_for(WaitFor::message_on_stderr(
-                            "database system is ready to accept connections",
-                        ))
-                        .with_env_var("POSTGRES_PASSWORD", "dbos")
-                        .with_labels([CONTAINER_LABEL])
-                        .start()
-                }
-                Backend::Cockroach => {
-                    GenericImage::new(&image.name, &image.tag)
-                        .with_exposed_port(COCKROACH_PORT.tcp())
-                        // An in-memory store, because nothing here outlives the container and
-                        // CockroachDB's cost is dominated by DDL: the corpus is dozens of online
-                        // schema changes, replayed in full to build a process's baseline and again
-                        // for every migration test. Measured at roughly half the CockroachDB leg's
-                        // wall clock, and two seconds off container startup besides.
-                        //
-                        // The size is a ceiling rather than a reservation. The suite's data is a few
-                        // thousand rows; the headroom is for CockroachDB's own system ranges and the
-                        // MVCC garbage a run leaves behind.
-                        .with_cmd([
-                            "start-single-node",
-                            "--insecure",
-                            "--store=type=mem,size=2GiB",
-                        ])
-                        .with_labels([CONTAINER_LABEL])
-                        .start()
-                }
+            off_runtime(|| {
+                with_pull_retry(PULL_RETRY_WAIT, || match backend {
+                    Backend::Postgres => {
+                        GenericImage::new(&image.name, &image.tag)
+                            .with_exposed_port(POSTGRES_PORT.tcp())
+                            // The readiness poll below is the real gate. This message is only a
+                            // cheap first filter: Postgres logs it once while initialising the
+                            // data directory and again once it is actually listening, so waiting
+                            // on it alone is a well-known way to connect too early.
+                            .with_wait_for(WaitFor::message_on_stderr(
+                                "database system is ready to accept connections",
+                            ))
+                            .with_env_var("POSTGRES_PASSWORD", "dbos")
+                            .with_labels([CONTAINER_LABEL])
+                            .start()
+                    }
+                    Backend::Cockroach => {
+                        GenericImage::new(&image.name, &image.tag)
+                            .with_exposed_port(COCKROACH_PORT.tcp())
+                            // An in-memory store, because nothing here outlives the container and
+                            // CockroachDB's cost is dominated by DDL: the corpus is dozens of
+                            // online schema changes, replayed in full to build a process's baseline
+                            // and again for every migration test. Measured at roughly half the
+                            // CockroachDB leg's wall clock, and two seconds off container startup
+                            // besides.
+                            //
+                            // The size is a ceiling rather than a reservation. The suite's data is
+                            // a few thousand rows; the headroom is for CockroachDB's own system
+                            // ranges and the MVCC garbage a run leaves behind.
+                            .with_cmd([
+                                "start-single-node",
+                                "--insecure",
+                                "--store=type=mem,size=2GiB",
+                            ])
+                            .with_labels([CONTAINER_LABEL])
+                            .start()
+                    }
+                })
             })
             .unwrap_or_else(|e| {
                 panic!(
@@ -1400,6 +1451,97 @@ impl TestDatabase {
             .fetch_one(&mut admin)
             .await
             .expect("failed to count connections")
+    }
+}
+
+#[cfg(test)]
+mod pull_retry_tests {
+    use std::time::Duration;
+
+    use testcontainers::TestcontainersError;
+    use testcontainers::bollard::errors::Error as BollardError;
+    use testcontainers::core::error::ClientError;
+
+    use super::{PULL_ATTEMPTS, with_pull_retry};
+
+    /// What a pull whose progress stream is cut short fails with.
+    fn cut_short() -> BollardError {
+        BollardError::IOError {
+            err: std::io::Error::other("bytes remaining on stream"),
+        }
+    }
+
+    fn failed_pull(err: BollardError) -> TestcontainersError {
+        ClientError::PullImage {
+            descriptor: "postgres:19".to_owned(),
+            err,
+        }
+        .into()
+    }
+
+    #[test]
+    fn a_failed_pull_is_tried_again() {
+        let mut calls = 0;
+        let started = with_pull_retry(Duration::ZERO, || {
+            calls += 1;
+            if calls < PULL_ATTEMPTS {
+                Err(failed_pull(cut_short()))
+            } else {
+                Ok("started")
+            }
+        });
+        assert_eq!(started.unwrap(), "started");
+        assert_eq!(calls, PULL_ATTEMPTS);
+    }
+
+    #[test]
+    fn a_pull_that_keeps_failing_returns_its_error() {
+        let mut calls = 0;
+        let error = with_pull_retry(Duration::ZERO, || {
+            calls += 1;
+            Err::<(), _>(failed_pull(cut_short()))
+        })
+        .unwrap_err();
+        assert!(
+            matches!(
+                error,
+                TestcontainersError::Client(ClientError::PullImage { .. })
+            ),
+            "{error}"
+        );
+        assert_eq!(calls, PULL_ATTEMPTS);
+    }
+
+    #[test]
+    fn a_pull_of_an_image_that_does_not_exist_is_not_tried_again() {
+        let mut calls = 0;
+        with_pull_retry(Duration::ZERO, || {
+            calls += 1;
+            Err::<(), _>(failed_pull(BollardError::DockerResponseServerError {
+                status_code: 404,
+                message: "not found".to_owned(),
+            }))
+        })
+        .unwrap_err();
+        assert_eq!(calls, 1);
+    }
+
+    #[test]
+    fn a_failure_other_than_a_pull_is_not_tried_again() {
+        let mut calls = 0;
+        let error = with_pull_retry(Duration::ZERO, || {
+            calls += 1;
+            Err::<(), _>(ClientError::StartContainer(cut_short()).into())
+        })
+        .unwrap_err();
+        assert!(
+            matches!(
+                error,
+                TestcontainersError::Client(ClientError::StartContainer(_))
+            ),
+            "{error}"
+        );
+        assert_eq!(calls, 1);
     }
 }
 
