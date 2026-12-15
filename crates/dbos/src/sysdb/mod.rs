@@ -695,8 +695,8 @@ pub trait SystemDatabase: Send + Sync {
     /// That method is not built yet.
     ///
     /// The consequence for a caller: an executor running a deleted workflow finds its row gone
-    /// at the next step boundary and fails with [`Error::WorkflowConflict`], rather than
-    /// being stopped cleanly. [`cancel_workflows`](Self::cancel_workflows) is the graceful form.
+    /// at its next durable call, whose check fails with [`Error::WorkflowConflict`], and stops
+    /// there. [`cancel_workflows`](Self::cancel_workflows) is the form that keeps its history.
     ///
     /// Takes `&[&str]` rather than `&[String]`, as the other bulk methods do: a caller holding
     /// owned ids converts by copying pointers, where the reverse would allocate.

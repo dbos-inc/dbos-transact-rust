@@ -8134,12 +8134,23 @@ impl SystemDatabase for PostgresSystemDatabase {
 
         // **One short transaction per batch**, so a sweep holds at most a batch's locks, and only
         // while it claims that batch: a peer's sweep waits for none of them, it passes them by.
+        //
+        // **Only the first batch waits out a lost connection.** Once a batch has committed, its
+        // claims are `PENDING` and reach dispatch only when this sweep returns, so a later batch
+        // that waited out a failure would hold them back for as long as it lasted, even one that
+        // only this batch's connection met. A later batch reports the failure instead, and the
+        // sweep returns what it has.
+        let later_batch_retry = retry.without_connection_retry();
         let mut started: Vec<String> = Vec::new();
         for batch in partitions.chunks(self.partition_batch_size.get()) {
             let lock_ids: Vec<i32> = batch.iter().map(|pk| partition_claim_lock_id(pk)).collect();
             let (version_predicate, lock_ids) = (version_predicate.as_str(), lock_ids.as_slice());
             let claimed = with_retry(
-                &retry,
+                if started.is_empty() {
+                    &retry
+                } else {
+                    &later_batch_retry
+                },
                 "start_queued_partitioned_workflows",
                 move || async move {
                     let mut tx = pool.begin_with(begin_batch).await?;
