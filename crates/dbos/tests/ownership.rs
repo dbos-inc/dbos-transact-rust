@@ -721,3 +721,73 @@ async fn a_swallowed_conflict_still_yields_the_owners_outcome() {
 
     dbos.shutdown().await;
 }
+
+/// **A workflow deleted while it runs stops at its next durable call**, whichever that is, and its
+/// caller is told the workflow is gone.
+#[tokio::test]
+async fn a_workflow_deleted_while_it_runs_stops_at_its_next_call() {
+    let db = test_database().await;
+    let dbos = DBOS::new(config("deleted-while-running-app", &db));
+    let ran = Arc::new(AtomicU32::new(0));
+    let gates: [Arc<Gate>; 4] = std::array::from_fn(|_| Arc::default());
+    let child = dbos
+        .register_workflow("child", {
+            let ran = Arc::clone(&ran);
+            move |()| {
+                let ran = Arc::clone(&ran);
+                async move {
+                    ran.fetch_add(1, Ordering::SeqCst);
+                    Ok::<(), Error>(())
+                }
+            }
+        })
+        .unwrap();
+    let wf = dbos
+        .register_workflow("calls", {
+            let (ran, gates) = (Arc::clone(&ran), gates.clone());
+            move |call: usize| {
+                let (ran, gate) = (Arc::clone(&ran), Arc::clone(&gates[call]));
+                let child = child.clone();
+                async move {
+                    gate.pass().await;
+                    match call {
+                        0 => {
+                            dbos::step("charge", || async {
+                                ran.fetch_add(1, Ordering::SeqCst);
+                                Ok::<(), Error>(())
+                            })
+                            .await
+                        }
+                        1 => dbos::set_event("key", &1_u32).await,
+                        2 => dbos::patch("changed").await.map(drop),
+                        _ => child.run(()).await,
+                    }
+                }
+            }
+        })
+        .unwrap();
+    dbos.launch().await.expect("launch failed");
+
+    for (call, gate) in gates.iter().enumerate() {
+        let handle = wf.start(call).await.expect("start failed");
+        let id = handle.workflow_id().to_owned();
+        gate.entered.notified().await;
+        dbos.delete(&id).await.expect("delete failed");
+        gate.release.notify_one();
+        let failed = tokio::time::timeout(Duration::from_secs(10), handle.result())
+            .await
+            .unwrap_or_else(|_| panic!("call {call} never ended"))
+            .unwrap_err();
+        assert!(
+            matches!(&failed, Error::WorkflowNotFound { workflow_id } if *workflow_id == id),
+            "call {call}: {failed:?}"
+        );
+    }
+    assert_eq!(
+        ran.load(Ordering::SeqCst),
+        0,
+        "neither the step nor the child ran"
+    );
+
+    dbos.shutdown().await;
+}
