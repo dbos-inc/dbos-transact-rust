@@ -12,9 +12,8 @@
 //! Classification lives with the backend, in [`BackendErrorKind`], because the evidence is
 //! backend-specific. This module only acts on the verdict:
 //!
-//! - [`BackendErrorKind::Connection`] — retried until the database answers, unless the policy
-//!   opts out.
-//! - [`BackendErrorKind::Conflict`] — replayed on a short schedule of its own, unless the policy
+//! - [`BackendErrorKind::Connection`] — retried until the database answers.
+//! - [`BackendErrorKind::Conflict`] — replayed on a short schedule of its own, unless the call
 //!   opts out. The database rolled the transaction back so a peer could commit, which makes the
 //!   replay safe.
 //! - [`BackendErrorKind::Permanent`], and every non-backend error, are returned immediately.
@@ -34,57 +33,66 @@ use std::time::Duration;
 
 use super::{BackendErrorKind, Error};
 
-/// How long to wait between attempts, and what to give up on.
+/// How long to wait between attempts.
 ///
 /// Two schedules, because the two failures that are retried clear on different timescales. A lost
 /// connection waits for the database to come back: one second, doubling to a minute. A transaction
 /// conflict is over as soon as the peer commits: 50 ms, doubling to two seconds. Neither has an
 /// attempt limit: giving up would report a failure for work that only had to wait.
+///
+/// So every system-database call waits for as long as the database is away. To bound one, wrap it
+/// in a timeout of your own, such as `tokio::time::timeout`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct RetryPolicy {
+pub struct BackoffSettings {
     /// Wait before the second attempt after a connection failure.
     pub initial_backoff: Duration,
     /// Ceiling the connection backoff doubles up to.
     pub max_backoff: Duration,
-    /// Whether to block on connection failures rather than reporting them.
-    ///
-    /// `true` is the trade described above. Setting it `false` opts out, and suits a caller that
-    /// would rather handle the failure itself than wait. It does not affect conflicts, which have a
-    /// switch of their own.
-    pub retry_connection_errors: bool,
-    /// Whether to replay transaction conflicts rather than reporting them.
-    ///
-    /// `false` returns the first conflict to the caller, which is what a caller that has its own
-    /// answer to losing a race wants. Connection failures are unaffected.
-    pub retry_conflicts: bool,
     /// Wait before replaying the first conflict.
     pub conflict_initial_backoff: Duration,
     /// Ceiling the conflict backoff doubles up to.
     pub conflict_max_backoff: Duration,
 }
 
-impl Default for RetryPolicy {
+impl Default for BackoffSettings {
     fn default() -> Self {
         Self {
             initial_backoff: Duration::from_secs(1),
             max_backoff: Duration::from_secs(60),
-            retry_connection_errors: true,
-            retry_conflicts: true,
             conflict_initial_backoff: Duration::from_millis(50),
             conflict_max_backoff: Duration::from_secs(2),
         }
     }
 }
 
-impl RetryPolicy {
-    /// This policy with conflict replay turned off and connection retries left as they are.
+/// How a handle retries: the backoff settings it was configured with, and which failures are
+/// waited out, which the system database settles for itself.
+#[derive(Debug, Clone)]
+pub(crate) struct RetryPlan {
+    backoff: BackoffSettings,
+    /// Whether to replay transaction conflicts. Only a dequeue turns it off; see
+    /// [`without_conflict_replay`](Self::without_conflict_replay).
+    retry_conflicts: bool,
+}
+
+impl RetryPlan {
+    pub(crate) fn new(backoff: BackoffSettings) -> Self {
+        Self {
+            backoff,
+            retry_conflicts: true,
+        }
+    }
+
+    /// This, with conflict replay turned off and connection retries left as they are.
     ///
-    /// For a caller whose own reaction to losing a race is the right one, so the conflict has to
-    /// reach it rather than be slept off underneath it.
-    pub(crate) fn without_conflict_replay(&self) -> Self {
+    /// For a dequeue, which expects to lose races to its peers: a `NOWAIT` lock another worker
+    /// holds, or on CockroachDB a serialization failure. The poll loop's answer, to poll again
+    /// later or skip the partition, is the right one, so the conflict has to reach it rather than
+    /// be slept off underneath it.
+    pub(super) fn without_conflict_replay(&self) -> Self {
         Self {
             retry_conflicts: false,
-            ..*self
+            ..self.clone()
         }
     }
 }
@@ -102,7 +110,7 @@ impl RetryPolicy {
 /// on stable. The practical consequence is that the future may not borrow from the closure, so
 /// call sites capture shared references (which are `Copy`) into a `move ||` and a `move` block.
 pub(crate) async fn with_retry<T, F, Fut>(
-    policy: &RetryPolicy,
+    plan: &RetryPlan,
     operation: &str,
     mut work: F,
 ) -> Result<T, Error>
@@ -110,8 +118,9 @@ where
     F: FnMut() -> Fut,
     Fut: Future<Output = Result<T, Error>> + Send,
 {
-    let mut backoff = policy.initial_backoff;
-    let mut conflict_backoff = policy.conflict_initial_backoff;
+    let settings = &plan.backoff;
+    let mut backoff = settings.initial_backoff;
+    let mut conflict_backoff = settings.conflict_initial_backoff;
     let mut attempt: u32 = 0;
     loop {
         let error = match work().await {
@@ -126,21 +135,20 @@ where
         // Whether this retry is worth a warning, alongside how long it waits.
         let (delay, loud) = match kind {
             BackendErrorKind::Permanent => return Err(error),
-            BackendErrorKind::Connection if !policy.retry_connection_errors => return Err(error),
             BackendErrorKind::Connection => {
                 let delay = jitter(backoff);
-                backoff = (backoff * 2).min(policy.max_backoff);
+                backoff = (backoff * 2).min(settings.max_backoff);
                 (delay, true)
             }
-            BackendErrorKind::Conflict if !policy.retry_conflicts => return Err(error),
+            BackendErrorKind::Conflict if !plan.retry_conflicts => return Err(error),
             BackendErrorKind::Conflict => {
                 // A conflict is ordinary contention and usually clears within a replay or two,
                 // so it is logged at debug. Once the backoff has reached its ceiling the call has
                 // been losing for seconds, which is worth a warning: with no attempt limit, the
                 // log is the only place a conflict that never clears shows up.
-                let loud = conflict_backoff >= policy.conflict_max_backoff;
+                let loud = conflict_backoff >= settings.conflict_max_backoff;
                 let delay = jitter(conflict_backoff);
-                conflict_backoff = (conflict_backoff * 2).min(policy.conflict_max_backoff);
+                conflict_backoff = (conflict_backoff * 2).min(settings.conflict_max_backoff);
                 (delay, loud)
             }
         };
@@ -187,7 +195,7 @@ mod tests {
     use crate::sysdb::BackendError;
     use std::sync::atomic::{AtomicU32, Ordering};
 
-    fn backend(kind: BackendErrorKind) -> Error {
+    fn backend_error(kind: BackendErrorKind) -> Error {
         Error::Backend(BackendError {
             message: "boom".to_owned(),
             sqlstate: None,
@@ -197,14 +205,14 @@ mod tests {
 
     /// Backoff long enough to be visible if it were ever waited on, short enough that a test
     /// which does wait on it still finishes.
-    fn fast() -> RetryPolicy {
-        RetryPolicy {
+    fn fast() -> RetryPlan {
+        let backoff = BackoffSettings {
             initial_backoff: Duration::from_millis(1),
             max_backoff: Duration::from_millis(4),
             conflict_initial_backoff: Duration::from_millis(1),
             conflict_max_backoff: Duration::from_millis(4),
-            ..RetryPolicy::default()
-        }
+        };
+        RetryPlan::new(backoff)
     }
 
     #[tokio::test]
@@ -214,7 +222,7 @@ mod tests {
         let result = with_retry(&fast(), "test", move || async move {
             let seen = calls.fetch_add(1, Ordering::Relaxed) + 1;
             if seen < 3 {
-                Err(backend(BackendErrorKind::Conflict))
+                Err(backend_error(BackendErrorKind::Conflict))
             } else {
                 Ok(seen)
             }
@@ -234,7 +242,7 @@ mod tests {
         let calls = &calls;
         let result: Result<(), _> = with_retry(&fast(), "test", move || async move {
             calls.fetch_add(1, Ordering::Relaxed);
-            Err(backend(BackendErrorKind::Permanent))
+            Err(backend_error(BackendErrorKind::Permanent))
         })
         .await;
         assert!(result.is_err());
@@ -262,58 +270,17 @@ mod tests {
         assert_eq!(calls.load(Ordering::Relaxed), 1);
     }
 
-    /// Opting out covers connection failures only; conflicts have a switch of their own.
-    #[tokio::test]
-    async fn opting_out_covers_connection_errors_but_not_conflicts() {
-        let policy = RetryPolicy {
-            retry_connection_errors: false,
-            ..fast()
-        };
-
-        let calls = AtomicU32::new(0);
-        let calls = &calls;
-        let result: Result<(), _> = with_retry(&policy, "test", move || async move {
-            calls.fetch_add(1, Ordering::Relaxed);
-            Err(backend(BackendErrorKind::Connection))
-        })
-        .await;
-        assert!(result.is_err());
-        assert_eq!(
-            calls.load(Ordering::Relaxed),
-            1,
-            "the opt-out should have applied"
-        );
-
-        let calls = AtomicU32::new(0);
-        let calls = &calls;
-        let result = with_retry(&policy, "test", move || async move {
-            let seen = calls.fetch_add(1, Ordering::Relaxed) + 1;
-            if seen < 2 {
-                Err(backend(BackendErrorKind::Conflict))
-            } else {
-                Ok(())
-            }
-        })
-        .await;
-        assert!(result.is_ok());
-        assert_eq!(
-            calls.load(Ordering::Relaxed),
-            2,
-            "conflicts ignore the opt-out"
-        );
-    }
-
     /// With conflict replay off, the first conflict is the caller's to handle, while connection
     /// failures are still waited out.
     #[tokio::test]
     async fn without_conflict_replay_returns_the_first_conflict() {
-        let policy = fast().without_conflict_replay();
+        let plan = fast().without_conflict_replay();
 
         let calls = AtomicU32::new(0);
         let calls = &calls;
-        let result: Result<(), _> = with_retry(&policy, "test", move || async move {
+        let result: Result<(), _> = with_retry(&plan, "test", move || async move {
             calls.fetch_add(1, Ordering::Relaxed);
-            Err(backend(BackendErrorKind::Conflict))
+            Err(backend_error(BackendErrorKind::Conflict))
         })
         .await;
         assert!(result.is_err());
@@ -325,10 +292,10 @@ mod tests {
 
         let calls = AtomicU32::new(0);
         let calls = &calls;
-        let result = with_retry(&policy, "test", move || async move {
+        let result = with_retry(&plan, "test", move || async move {
             let seen = calls.fetch_add(1, Ordering::Relaxed) + 1;
             if seen < 3 {
-                Err(backend(BackendErrorKind::Connection))
+                Err(backend_error(BackendErrorKind::Connection))
             } else {
                 Ok(())
             }

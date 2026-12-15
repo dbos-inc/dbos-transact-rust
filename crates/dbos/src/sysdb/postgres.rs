@@ -82,7 +82,7 @@ use super::migrations::{self, quote_identifier};
 use super::notify::{
     EVENTS_CHANNEL, Registry, STREAMS_CHANNEL, event_key, message_key, stream_key,
 };
-use super::retry::{RetryPolicy, with_retry};
+use super::retry::{BackoffSettings, RetryPlan, with_retry};
 use super::{PARTITIONED_DEQUEUE_BATCH_SIZE, PARTITIONED_DEQUEUE_SWEEP_CAP};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, OnceLock};
@@ -168,8 +168,7 @@ fn empty_to_none<S: AsRef<str>>(value: Option<S>) -> Option<S> {
 /// | anything else | the request reached the database and was rejected | permanent |
 ///
 /// `53` is grouped with connections: `53300 too_many_connections` is a failure to obtain a
-/// connection, and the difference only decides whether
-/// [`RetryPolicy::retry_connection_errors`] can opt out of it.
+/// connection.
 ///
 /// **Class `40` by exact code, every other class by prefix.** A prefix covers codes nobody has seen
 /// yet, which is right for a class whose every member means the same thing. Class `40` is not
@@ -331,7 +330,7 @@ pub struct Settings<'a> {
     /// Schema holding the DBOS tables. Defaults to [`DEFAULT_SCHEMA`].
     pub schema: &'a str,
     /// How failures that may pass are waited out.
-    pub retry: RetryPolicy,
+    pub backoff: BackoffSettings,
     /// Identifies this process among the executors sharing the database.
     ///
     /// `None` leaves the executor column alone entirely rather than stamping a placeholder id.
@@ -386,7 +385,7 @@ impl Default for Settings<'_> {
     fn default() -> Self {
         Self {
             schema: DEFAULT_SCHEMA,
-            retry: RetryPolicy::default(),
+            backoff: BackoffSettings::default(),
             executor_id: None,
             application_name: None,
             polling_concurrency: PollingConcurrency::Default,
@@ -546,7 +545,7 @@ pub struct PostgresSystemDatabase {
     /// Shared with the enterprise crate's handle on the same pool, so that it reads this answer
     /// rather than asking again, and an answer either learns first serves both.
     dialect: Arc<tokio::sync::OnceCell<migrations::Dialect>>,
-    retry: RetryPolicy,
+    retry_plan: RetryPlan,
     /// See [`Settings::partition_sweep_cap`].
     partition_sweep_cap: u32,
     /// See [`Settings::partition_batch_size`].
@@ -694,6 +693,7 @@ impl PostgresSystemDatabase {
                 Arc::clone(&notify),
                 config.settings.notification_coalesce,
             )),
+            retry_plan: RetryPlan::new(config.settings.backoff),
             pool,
             notify,
             listener_task: std::sync::Mutex::default(),
@@ -701,7 +701,6 @@ impl PostgresSystemDatabase {
             tables: Tables::new(config.settings.schema),
             schema: config.settings.schema.to_owned(),
             dialect: Arc::new(tokio::sync::OnceCell::new_with(Some(dialect))),
-            retry: config.settings.retry,
             partition_sweep_cap: config.settings.partition_sweep_cap,
             partition_batch_size: config.settings.partition_batch_size,
             // Copied out: the handle outlives the borrowed configuration.
@@ -822,8 +821,8 @@ impl PostgresSystemDatabase {
 
     /// How this handle retries a statement that failed for a reason that will pass.
     #[cfg(feature = "engine")]
-    pub(crate) fn retry_policy(&self) -> RetryPolicy {
-        self.retry
+    pub(crate) fn retry_plan(&self) -> &RetryPlan {
+        &self.retry_plan
     }
 
     /// The cell that holds which server this is, for a handle on the same pool to share.
@@ -857,6 +856,7 @@ impl PostgresSystemDatabase {
                 Arc::clone(&notify),
                 settings.notification_coalesce,
             )),
+            retry_plan: RetryPlan::new(settings.backoff),
             pool,
             notify,
             listener_task: std::sync::Mutex::default(),
@@ -864,7 +864,6 @@ impl PostgresSystemDatabase {
             tables: Tables::new(settings.schema),
             schema: settings.schema.to_owned(),
             dialect: Arc::default(),
-            retry: settings.retry,
             partition_sweep_cap: settings.partition_sweep_cap,
             partition_batch_size: settings.partition_batch_size,
             // Copied out: the handle outlives the borrowed settings.
@@ -885,7 +884,7 @@ impl PostgresSystemDatabase {
 
     /// Which server this is, asking it only if [`connect`](Self::connect) did not.
     async fn dialect(&self) -> Result<migrations::Dialect, Error> {
-        cached_dialect(&self.dialect, &self.pool, &self.retry).await
+        cached_dialect(&self.dialect, &self.pool, &self.retry_plan).await
     }
 }
 
@@ -897,10 +896,10 @@ impl PostgresSystemDatabase {
 pub(crate) async fn cached_dialect(
     cell: &tokio::sync::OnceCell<migrations::Dialect>,
     pool: &PgPool,
-    retry: &RetryPolicy,
+    plan: &RetryPlan,
 ) -> Result<migrations::Dialect, Error> {
     cell.get_or_try_init(|| {
-        with_retry(retry, "detect_dialect", move || async move {
+        with_retry(plan, "detect_dialect", move || async move {
             Ok(migrations::runner::ask_dialect(pool).await?)
         })
     })
@@ -1998,7 +1997,7 @@ impl PostgresSystemDatabase {
     ) -> Result<Vec<String>, Error> {
         let started_at = Timestamp::now();
 
-        with_retry(&self.retry, "fork_workflows", move || async move {
+        with_retry(&self.retry_plan, "fork_workflows", move || async move {
             self.run_transactional_step(
                 caller,
                 step_names::FORK_WORKFLOW,
@@ -3186,10 +3185,11 @@ impl PostgresSystemDatabase {
             .fetch_optional(&mut *conn)
             .await?;
 
-            // No row at all means no such workflow — the outer table drives the join.
+            // No row at all means no such workflow, since the outer table drives the join. The
+            // execution asking had one, so it was deleted, and is no longer this execution's.
             let Some(row) = row else {
-                return Err(Error::NonExistentWorkflow {
-                    workflow_ids: vec![workflow_id.to_owned()],
+                return Err(Error::WorkflowConflict {
+                    workflow_id: workflow_id.to_owned(),
                 });
             };
             let status: String = row.try_get("status")?;
@@ -3597,7 +3597,7 @@ impl PostgresSystemDatabase {
         let first: OnceLock<(Timestamp, Result<Timestamp, Error>)> = OnceLock::new();
         let first = &first;
 
-        with_retry(&self.retry, "checkpoint_sleep", move || async move {
+        with_retry(&self.retry_plan, "checkpoint_sleep", move || async move {
             // A transaction for the owner check, which locks the workflow's row until the record
             // commits; the record itself is the only write, and the wake time its output.
             let mut conn = pool.begin().await?;
@@ -4011,7 +4011,7 @@ impl PostgresSystemDatabase {
         let pool = &self.pool;
 
         let RenameBatching::Batched(batch_size) = batching else {
-            return with_retry(&self.retry, "rename_rows", move || async move {
+            return with_retry(&self.retry_plan, "rename_rows", move || async move {
                 let moved = sqlx::query(AssertSqlSafe(format!(
                     "UPDATE {table} SET application_name = $1 WHERE {update_predicate}"
                 )))
@@ -4061,7 +4061,7 @@ impl PostgresSystemDatabase {
         let mut watermark: Option<String> = None;
         loop {
             let above = watermark.clone();
-            let (moved, upper) = with_retry(&self.retry, "rename_row_batch", || {
+            let (moved, upper) = with_retry(&self.retry_plan, "rename_row_batch", || {
                 let above = above.clone();
                 async move {
                     let upper: Option<String> = sqlx::query_scalar(AssertSqlSafe(select_bound))
@@ -4313,7 +4313,7 @@ impl PostgresSystemDatabase {
         // last attempt only.
         let in_work = AtomicBool::new(false);
         let in_work = &in_work;
-        let started = with_retry(&self.retry, "init_workflow", move || async move {
+        let started = with_retry(&self.retry_plan, "init_workflow", move || async move {
             in_work.store(false, Ordering::Relaxed);
             // **A transaction, because the caller's record has to land with the row.**
             //
@@ -5022,7 +5022,7 @@ impl SystemDatabase for PostgresSystemDatabase {
 
     async fn database_time(&self) -> Result<DatabaseTime, Error> {
         let pool = &self.pool;
-        with_retry(&self.retry, "database_time", move || async move {
+        with_retry(&self.retry_plan, "database_time", move || async move {
             // The statement's clock, as `init_workflow` returns, read once the claim has committed.
             let epoch_ms: i64 = sqlx::query_scalar(AssertSqlSafe(format!("SELECT {CLOCK_MS_SQL}")))
                 .fetch_one(pool)
@@ -5043,7 +5043,7 @@ impl SystemDatabase for PostgresSystemDatabase {
         // closure. See `with_retry`.
         let (select, pool) = (select.as_str(), &self.pool);
 
-        with_retry(&self.retry, "get_workflow", move || async move {
+        with_retry(&self.retry_plan, "get_workflow", move || async move {
             let row = sqlx::query(AssertSqlSafe(select))
                 .bind(workflow_id)
                 .fetch_optional(pool)
@@ -5068,22 +5068,26 @@ impl SystemDatabase for PostgresSystemDatabase {
         let select = select.as_str();
         let started_at = Timestamp::now();
 
-        with_retry(&self.retry, "get_workflow_status", move || async move {
-            self.run_single_statement_step(
-                caller,
-                step_names::GET_STATUS,
-                started_at,
-                |mut conn| async move {
-                    let row = sqlx::query(AssertSqlSafe(select))
-                        .bind(workflow_id)
-                        .fetch_optional(&mut *conn)
-                        .await?;
-                    let workflow = row.as_ref().map(workflow_from_row).transpose()?;
-                    Ok((conn, workflow))
-                },
-            )
-            .await
-        })
+        with_retry(
+            &self.retry_plan,
+            "get_workflow_status",
+            move || async move {
+                self.run_single_statement_step(
+                    caller,
+                    step_names::GET_STATUS,
+                    started_at,
+                    |mut conn| async move {
+                        let row = sqlx::query(AssertSqlSafe(select))
+                            .bind(workflow_id)
+                            .fetch_optional(&mut *conn)
+                            .await?;
+                        let workflow = row.as_ref().map(workflow_from_row).transpose()?;
+                        Ok((conn, workflow))
+                    },
+                )
+                .await
+            },
+        )
         .await
     }
 
@@ -5126,7 +5130,7 @@ impl SystemDatabase for PostgresSystemDatabase {
         let application_name = self.application_name.as_deref();
         let started_at = Timestamp::now();
 
-        with_retry(&self.retry, "list_workflows", move || async move {
+        with_retry(&self.retry_plan, "list_workflows", move || async move {
             self.run_single_statement_step(
                 caller,
                 step_names::LIST_WORKFLOWS,
@@ -5289,11 +5293,15 @@ impl SystemDatabase for PostgresSystemDatabase {
         // The retry wraps the whole walk. Unlike the cascade in `cancel_workflows`, every
         // statement here is a read, so restarting from the root reproduces the same answer —
         // there is nothing a failed attempt did that a later one needs to know about.
-        with_retry(&self.retry, "get_workflow_children", move || async move {
-            // One connection for the whole walk, rather than one per level from the pool.
-            let mut conn = self.pool.acquire().await?;
-            self.descendants_on(&mut conn, workflow_id).await
-        })
+        with_retry(
+            &self.retry_plan,
+            "get_workflow_children",
+            move || async move {
+                // One connection for the whole walk, rather than one per level from the pool.
+                let mut conn = self.pool.acquire().await?;
+                self.descendants_on(&mut conn, workflow_id).await
+            },
+        )
         .await
     }
 
@@ -5310,66 +5318,70 @@ impl SystemDatabase for PostgresSystemDatabase {
         );
         let (output, error) = outcome.columns();
 
-        with_retry(&self.retry, "record_workflow_outcome", move || async move {
-            let mut tx = pool.begin().await?;
+        with_retry(
+            &self.retry_plan,
+            "record_workflow_outcome",
+            move || async move {
+                let mut tx = pool.begin().await?;
 
-            // The `status = 'PENDING'` and owner predicates are the whole mechanism: an execution
-            // that has been superseded (presumed dead and recovered, resumed, or cancelled and
-            // resumed) finds zero rows updated, and learns it lost rather than clobbering the
-            // winner's result. The owner is cleared with the write, since no execution holds a
-            // finished workflow. It also makes this retry-safe — a
-            // retry after a lost acknowledgement finds its own write and reports
-            // `AlreadyFinished`, which is wrong only in that it is the caller's own outcome.
-            // Finishing releases the deduplication key.
-            // The unique index spans every status, so a key left on a finished row would be
-            // held forever and nothing could ever be submitted under it again.
-            //
-            // The legacy `output` and `error` columns are cleared rather than left alone. Readers
-            // fall back to them column by column, so a workflow that failed under the old layout
-            // and then succeeded — resumed, say — would otherwise go on reporting its old error
-            // beside its new output.
-            //
-            // The workflows suspended awaiting this one's result are woken with it.
-            let finish = sqlx::query(AssertSqlSafe(format!(
-                "UPDATE {workflow_table} SET status = $2, output = NULL, error = NULL, \
-                 updated_at = {NOW_MS_SQL}, completed_at = {NOW_MS_SQL}, \
-                 deduplication_id = NULL, owner_xid = NULL \
-                 WHERE workflow_uuid = $1 AND status = 'PENDING' \
-                   AND owner_xid = $3 \
-                 RETURNING {FINISHED_RETURNING}"
-            )))
-            .bind(workflow_id)
-            .bind(outcome.status().as_str())
-            .bind(owner_xid);
-            let updated = self.finish_workflows(&mut tx, finish).await?;
+                // The `status = 'PENDING'` and owner predicates are the whole mechanism: an execution
+                // that has been superseded (presumed dead and recovered, resumed, or cancelled and
+                // resumed) finds zero rows updated, and learns it lost rather than clobbering the
+                // winner's result. The owner is cleared with the write, since no execution holds a
+                // finished workflow. It also makes this retry-safe — a
+                // retry after a lost acknowledgement finds its own write and reports
+                // `AlreadyFinished`, which is wrong only in that it is the caller's own outcome.
+                // Finishing releases the deduplication key.
+                // The unique index spans every status, so a key left on a finished row would be
+                // held forever and nothing could ever be submitted under it again.
+                //
+                // The legacy `output` and `error` columns are cleared rather than left alone. Readers
+                // fall back to them column by column, so a workflow that failed under the old layout
+                // and then succeeded — resumed, say — would otherwise go on reporting its old error
+                // beside its new output.
+                //
+                // The workflows suspended awaiting this one's result are woken with it.
+                let finish = sqlx::query(AssertSqlSafe(format!(
+                    "UPDATE {workflow_table} SET status = $2, output = NULL, error = NULL, \
+                     updated_at = {NOW_MS_SQL}, completed_at = {NOW_MS_SQL}, \
+                     deduplication_id = NULL, owner_xid = NULL \
+                     WHERE workflow_uuid = $1 AND status = 'PENDING' \
+                       AND owner_xid = $3 \
+                     RETURNING {FINISHED_RETURNING}"
+                )))
+                .bind(workflow_id)
+                .bind(outcome.status().as_str())
+                .bind(owner_xid);
+                let updated = self.finish_workflows(&mut tx, finish).await?;
 
-            if updated.is_empty() {
-                tracing::debug!(
-                    workflow_id,
-                    "outcome not recorded; the workflow is no longer this run's to finish"
-                );
-                // Nothing written, so nothing to commit; dropping the transaction rolls it back.
-                return Ok(OutcomeWrite::AlreadyFinished);
-            }
+                if updated.is_empty() {
+                    tracing::debug!(
+                        workflow_id,
+                        "outcome not recorded; the workflow is no longer this run's to finish"
+                    );
+                    // Nothing written, so nothing to commit; dropping the transaction rolls it back.
+                    return Ok(OutcomeWrite::AlreadyFinished);
+                }
 
-            // The payload, in its own table and the same transaction, and only behind a status
-            // change that landed: an outcome that was refused leaves no orphan row behind. An
-            // upsert because a resumed or rewound workflow finishes more than once.
-            sqlx::query(AssertSqlSafe(format!(
-                "INSERT INTO {output_table} (workflow_uuid, output, error) VALUES ($1, $2, $3) \
-                 ON CONFLICT (workflow_uuid) DO UPDATE \
-                 SET output = EXCLUDED.output, error = EXCLUDED.error"
-            )))
-            .bind(workflow_id)
-            .bind(output)
-            .bind(error)
-            .execute(&mut *tx)
-            .await?;
+                // The payload, in its own table and the same transaction, and only behind a status
+                // change that landed: an outcome that was refused leaves no orphan row behind. An
+                // upsert because a resumed or rewound workflow finishes more than once.
+                sqlx::query(AssertSqlSafe(format!(
+                    "INSERT INTO {output_table} (workflow_uuid, output, error) VALUES ($1, $2, $3) \
+                     ON CONFLICT (workflow_uuid) DO UPDATE \
+                     SET output = EXCLUDED.output, error = EXCLUDED.error"
+                )))
+                .bind(workflow_id)
+                .bind(output)
+                .bind(error)
+                .execute(&mut *tx)
+                .await?;
 
-            test_hook!(crate::test_hooks::points::WORKFLOW_OUTCOME, workflow_id)?;
-            tx.commit().await?;
-            Ok(OutcomeWrite::Recorded)
-        })
+                test_hook!(crate::test_hooks::points::WORKFLOW_OUTCOME, workflow_id)?;
+                tx.commit().await?;
+                Ok(OutcomeWrite::Recorded)
+            },
+        )
         .await
         .map_err(Error::unrecorded)
     }
@@ -5400,24 +5412,28 @@ impl SystemDatabase for PostgresSystemDatabase {
         loop {
             // Inside the loop, so a transient failure is retried by the policy and a lasting one
             // reaches the caller rather than being swallowed by the wait.
-            let row = with_retry(&self.retry, "await_workflow_result", move || async move {
-                test_hook!(
-                    crate::test_hooks::points::AWAIT_WORKFLOW_RESULT,
-                    workflow_id
-                )?;
-                // Inside the retried region, so a poll that is backing off is not holding a permit
-                // for the length of its backoff. Released before the sleep below too, so a waiter
-                // parked between polls holds nothing: the cap bounds concurrent *queries*, and one
-                // that bounded concurrent waiters would deadlock at the first pool's worth of them.
-                let _permit = polling
-                    .acquire()
-                    .await
-                    .expect("the polling limiter is never closed");
-                Ok(sqlx::query(AssertSqlSafe(select.clone()))
-                    .bind(workflow_id)
-                    .fetch_optional(pool)
-                    .await?)
-            })
+            let row = with_retry(
+                &self.retry_plan,
+                "await_workflow_result",
+                move || async move {
+                    test_hook!(
+                        crate::test_hooks::points::AWAIT_WORKFLOW_RESULT,
+                        workflow_id
+                    )?;
+                    // Inside the retried region, so a poll that is backing off is not holding a permit
+                    // for the length of its backoff. Released before the sleep below too, so a waiter
+                    // parked between polls holds nothing: the cap bounds concurrent *queries*, and one
+                    // that bounded concurrent waiters would deadlock at the first pool's worth of them.
+                    let _permit = polling
+                        .acquire()
+                        .await
+                        .expect("the polling limiter is never closed");
+                    Ok(sqlx::query(AssertSqlSafe(select.clone()))
+                        .bind(workflow_id)
+                        .fetch_optional(pool)
+                        .await?)
+                },
+            )
             .await?;
 
             match row {
@@ -5507,19 +5523,23 @@ impl SystemDatabase for PostgresSystemDatabase {
             // Inside the loop, so a transient failure is retried by the policy and a lasting one
             // reaches the caller rather than being swallowed by the wait — as in
             // `await_workflow_result`, and the permit is taken and dropped on the same terms.
-            let row = with_retry(&self.retry, "await_first_workflow_id", move || async move {
-                for id in ids {
-                    test_hook!(crate::test_hooks::points::AWAIT_FIRST_WORKFLOW, id)?;
-                }
-                let _permit = polling
-                    .acquire()
-                    .await
-                    .expect("the polling limiter is never closed");
-                Ok(sqlx::query(AssertSqlSafe(select.clone()))
-                    .bind(ids)
-                    .fetch_optional(pool)
-                    .await?)
-            })
+            let row = with_retry(
+                &self.retry_plan,
+                "await_first_workflow_id",
+                move || async move {
+                    for id in ids {
+                        test_hook!(crate::test_hooks::points::AWAIT_FIRST_WORKFLOW, id)?;
+                    }
+                    let _permit = polling
+                        .acquire()
+                        .await
+                        .expect("the polling limiter is never closed");
+                    Ok(sqlx::query(AssertSqlSafe(select.clone()))
+                        .bind(ids)
+                        .fetch_optional(pool)
+                        .await?)
+                },
+            )
             .await?;
 
             if let Some(row) = row {
@@ -5571,7 +5591,7 @@ impl SystemDatabase for PostgresSystemDatabase {
             // would otherwise copy every outstanding id once per interval.
             let ids: Vec<&str> = outstanding.iter().map(String::as_str).collect();
             let ids = &ids;
-            let settled = with_retry(&self.retry, "await_workflow_ids", move || async move {
+            let settled = with_retry(&self.retry_plan, "await_workflow_ids", move || async move {
                 let _permit = polling
                     .acquire()
                     .await
@@ -5632,7 +5652,7 @@ impl SystemDatabase for PostgresSystemDatabase {
         let workflow_table = workflow_table.as_str();
         let started_at = Timestamp::now();
 
-        with_retry(&self.retry, "set_workflow_delay", move || async move {
+        with_retry(&self.retry_plan, "set_workflow_delay", move || async move {
             self.run_single_statement_step(
                 caller,
                 step_names::SET_WORKFLOW_DELAY,
@@ -5686,7 +5706,7 @@ impl SystemDatabase for PostgresSystemDatabase {
         let started_at = Timestamp::now();
 
         with_retry(
-            &self.retry,
+            &self.retry_plan,
             "update_workflow_attributes",
             move || async move {
                 // One workflow is one statement, which is all or nothing by itself.
@@ -5738,37 +5758,41 @@ impl SystemDatabase for PostgresSystemDatabase {
         let (workflow_table, pool) = (workflow_table.as_str(), &self.pool);
         let application_name = self.application_name.as_deref();
 
-        with_retry(&self.retry, "reenqueue_for_recovery", move || async move {
-            // `started_at_epoch_ms` is cleared because the row has not started yet — leaving the
-            // dead run's start time would make the queue wait look like execution. `owner_xid` is
-            // cleared because the dead run no longer owns it: should it still be writing, its next
-            // write is refused, and the claim that dequeues the row writes its own token.
-            //
-            // `NULLIF` is for rows this crate did not write: older SDK versions stored "not
-            // queued" as the empty string rather than NULL, and without it
-            // such a row would keep `''` as its queue name and never be polled by anything.
-            let moved: Vec<String> = sqlx::query_scalar(AssertSqlSafe(format!(
-                "UPDATE {workflow_table} \
-                 SET status = 'ENQUEUED', \
-                     started_at_epoch_ms = NULL, \
-                     owner_xid = NULL, \
-                     updated_at = {NOW_MS_SQL}, \
-                     queue_name = COALESCE(NULLIF(queue_name, ''), $1) \
-                 WHERE status = 'PENDING' \
-                   AND executor_id = ANY($2) \
-                   AND ($3::text IS NULL OR application_version = $3) \
-                   AND {application_scope} \
-                 RETURNING workflow_uuid",
-                application_scope = application_scope_sql(4),
-            )))
-            .bind(recovery_queue)
-            .bind(executor_ids)
-            .bind(application_version)
-            .bind(application_name)
-            .fetch_all(pool)
-            .await?;
-            Ok(moved)
-        })
+        with_retry(
+            &self.retry_plan,
+            "reenqueue_for_recovery",
+            move || async move {
+                // `started_at_epoch_ms` is cleared because the row has not started yet — leaving the
+                // dead run's start time would make the queue wait look like execution. `owner_xid` is
+                // cleared because the dead run no longer owns it: should it still be writing, its next
+                // write is refused, and the claim that dequeues the row writes its own token.
+                //
+                // `NULLIF` is for rows this crate did not write: older SDK versions stored "not
+                // queued" as the empty string rather than NULL, and without it
+                // such a row would keep `''` as its queue name and never be polled by anything.
+                let moved: Vec<String> = sqlx::query_scalar(AssertSqlSafe(format!(
+                    "UPDATE {workflow_table} \
+                     SET status = 'ENQUEUED', \
+                         started_at_epoch_ms = NULL, \
+                         owner_xid = NULL, \
+                         updated_at = {NOW_MS_SQL}, \
+                         queue_name = COALESCE(NULLIF(queue_name, ''), $1) \
+                     WHERE status = 'PENDING' \
+                       AND executor_id = ANY($2) \
+                       AND ($3::text IS NULL OR application_version = $3) \
+                       AND {application_scope} \
+                     RETURNING workflow_uuid",
+                    application_scope = application_scope_sql(4),
+                )))
+                .bind(recovery_queue)
+                .bind(executor_ids)
+                .bind(application_version)
+                .bind(application_name)
+                .fetch_all(pool)
+                .await?;
+                Ok(moved)
+            },
+        )
         .await
     }
 
@@ -5782,46 +5806,54 @@ impl SystemDatabase for PostgresSystemDatabase {
         }
         let workflow_table = &self.tables.workflow_status;
         let (workflow_table, pool) = (workflow_table.as_str(), &self.pool);
-        with_retry(&self.retry, "dead_letter_workflows", move || async move {
-            // In a transaction with the wake of the workflows suspended awaiting their results.
-            let mut tx = pool.begin().await?;
-            let dead_letter = sqlx::query(AssertSqlSafe(format!(
-                "UPDATE {workflow_table} \
-                 SET status = 'MAX_RECOVERY_ATTEMPTS_EXCEEDED', owner_xid = NULL, \
-                     deduplication_id = NULL, started_at_epoch_ms = NULL, \
-                     updated_at = {NOW_MS_SQL}, completed_at = {NOW_MS_SQL} \
-                 WHERE workflow_uuid = ANY($1) AND status = 'PENDING' \
-                   AND recovery_attempts >= $2 \
-                 RETURNING {FINISHED_RETURNING}"
-            )))
-            .bind(workflow_ids)
-            .bind(min_recovery_attempts);
-            let ids = self.finish_workflows(&mut tx, dead_letter).await?;
-            tx.commit().await?;
-            Ok(ids)
-        })
+        with_retry(
+            &self.retry_plan,
+            "dead_letter_workflows",
+            move || async move {
+                // In a transaction with the wake of the workflows suspended awaiting their results.
+                let mut tx = pool.begin().await?;
+                let dead_letter = sqlx::query(AssertSqlSafe(format!(
+                    "UPDATE {workflow_table} \
+                     SET status = 'MAX_RECOVERY_ATTEMPTS_EXCEEDED', owner_xid = NULL, \
+                         deduplication_id = NULL, started_at_epoch_ms = NULL, \
+                         updated_at = {NOW_MS_SQL}, completed_at = {NOW_MS_SQL} \
+                     WHERE workflow_uuid = ANY($1) AND status = 'PENDING' \
+                       AND recovery_attempts >= $2 \
+                     RETURNING {FINISHED_RETURNING}"
+                )))
+                .bind(workflow_ids)
+                .bind(min_recovery_attempts);
+                let ids = self.finish_workflows(&mut tx, dead_letter).await?;
+                tx.commit().await?;
+                Ok(ids)
+            },
+        )
         .await
     }
 
     async fn cancel_if_timed_out(&self, workflow_id: &str, owner_xid: &str) -> Result<bool, Error> {
         let workflow_table = &self.tables.workflow_status;
         let (workflow_table, pool) = (workflow_table.as_str(), &self.pool);
-        with_retry(&self.retry, "cancel_if_timed_out", move || async move {
-            // In a transaction with the wake of the workflows suspended awaiting its result.
-            let mut tx = pool.begin().await?;
-            let cancel = sqlx::query(AssertSqlSafe(format!(
-                "UPDATE {workflow_table} SET {set} \
-                 WHERE workflow_uuid = $1 AND owner_xid = $2 AND {timed_out} \
-                 RETURNING {FINISHED_RETURNING}",
-                set = cancelled_set_sql(),
-                timed_out = timed_out_where_sql(),
-            )))
-            .bind(workflow_id)
-            .bind(owner_xid);
-            let moved = self.finish_workflows(&mut tx, cancel).await?;
-            tx.commit().await?;
-            Ok(!moved.is_empty())
-        })
+        with_retry(
+            &self.retry_plan,
+            "cancel_if_timed_out",
+            move || async move {
+                // In a transaction with the wake of the workflows suspended awaiting its result.
+                let mut tx = pool.begin().await?;
+                let cancel = sqlx::query(AssertSqlSafe(format!(
+                    "UPDATE {workflow_table} SET {set} \
+                     WHERE workflow_uuid = $1 AND owner_xid = $2 AND {timed_out} \
+                     RETURNING {FINISHED_RETURNING}",
+                    set = cancelled_set_sql(),
+                    timed_out = timed_out_where_sql(),
+                )))
+                .bind(workflow_id)
+                .bind(owner_xid);
+                let moved = self.finish_workflows(&mut tx, cancel).await?;
+                tx.commit().await?;
+                Ok(!moved.is_empty())
+            },
+        )
         .await
     }
 
@@ -5831,7 +5863,7 @@ impl SystemDatabase for PostgresSystemDatabase {
         let application_name = self.application_name.as_deref();
 
         with_retry(
-            &self.retry,
+            &self.retry_plan,
             "cancel_timed_out_workflows",
             move || async move {
                 // The cutoff is read per attempt, so a retry cancels whatever has since expired.
@@ -5858,7 +5890,7 @@ impl SystemDatabase for PostgresSystemDatabase {
         // what lets an application take over work an unnamed client enqueued.
 
         with_retry(
-            &self.retry,
+            &self.retry_plan,
             "transition_delayed_workflows",
             move || async move {
                 // The cutoff is the database clock, the one this layer resolves every relative
@@ -5917,7 +5949,7 @@ impl SystemDatabase for PostgresSystemDatabase {
         // from a tree nothing has moved. That is what lets the ids simply accumulate in a local:
         // without the transaction a failed attempt would leave part of the tree cancelled and
         // invisible to the next one, and the ids would have to survive the retry in a `Mutex`.
-        let cancelled = with_retry(&self.retry, "cancel_workflows", move || async move {
+        let cancelled = with_retry(&self.retry_plan, "cancel_workflows", move || async move {
             self.run_transactional_step(
                 caller,
                 step_names::CANCEL_WORKFLOW,
@@ -6023,7 +6055,7 @@ impl SystemDatabase for PostgresSystemDatabase {
         let workflow_table = self.tables.workflow_status.as_str();
         let started_at = Timestamp::now();
 
-        with_retry(&self.retry, "resume_workflows", move || async move {
+        with_retry(&self.retry_plan, "resume_workflows", move || async move {
             self.run_transactional_step(
                 caller,
                 step_names::RESUME_WORKFLOW,
@@ -6104,7 +6136,7 @@ impl SystemDatabase for PostgresSystemDatabase {
         let tables = &self.tables;
         let started_at = Timestamp::now();
 
-        with_retry(&self.retry, "delete_workflows", move || async move {
+        with_retry(&self.retry_plan, "delete_workflows", move || async move {
             self.run_transactional_step(
                 caller,
                 step_names::DELETE_WORKFLOW,
@@ -6344,7 +6376,7 @@ impl SystemDatabase for PostgresSystemDatabase {
         let workflow_table = self.tables.workflow_status.as_str();
         let started_at = Timestamp::now();
 
-        with_retry(&self.retry, "rewind_workflows", move || async move {
+        with_retry(&self.retry_plan, "rewind_workflows", move || async move {
             self.run_transactional_step(
                 caller,
                 step_names::REWIND_WORKFLOW,
@@ -6591,7 +6623,7 @@ impl SystemDatabase for PostgresSystemDatabase {
         step_name: &str,
     ) -> Result<Option<StepRecord>, Error> {
         let pool = &self.pool;
-        with_retry(&self.retry, "check_step", move || async move {
+        with_retry(&self.retry_plan, "check_step", move || async move {
             let mut conn = pool.acquire().await?;
             let found = self
                 .check_step_on(&mut conn, workflow_id, step_id, step_name)
@@ -6613,46 +6645,50 @@ impl SystemDatabase for PostgresSystemDatabase {
         let (workflow_table, steps_table, pool) =
             (workflow_table.as_str(), steps_table.as_str(), &self.pool);
 
-        with_retry(&self.retry, "check_step_at_or_after", move || async move {
-            // One statement, so the status and the step come from one snapshot, as in
-            // `check_step_on`. The step is one entry of the `(workflow_uuid, function_id)` primary
-            // key. **Its subquery names `$1` rather than correlating on `s.workflow_uuid`**:
-            // CockroachDB decorrelates a `LATERAL` into a join and applies the `LIMIT` after it,
-            // decoding every step from the position to the end of the history, which on a replayed
-            // patch is the rest of the workflow. Uncorrelated, the limit stays in the scan on both
-            // databases.
-            let row = sqlx::query(AssertSqlSafe(format!(
-                "SELECT s.status, o.function_id, o.function_name \
-                 FROM {workflow_table} s \
-                 LEFT JOIN ( \
-                   SELECT function_id, function_name FROM {steps_table} \
-                   WHERE workflow_uuid = $1 AND function_id >= $2 \
-                   ORDER BY function_id LIMIT 1 \
-                 ) o ON TRUE \
-                 WHERE s.workflow_uuid = $1"
-            )))
-            .bind(workflow_id)
-            .bind(step_id)
-            .fetch_optional(pool)
-            .await?;
+        with_retry(
+            &self.retry_plan,
+            "check_step_at_or_after",
+            move || async move {
+                // One statement, so the status and the step come from one snapshot, as in
+                // `check_step_on`. The step is one entry of the `(workflow_uuid, function_id)` primary
+                // key. **Its subquery names `$1` rather than correlating on `s.workflow_uuid`**:
+                // CockroachDB decorrelates a `LATERAL` into a join and applies the `LIMIT` after it,
+                // decoding every step from the position to the end of the history, which on a replayed
+                // patch is the rest of the workflow. Uncorrelated, the limit stays in the scan on both
+                // databases.
+                let row = sqlx::query(AssertSqlSafe(format!(
+                    "SELECT s.status, o.function_id, o.function_name \
+                     FROM {workflow_table} s \
+                     LEFT JOIN ( \
+                       SELECT function_id, function_name FROM {steps_table} \
+                       WHERE workflow_uuid = $1 AND function_id >= $2 \
+                       ORDER BY function_id LIMIT 1 \
+                     ) o ON TRUE \
+                     WHERE s.workflow_uuid = $1"
+                )))
+                .bind(workflow_id)
+                .bind(step_id)
+                .fetch_optional(pool)
+                .await?;
 
-            let Some(row) = row else {
-                return Err(Error::NonExistentWorkflow {
-                    workflow_ids: vec![workflow_id.to_owned()],
-                });
-            };
-            let status: String = row.try_get("status")?;
-            if status == WorkflowState::Cancelled.as_str() {
-                return Err(Error::WorkflowCancelled {
-                    workflow_id: workflow_id.to_owned(),
-                });
-            }
-            // `function_id` is `NOT NULL` in the table, so a NULL is the join finding nothing.
-            let Some(found) = row.try_get::<Option<i32>, _>("function_id")? else {
-                return Ok(None);
-            };
-            Ok(Some((found, row.try_get("function_name")?)))
-        })
+                let Some(row) = row else {
+                    return Err(Error::WorkflowConflict {
+                        workflow_id: workflow_id.to_owned(),
+                    });
+                };
+                let status: String = row.try_get("status")?;
+                if status == WorkflowState::Cancelled.as_str() {
+                    return Err(Error::WorkflowCancelled {
+                        workflow_id: workflow_id.to_owned(),
+                    });
+                }
+                // `function_id` is `NOT NULL` in the table, so a NULL is the join finding nothing.
+                let Some(found) = row.try_get::<Option<i32>, _>("function_id")? else {
+                    return Ok(None);
+                };
+                Ok(Some((found, row.try_get("function_name")?)))
+            },
+        )
         .await
         .map_err(Error::unrecorded)
     }
@@ -6668,7 +6704,7 @@ impl SystemDatabase for PostgresSystemDatabase {
         owner_xid: &str,
     ) -> Result<(), Error> {
         let pool = &self.pool;
-        with_retry(&self.retry, "record_step", move || async move {
+        with_retry(&self.retry_plan, "record_step", move || async move {
             let mut tx = pool.begin().await?;
             self.check_owner_on(
                 &mut tx,
@@ -6710,30 +6746,34 @@ impl SystemDatabase for PostgresSystemDatabase {
     ) -> Result<(), Error> {
         refuse_nul("child_workflow_id", child_workflow_id)?;
         let pool = &self.pool;
-        with_retry(&self.retry, "record_child_result", move || async move {
-            let mut tx = pool.begin().await?;
-            self.check_owner_on(
-                &mut tx,
-                WorkflowOwner {
-                    workflow_id: parent_workflow_id,
-                    owner_xid,
-                },
-            )
-            .await?;
-            self.record_step_on(
-                &mut tx,
-                parent_workflow_id,
-                step_id,
-                step_names::GET_RESULT,
-                outcome,
-                serialization,
-                timing,
-                Some(child_workflow_id),
-            )
-            .await?;
-            tx.commit().await?;
-            Ok(())
-        })
+        with_retry(
+            &self.retry_plan,
+            "record_child_result",
+            move || async move {
+                let mut tx = pool.begin().await?;
+                self.check_owner_on(
+                    &mut tx,
+                    WorkflowOwner {
+                        workflow_id: parent_workflow_id,
+                        owner_xid,
+                    },
+                )
+                .await?;
+                self.record_step_on(
+                    &mut tx,
+                    parent_workflow_id,
+                    step_id,
+                    step_names::GET_RESULT,
+                    outcome,
+                    serialization,
+                    timing,
+                    Some(child_workflow_id),
+                )
+                .await?;
+                tx.commit().await?;
+                Ok(())
+            },
+        )
         .await
         .map_err(Error::unrecorded)
     }
@@ -6750,24 +6790,33 @@ impl SystemDatabase for PostgresSystemDatabase {
         let steps_table = self.tables.operation_outputs.as_str();
         let started_at = Timestamp::now();
 
-        with_retry(&self.retry, "list_workflow_steps", move || async move {
-            self.run_single_statement_step(
-                caller,
-                step_names::LIST_WORKFLOW_STEPS,
-                started_at,
-                |mut conn| async move {
-                    let mut q =
-                        step_listing_query(steps_table, workflow_id, load_output, limit, offset);
-                    let rows = q.build().fetch_all(&mut *conn).await?;
-                    let steps: Vec<StepRecord> = rows
-                        .iter()
-                        .map(|r| step_from_row(r, workflow_id))
-                        .collect::<Result<_, _>>()?;
-                    Ok((conn, steps))
-                },
-            )
-            .await
-        })
+        with_retry(
+            &self.retry_plan,
+            "list_workflow_steps",
+            move || async move {
+                self.run_single_statement_step(
+                    caller,
+                    step_names::LIST_WORKFLOW_STEPS,
+                    started_at,
+                    |mut conn| async move {
+                        let mut q = step_listing_query(
+                            steps_table,
+                            workflow_id,
+                            load_output,
+                            limit,
+                            offset,
+                        );
+                        let rows = q.build().fetch_all(&mut *conn).await?;
+                        let steps: Vec<StepRecord> = rows
+                            .iter()
+                            .map(|r| step_from_row(r, workflow_id))
+                            .collect::<Result<_, _>>()?;
+                        Ok((conn, steps))
+                    },
+                )
+                .await
+            },
+        )
         .await
     }
 
@@ -6890,7 +6939,7 @@ impl SystemDatabase for PostgresSystemDatabase {
         let notifications_table = &self.tables.notifications;
         let (notifications_table, pool) = (notifications_table.as_str(), &self.pool);
 
-        with_retry(&self.retry, "get_all_notifications", move || async move {
+        with_retry(&self.retry_plan, "get_all_notifications", move || async move {
             // `consumed` rather than a delete on receive, so this reports everything the workflow
             // was sent and not merely what is still waiting.
             let rows = sqlx::query(AssertSqlSafe(format!(
@@ -6927,7 +6976,7 @@ impl SystemDatabase for PostgresSystemDatabase {
         let events_table = &self.tables.workflow_events;
         let (events_table, pool) = (events_table.as_str(), &self.pool);
 
-        with_retry(&self.retry, "get_all_events", move || async move {
+        with_retry(&self.retry_plan, "get_all_events", move || async move {
             // Ordered by key, which the table does not do for us: its primary key is
             // `(workflow_uuid, key)`, so this is a range scan that happens to be sorted, but
             // saying so keeps the result stable if that ever changes.
@@ -6992,7 +7041,7 @@ impl SystemDatabase for PostgresSystemDatabase {
         }
         let end = i64::from(offset) + i64::from(limit);
 
-        with_retry(&self.retry, "read_stream_values", move || async move {
+        with_retry(&self.retry_plan, "read_stream_values", move || async move {
             // A reader calls this once per page and then once per interval while it waits, so it
             // is a poll like the others and is capped like them. Inside the retried region, so a
             // call that is backing off is not holding a permit through its backoff.
@@ -7108,29 +7157,34 @@ impl SystemDatabase for PostgresSystemDatabase {
         let streams_table = &self.tables.streams;
         let (streams_table, pool) = (streams_table.as_str(), &self.pool);
 
-        with_retry(&self.retry, "get_all_stream_entries", move || async move {
-            // `"offset"` is quoted because it is a reserved word, and ordering by it is what
-            // makes the result a stream rather than a bag.
-            let rows = sqlx::query(AssertSqlSafe(format!(
-                "SELECT key, \"offset\", value, serialization, function_id FROM {streams_table} \
-                 WHERE workflow_uuid = $1 ORDER BY key, \"offset\""
-            )))
-            .bind(workflow_id)
-            .fetch_all(pool)
-            .await?;
+        with_retry(
+            &self.retry_plan,
+            "get_all_stream_entries",
+            move || async move {
+                // `"offset"` is quoted because it is a reserved word, and ordering by it is what
+                // makes the result a stream rather than a bag.
+                let rows = sqlx::query(AssertSqlSafe(format!(
+                    "SELECT key, \"offset\", value, serialization, function_id \
+                     FROM {streams_table} \
+                     WHERE workflow_uuid = $1 ORDER BY key, \"offset\""
+                )))
+                .bind(workflow_id)
+                .fetch_all(pool)
+                .await?;
 
-            rows.iter()
-                .map(|row| {
-                    Ok(StreamRecord {
-                        key: row.try_get("key")?,
-                        offset: row.try_get("offset")?,
-                        value: row.try_get("value")?,
-                        serialization: row.try_get("serialization")?,
-                        step_id: row.try_get("function_id")?,
+                rows.iter()
+                    .map(|row| {
+                        Ok(StreamRecord {
+                            key: row.try_get("key")?,
+                            offset: row.try_get("offset")?,
+                            value: row.try_get("value")?,
+                            serialization: row.try_get("serialization")?,
+                            step_id: row.try_get("function_id")?,
+                        })
                     })
-                })
-                .collect()
-        })
+                    .collect()
+            },
+        )
         .await
     }
 
@@ -7151,7 +7205,7 @@ impl SystemDatabase for PostgresSystemDatabase {
         let application_name = application_name.or(self.application_name.as_deref());
 
         with_retry(
-            &self.retry,
+            &self.retry_plan,
             "create_application_version",
             move || async move {
                 let mut tx = pool.begin().await?;
@@ -7228,7 +7282,7 @@ impl SystemDatabase for PostgresSystemDatabase {
         let application_name = self.application_name.as_deref();
 
         with_retry(
-            &self.retry,
+            &self.retry_plan,
             "list_application_versions",
             move || async move {
                 let rows = sqlx::query(AssertSqlSafe(format!(
@@ -7256,7 +7310,7 @@ impl SystemDatabase for PostgresSystemDatabase {
         let application_name = application_name.or(self.application_name.as_deref());
 
         with_retry(
-            &self.retry,
+            &self.retry_plan,
             "get_latest_application_version",
             move || async move {
                 let row = latest_version_query(versions_table, application_name)
@@ -7280,7 +7334,7 @@ impl SystemDatabase for PostgresSystemDatabase {
         let application_name = application_name.or(self.application_name.as_deref());
 
         with_retry(
-            &self.retry,
+            &self.retry_plan,
             "promote_application_version",
             move || async move {
                 let mut tx = pool.begin().await?;
@@ -7359,7 +7413,7 @@ impl SystemDatabase for PostgresSystemDatabase {
         let pool = &self.pool;
         let application_name = queue.application_name.or(self.application_name.as_deref());
 
-        with_retry(&self.retry, "upsert_queue", move || async move {
+        with_retry(&self.retry_plan, "upsert_queue", move || async move {
             let mut tx = pool.begin().await?;
 
             // A peer holding the name is refused in either mode: the name is the queue's address,
@@ -7637,8 +7691,8 @@ impl SystemDatabase for PostgresSystemDatabase {
         // row lock a peer holds, or on CockroachDB a serialization failure — and its caller's
         // answer to a lost one, poll again later or skip this partition, is the right one, which a
         // replay underneath it would hide.
-        let retry = self.retry.without_conflict_replay();
-        with_retry(&retry, "start_queued_workflows", move || async move {
+        let plan = self.retry_plan.without_conflict_replay();
+        with_retry(&plan, "start_queued_workflows", move || async move {
             let mut tx = pool.begin_with(begin).await?;
 
             if let Some((key, stop)) = claim_lock {
@@ -7883,7 +7937,7 @@ impl SystemDatabase for PostgresSystemDatabase {
         let pool = &self.pool;
         let application_name = self.application_name.as_deref();
         with_retry(
-            &self.retry,
+            &self.retry_plan,
             "count_pending_queue_workflows",
             move || async move {
                 let pending: i64 = sqlx::query_scalar(AssertSqlSafe(format!(
@@ -7914,29 +7968,33 @@ impl SystemDatabase for PostgresSystemDatabase {
         );
         let eligible_predicate = eligible_predicate.as_str();
 
-        with_retry(&self.retry, "get_queue_partitions", move || async move {
-            // A loose index scan, not `SELECT DISTINCT`. Neither backend can skip to the next
-            // distinct value inside a plain distinct, so it degenerates into reading every
-            // enqueued row; each step of this recursion is one seek on
-            // `idx_workflow_status_partition_dequeue_v3`, so the cost follows the number of
-            // partitions rather than the depth of the backlog.
-            let partitions: Vec<String> = sqlx::query_scalar(AssertSqlSafe(format!(
-                "WITH RECURSIVE partitions AS ( \
-                   (SELECT MIN(queue_partition_key) AS pk FROM {workflow_table} \
-                     WHERE {eligible_predicate} AND queue_partition_key IS NOT NULL) \
-                   UNION ALL \
-                   (SELECT (SELECT MIN(queue_partition_key) FROM {workflow_table} \
-                             WHERE {eligible_predicate} AND queue_partition_key > partitions.pk) \
-                    FROM partitions WHERE partitions.pk IS NOT NULL) \
-                 ) \
-                 SELECT pk FROM partitions WHERE pk IS NOT NULL"
-            )))
-            .bind(queue_name)
-            .bind(application_name)
-            .fetch_all(pool)
-            .await?;
-            Ok(partitions)
-        })
+        with_retry(
+            &self.retry_plan,
+            "get_queue_partitions",
+            move || async move {
+                // A loose index scan, not `SELECT DISTINCT`. Neither backend can skip to the next
+                // distinct value inside a plain distinct, so it degenerates into reading every
+                // enqueued row; each step of this recursion is one seek on
+                // `idx_workflow_status_partition_dequeue_v3`, so the cost follows the number of
+                // partitions rather than the depth of the backlog.
+                let partitions: Vec<String> = sqlx::query_scalar(AssertSqlSafe(format!(
+                    "WITH RECURSIVE partitions AS ( \
+                       (SELECT MIN(queue_partition_key) AS pk FROM {workflow_table} \
+                         WHERE {eligible_predicate} AND queue_partition_key IS NOT NULL) \
+                       UNION ALL \
+                       (SELECT (SELECT MIN(queue_partition_key) FROM {workflow_table} \
+                                 WHERE {eligible_predicate} AND queue_partition_key > partitions.pk) \
+                        FROM partitions WHERE partitions.pk IS NOT NULL) \
+                     ) \
+                     SELECT pk FROM partitions WHERE pk IS NOT NULL"
+                )))
+                .bind(queue_name)
+                .bind(application_name)
+                .fetch_all(pool)
+                .await?;
+                Ok(partitions)
+            },
+        )
         .await
     }
 
@@ -8055,13 +8113,13 @@ impl SystemDatabase for PostgresSystemDatabase {
 
         // Conflicts are not replayed, as in `start_queued_workflows`: losing a race is the caller's
         // to answer.
-        let retry = self.retry.without_conflict_replay();
+        let plan = self.retry_plan.without_conflict_replay();
 
         // **The walk takes no lock and claims nothing.** It finds the partitions worth claiming
         // from — idle, with a head this executor may run — and each batch below picks their heads
         // again under its locks.
         let (is_latest, partitions) = with_retry(
-            &retry,
+            &plan,
             "start_queued_partitioned_workflows",
             move || async move {
                 let mut tx = pool.begin().await?;
@@ -8135,24 +8193,16 @@ impl SystemDatabase for PostgresSystemDatabase {
         // **One short transaction per batch**, so a sweep holds at most a batch's locks, and only
         // while it claims that batch: a peer's sweep waits for none of them, it passes them by.
         //
-        // **Only the first batch waits out a lost connection.** Once a batch has committed, its
-        // claims are `PENDING` and reach dispatch only when this sweep returns, so a later batch
-        // that blocked on a connection failure would hold them back for as long as the database
-        // is away. A later batch reports the failure instead, and the sweep returns what it has.
-        let later_batch_retry = RetryPolicy {
-            retry_connection_errors: false,
-            ..retry
-        };
+        // **A later batch waits out a lost connection, as every batch does.** The claims earlier
+        // batches committed wait with it, `PENDING` and undispatched, since they reach dispatch
+        // only when this sweep returns. Dispatch would wait for the database too, unless the
+        // failure is one only this batch meets.
         let mut started: Vec<String> = Vec::new();
         for batch in partitions.chunks(self.partition_batch_size.get()) {
             let lock_ids: Vec<i32> = batch.iter().map(|pk| partition_claim_lock_id(pk)).collect();
             let (version_predicate, lock_ids) = (version_predicate.as_str(), lock_ids.as_slice());
             let claimed = with_retry(
-                if started.is_empty() {
-                    &retry
-                } else {
-                    &later_batch_retry
-                },
+                &plan,
                 "start_queued_partitioned_workflows",
                 move || async move {
                     let mut tx = pool.begin_with(begin_batch).await?;
@@ -8322,8 +8372,9 @@ impl SystemDatabase for PostgresSystemDatabase {
                 Ok(claimed) => started.extend(claimed),
                 // **Earlier batches committed, and their claims must reach dispatch**: a claimed
                 // row nobody dispatches stays `PENDING` until recovery, and gates its partition
-                // the whole time. So the sweep stops here and returns them; the next poll retries
-                // the rest.
+                // the whole time. So a batch that a peer won, or that failed for a reason waiting
+                // won't fix, stops the sweep here and returns them; the next poll retries the
+                // rest. A lost connection never lands here, since `with_retry` waits it out.
                 Err(error) if !started.is_empty() => {
                     if matches!(
                         &error,
@@ -8371,7 +8422,7 @@ impl SystemDatabase for PostgresSystemDatabase {
         let pool = &self.pool;
 
         let read = with_retry(
-            &self.retry,
+            &self.retry_plan,
             "get_deduplication_key_holder",
             move || async move {
                 test_hook!(
@@ -8441,7 +8492,7 @@ impl SystemDatabase for PostgresSystemDatabase {
         let queues_table = self.tables.queues.as_str();
         let pool = &self.pool;
 
-        with_retry(&self.retry, "get_queue", move || async move {
+        with_retry(&self.retry_plan, "get_queue", move || async move {
             let row = sqlx::query(AssertSqlSafe(format!(
                 "SELECT {QUEUE_COLUMNS} FROM {queues_table} WHERE name = $1"
             )))
@@ -8459,7 +8510,7 @@ impl SystemDatabase for PostgresSystemDatabase {
         let pool = &self.pool;
         let application_name = self.application_name.as_deref();
 
-        with_retry(&self.retry, "list_queues", move || async move {
+        with_retry(&self.retry_plan, "list_queues", move || async move {
             let mut q = sqlx::QueryBuilder::<sqlx::Postgres>::new("SELECT ");
             q.push(QUEUE_COLUMNS).push(" FROM ").push(queues_table);
             push_app_scope(&mut q, applications, application_name, |q, sql| {
@@ -8484,7 +8535,7 @@ impl SystemDatabase for PostgresSystemDatabase {
         let queues_table = self.tables.queues.as_str();
         let pool = &self.pool;
 
-        with_retry(&self.retry, "update_queue", move || async move {
+        with_retry(&self.retry_plan, "update_queue", move || async move {
             let mut tx = pool.begin().await?;
 
             // `FOR UPDATE` rather than a stricter isolation level: the row is held for the rest of
@@ -8611,7 +8662,7 @@ impl SystemDatabase for PostgresSystemDatabase {
         let started_at = Timestamp::now();
 
         with_retry(
-            &self.retry,
+            &self.retry_plan,
             "debounce_delayed_workflow",
             move || async move {
                 // A replay reports what the first run decided, which the wrapper handles: bouncing
@@ -8760,7 +8811,7 @@ impl SystemDatabase for PostgresSystemDatabase {
         let queues_table = self.tables.queues.as_str();
         let pool = &self.pool;
 
-        with_retry(&self.retry, "delete_queue", move || async move {
+        with_retry(&self.retry_plan, "delete_queue", move || async move {
             sqlx::query(AssertSqlSafe(format!(
                 "DELETE FROM {queues_table} WHERE name = $1"
             )))
@@ -8790,7 +8841,7 @@ impl SystemDatabase for PostgresSystemDatabase {
         let schedule_id = schedule_id.as_str();
         let started_at = Timestamp::now();
 
-        with_retry(&self.retry, "create_schedule", move || async move {
+        with_retry(&self.retry_plan, "create_schedule", move || async move {
             self.run_transactional_step(
                 caller,
                 step_names::CREATE_SCHEDULE,
@@ -8878,7 +8929,7 @@ impl SystemDatabase for PostgresSystemDatabase {
         let schedule_id = schedule_id.as_str();
         let started_at = Timestamp::now();
 
-        with_retry(&self.retry, "upsert_schedule", move || async move {
+        with_retry(&self.retry_plan, "upsert_schedule", move || async move {
             self.run_transactional_step(
                 caller,
                 step_names::UPSERT_SCHEDULE,
@@ -8903,7 +8954,7 @@ impl SystemDatabase for PostgresSystemDatabase {
         let schedules_table = self.tables.workflow_schedules.as_str();
         let started_at = Timestamp::now();
 
-        with_retry(&self.retry, "get_schedule", move || async move {
+        with_retry(&self.retry_plan, "get_schedule", move || async move {
             // A read is a step too: a workflow that branches on a schedule has to see the same
             // schedule on replay, whatever an operator changed in between.
             self.run_single_statement_step(
@@ -8942,7 +8993,7 @@ impl SystemDatabase for PostgresSystemDatabase {
             .collect();
         let ids = ids.as_slice();
 
-        with_retry(&self.retry, "apply_schedules", move || async move {
+        with_retry(&self.retry_plan, "apply_schedules", move || async move {
             let mut tx = pool.begin().await?;
             for (schedule, schedule_id) in schedules.iter().zip(ids) {
                 self.upsert_schedule_on(&mut tx, schedule, schedule_id)
@@ -8967,7 +9018,7 @@ impl SystemDatabase for PostgresSystemDatabase {
         let statuses = statuses.as_slice();
         let started_at = Timestamp::now();
 
-        with_retry(&self.retry, "list_schedules", move || async move {
+        with_retry(&self.retry_plan, "list_schedules", move || async move {
             self.run_single_statement_step(
                 caller,
                 step_names::LIST_SCHEDULES,
@@ -9027,7 +9078,7 @@ impl SystemDatabase for PostgresSystemDatabase {
         let schedules_table = self.tables.workflow_schedules.as_str();
         let started_at = Timestamp::now();
 
-        with_retry(&self.retry, "update_schedule", move || async move {
+        with_retry(&self.retry_plan, "update_schedule", move || async move {
             self.run_single_statement_step(
                 caller,
                 step_names::UPDATE_SCHEDULE,
@@ -9105,31 +9156,40 @@ impl SystemDatabase for PostgresSystemDatabase {
         };
         let started_at = Timestamp::now();
 
-        with_retry(&self.retry, "set_schedule_status", move || async move {
-            self.run_single_statement_step(caller, step_name, started_at, |mut conn| async move {
-                let updated = sqlx::query(AssertSqlSafe(format!(
-                    "UPDATE {schedules_table} SET status = $2 WHERE schedule_name = $1"
-                )))
-                .bind(name)
-                .bind(status.as_str())
-                .execute(&mut *conn)
-                .await?
-                .rows_affected();
-                if updated == 0 {
-                    return Err(Error::NotRegistered {
-                        kind: "Schedule".into(),
-                        name: name.to_owned(),
-                    });
-                }
-                tracing::debug!(
-                    schedule_name = name,
-                    status = status.as_str(),
-                    "set a schedule's status"
-                );
-                Ok((conn, ()))
-            })
-            .await
-        })
+        with_retry(
+            &self.retry_plan,
+            "set_schedule_status",
+            move || async move {
+                self.run_single_statement_step(
+                    caller,
+                    step_name,
+                    started_at,
+                    |mut conn| async move {
+                        let updated = sqlx::query(AssertSqlSafe(format!(
+                            "UPDATE {schedules_table} SET status = $2 WHERE schedule_name = $1"
+                        )))
+                        .bind(name)
+                        .bind(status.as_str())
+                        .execute(&mut *conn)
+                        .await?
+                        .rows_affected();
+                        if updated == 0 {
+                            return Err(Error::NotRegistered {
+                                kind: "Schedule".into(),
+                                name: name.to_owned(),
+                            });
+                        }
+                        tracing::debug!(
+                            schedule_name = name,
+                            status = status.as_str(),
+                            "set a schedule's status"
+                        );
+                        Ok((conn, ()))
+                    },
+                )
+                .await
+            },
+        )
         .await
     }
 
@@ -9145,7 +9205,7 @@ impl SystemDatabase for PostgresSystemDatabase {
         let last_fired_at = last_fired_at.as_str();
 
         with_retry(
-            &self.retry,
+            &self.retry_plan,
             "update_schedule_last_fired_at",
             move || async move {
                 sqlx::query(AssertSqlSafe(format!(
@@ -9212,7 +9272,7 @@ impl SystemDatabase for PostgresSystemDatabase {
         let schedules_table = self.tables.workflow_schedules.as_str();
         let started_at = Timestamp::now();
 
-        with_retry(&self.retry, "delete_schedule", move || async move {
+        with_retry(&self.retry_plan, "delete_schedule", move || async move {
             self.run_single_statement_step(
                 caller,
                 step_names::DELETE_SCHEDULE,
@@ -9275,7 +9335,7 @@ impl SystemDatabase for PostgresSystemDatabase {
         // leave the application dequeuing work whose version row it can no longer see, so these
         // four move together or not at all. Active means the statuses a dequeue or a sweep can
         // still act on; every other workflow is only read about.
-        let counts = with_retry(&self.retry, "rename_application", move || async move {
+        let counts = with_retry(&self.retry_plan, "rename_application", move || async move {
             let mut tx = pool.begin().await?;
             let mut moved = [0u64; 4];
             for (i, table) in [
@@ -9345,28 +9405,32 @@ impl SystemDatabase for PostgresSystemDatabase {
         owner_xid: &str,
     ) -> Result<(), Error> {
         let pool = &self.pool;
-        with_retry(&self.retry, "record_child_workflow", move || async move {
-            let mut tx = pool.begin().await?;
-            self.check_owner_on(
-                &mut tx,
-                WorkflowOwner {
-                    workflow_id: parent_workflow_id,
-                    owner_xid,
-                },
-            )
-            .await?;
-            self.record_child_workflow_on(
-                &mut tx,
-                parent_workflow_id,
-                child_workflow_id,
-                step_id,
-                step_name,
-                started_at,
-            )
-            .await?;
-            tx.commit().await?;
-            Ok(())
-        })
+        with_retry(
+            &self.retry_plan,
+            "record_child_workflow",
+            move || async move {
+                let mut tx = pool.begin().await?;
+                self.check_owner_on(
+                    &mut tx,
+                    WorkflowOwner {
+                        workflow_id: parent_workflow_id,
+                        owner_xid,
+                    },
+                )
+                .await?;
+                self.record_child_workflow_on(
+                    &mut tx,
+                    parent_workflow_id,
+                    child_workflow_id,
+                    step_id,
+                    step_name,
+                    started_at,
+                )
+                .await?;
+                tx.commit().await?;
+                Ok(())
+            },
+        )
         .await
         .map_err(Error::unrecorded)
     }
@@ -9394,7 +9458,7 @@ impl PostgresSystemDatabase {
         let history = &self.tables.workflow_events_history;
         let (events, history, pool) = (events.as_str(), history.as_str(), &self.pool);
 
-        with_retry(&self.retry, "set_event", move || async move {
+        with_retry(&self.retry_plan, "set_event", move || async move {
             in_work.store(false, Ordering::Relaxed);
             let mut tx = pool.begin().await?;
             self.check_owner_on(&mut tx, caller.owner()).await?;
@@ -9620,7 +9684,7 @@ impl PostgresSystemDatabase {
         loop {
             // The look is the receive's own work, and so is the take's consume below.
             in_work.store(true, Ordering::Relaxed);
-            let has_message = with_retry(&self.retry, "recv", move || async move {
+            let has_message = with_retry(&self.retry_plan, "recv", move || async move {
                 // Inside the retried region and dropped before the wait, so neither a backoff nor a
                 // parked receiver holds a permit. See the `polling` field.
                 let _permit = polling
@@ -9663,7 +9727,7 @@ impl PostgresSystemDatabase {
                 // `SERIALIZABLE`, which may abort the loser instead — `40001`, which the retry
                 // policy replays as a conflict, so it comes back round and sees the winner's
                 // commit as a PostgreSQL loser would.
-                let take = with_retry(&self.retry, "recv", move || async move {
+                let take = with_retry(&self.retry_plan, "recv", move || async move {
                     in_work.store(false, Ordering::Relaxed);
                     let mut tx = pool.begin().await?;
                     // First, so a refusal rolls the consume back with it: the message stays for the
@@ -9883,7 +9947,7 @@ impl PostgresSystemDatabase {
         // The looks are the read's own work.
         in_work.store(true, Ordering::Relaxed);
         let found = loop {
-            let row = with_retry(&self.retry, "get_event", move || async move {
+            let row = with_retry(&self.retry_plan, "get_event", move || async move {
                 // Inside the retried region, so a look that is backing off is not holding a permit
                 // through its backoff — and dropped before the wait below, so a caller parked
                 // between looks holds nothing. See the `polling` field for why a cap on waiters
@@ -9951,7 +10015,7 @@ impl PostgresSystemDatabase {
         // Two statements, and they have to be one commit: whether to record and the recording. The
         // check that opened the call cannot stand in for this one, because the wait between them is
         // exactly when another execution of this workflow would have recorded its own answer.
-        with_retry(&self.retry, "get_event", move || async move {
+        with_retry(&self.retry_plan, "get_event", move || async move {
             let mut tx = pool.begin().await?;
             let owner_clock = self
                 .check_owner_on(
@@ -10061,7 +10125,7 @@ impl PostgresSystemDatabase {
         );
         let insert = &insert;
 
-        with_retry(&self.retry, "write_stream", move || async move {
+        with_retry(&self.retry_plan, "write_stream", move || async move {
             for attempt in 0..STREAM_OFFSET_ATTEMPTS {
                 in_work.store(false, Ordering::Relaxed);
                 let mut tx = pool.begin().await?;
@@ -10235,7 +10299,7 @@ impl PostgresSystemDatabase {
 
         // `Ok` is the send's answer: delivered, or a replay's, which may be a recorded failure. `Err`
         // is a failure of this attempt.
-        let failed = match with_retry(&self.retry, "send_messages", move || async move {
+        let failed = match with_retry(&self.retry_plan, "send_messages", move || async move {
             in_work.store(false, Ordering::Relaxed);
             let mut tx = pool.begin().await?;
             // The sending execution, from a workflow or from inside one of its steps, must still
@@ -10448,10 +10512,10 @@ pub(crate) async fn check_owner_in_table(
 #[cfg(test)]
 mod tests {
     use super::{
-        AssertSqlSafe, NOW_MS_SQL, PgPool, PgSeverity, PollingConcurrency, PostgresSystemDatabase,
-        RetryPolicy, Settings, background_job_lock_name, classify_sqlstate, is_transport_failure,
-        latest_version_sql, split_database, status_list_sql, step_listing_query,
-        timed_out_sweep_sql, with_retry,
+        AssertSqlSafe, BackoffSettings, NOW_MS_SQL, PgPool, PgSeverity, PollingConcurrency,
+        PostgresSystemDatabase, RetryPlan, Settings, background_job_lock_name, classify_sqlstate,
+        is_transport_failure, latest_version_sql, split_database, status_list_sql,
+        step_listing_query, timed_out_sweep_sql, with_retry,
     };
     use crate::sysdb::lock_keys::advisory_lock_key;
     use crate::sysdb::types::{
@@ -10824,10 +10888,11 @@ mod tests {
     async fn a_malformed_statement_is_refused_not_retried() {
         let db = dbos_test_support::test_database().await;
         let pool = &db.pool().await;
+        let plan = RetryPlan::new(BackoffSettings::default());
 
         let outcome = crate::rt::timeout(
             std::time::Duration::from_secs(10),
-            with_retry(&RetryPolicy::default(), "malformed", move || async move {
+            with_retry(&plan, "malformed", move || async move {
                 let sum: i32 = sqlx::query_scalar("SELECT $1::INT4 + $2::INT4")
                     .bind(1_i32)
                     .fetch_one(pool)
@@ -10858,22 +10923,19 @@ mod tests {
     async fn a_statement_timeout_is_refused_not_retried() {
         let db = dbos_test_support::test_database().await;
         let pool = &db.pool().await;
+        let plan = RetryPlan::new(BackoffSettings::default());
 
         let outcome = crate::rt::timeout(
             std::time::Duration::from_secs(10),
-            with_retry(
-                &RetryPolicy::default(),
-                "statement_timeout",
-                move || async move {
-                    let mut tx = pool.begin().await?;
-                    sqlx::query("SET LOCAL statement_timeout = '50ms'")
-                        .execute(&mut *tx)
-                        .await?;
-                    sqlx::query("SELECT pg_sleep(5)").execute(&mut *tx).await?;
-                    tx.commit().await?;
-                    Ok(())
-                },
-            ),
+            with_retry(&plan, "statement_timeout", move || async move {
+                let mut tx = pool.begin().await?;
+                sqlx::query("SET LOCAL statement_timeout = '50ms'")
+                    .execute(&mut *tx)
+                    .await?;
+                sqlx::query("SELECT pg_sleep(5)").execute(&mut *tx).await?;
+                tx.commit().await?;
+                Ok(())
+            }),
         )
         .await
         .expect("a cancelled statement returns instead of being retried");
@@ -11400,7 +11462,7 @@ mod tests {
         let started_at = Timestamp::now();
 
         let run = || {
-            with_retry(&sys.retry, STEP, move || async move {
+            with_retry(&sys.retry_plan, STEP, move || async move {
                 sys.run_transactional_step(unit_caller(), STEP, started_at, |mut tx| async move {
                     let attempt = attempts.fetch_add(1, Ordering::SeqCst);
                     touch(sys, &mut tx).await?;
