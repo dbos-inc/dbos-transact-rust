@@ -1,7 +1,7 @@
 //! The system database surface, against real databases.
 
 use dbos::sysdb::postgres::{Config, PostgresSystemDatabase, Settings};
-use dbos::sysdb::retry::RetryPolicy;
+use dbos::sysdb::retry::BackoffSettings;
 use dbos::sysdb::types::{
     AppScope, AttributeUpdate, AwaitedOutcome, AwaitedStream, CHILD_START_FAILED, Change, Debounce,
     DebounceRequest, DequeueStop, Dequeued, EncodedValue, Fork, ForkOptions, ForkPoint,
@@ -1367,7 +1367,7 @@ async fn a_killed_connection_is_waited_out() {
     let sys = PostgresSystemDatabase::from_pool(
         pool,
         &Settings {
-            retry: RetryPolicy {
+            backoff: BackoffSettings {
                 // Capped, not just shortened. With the default 60s ceiling the delays double
                 // past the deadline below — 50ms, 100ms, … 12.8s, 25.6s — which passes alone and
                 // fails under the parallel Cockroach run, where more attempts miss before the
@@ -1375,7 +1375,7 @@ async fn a_killed_connection_is_waited_out() {
                 // recovering at all.
                 initial_backoff: std::time::Duration::from_millis(50),
                 max_backoff: std::time::Duration::from_millis(200),
-                ..RetryPolicy::default()
+                ..BackoffSettings::default()
             },
             ..Settings::default()
         },

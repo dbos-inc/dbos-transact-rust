@@ -40,7 +40,7 @@ use super::{BackendErrorKind, Error};
 /// conflict is over as soon as the peer commits: 50 ms, doubling to two seconds. Neither has an
 /// attempt limit: giving up would report a failure for work that only had to wait.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct RetryPolicy {
+pub struct BackoffSettings {
     /// Wait before the second attempt after a connection failure.
     pub initial_backoff: Duration,
     /// Ceiling the connection backoff doubles up to.
@@ -51,7 +51,7 @@ pub struct RetryPolicy {
     pub conflict_max_backoff: Duration,
 }
 
-impl Default for RetryPolicy {
+impl Default for BackoffSettings {
     fn default() -> Self {
         Self {
             initial_backoff: Duration::from_secs(1),
@@ -62,11 +62,11 @@ impl Default for RetryPolicy {
     }
 }
 
-/// How a handle retries: the policy it was configured with, and what the system database settles
-/// for itself.
+/// How a handle retries: the backoff settings it was configured with, and which failures are
+/// waited out, which the system database settles for itself.
 #[derive(Debug, Clone)]
-pub(crate) struct Retry {
-    policy: RetryPolicy,
+pub(crate) struct RetryPlan {
+    backoff: BackoffSettings,
     /// Whether to replay transaction conflicts. Only a dequeue turns it off; see
     /// [`without_conflict_replay`](Self::without_conflict_replay).
     retry_conflicts: bool,
@@ -75,10 +75,10 @@ pub(crate) struct Retry {
     retry_connections: bool,
 }
 
-impl Retry {
-    pub(crate) fn new(policy: RetryPolicy) -> Self {
+impl RetryPlan {
+    pub(crate) fn new(backoff: BackoffSettings) -> Self {
         Self {
-            policy,
+            backoff,
             retry_conflicts: true,
             retry_connections: true,
         }
@@ -123,7 +123,7 @@ impl Retry {
 /// on stable. The practical consequence is that the future may not borrow from the closure, so
 /// call sites capture shared references (which are `Copy`) into a `move ||` and a `move` block.
 pub(crate) async fn with_retry<T, F, Fut>(
-    retry: &Retry,
+    plan: &RetryPlan,
     operation: &str,
     mut work: F,
 ) -> Result<T, Error>
@@ -131,9 +131,9 @@ where
     F: FnMut() -> Fut,
     Fut: Future<Output = Result<T, Error>> + Send,
 {
-    let policy = &retry.policy;
-    let mut backoff = policy.initial_backoff;
-    let mut conflict_backoff = policy.conflict_initial_backoff;
+    let settings = &plan.backoff;
+    let mut backoff = settings.initial_backoff;
+    let mut conflict_backoff = settings.conflict_initial_backoff;
     let mut attempt: u32 = 0;
     loop {
         let error = match work().await {
@@ -148,21 +148,21 @@ where
         // Whether this retry is worth a warning, alongside how long it waits.
         let (delay, loud) = match kind {
             BackendErrorKind::Permanent => return Err(error),
-            BackendErrorKind::Connection if !retry.retry_connections => return Err(error),
+            BackendErrorKind::Connection if !plan.retry_connections => return Err(error),
             BackendErrorKind::Connection => {
                 let delay = jitter(backoff);
-                backoff = (backoff * 2).min(policy.max_backoff);
+                backoff = (backoff * 2).min(settings.max_backoff);
                 (delay, true)
             }
-            BackendErrorKind::Conflict if !retry.retry_conflicts => return Err(error),
+            BackendErrorKind::Conflict if !plan.retry_conflicts => return Err(error),
             BackendErrorKind::Conflict => {
                 // A conflict is ordinary contention and usually clears within a replay or two,
                 // so it is logged at debug. Once the backoff has reached its ceiling the call has
                 // been losing for seconds, which is worth a warning: with no attempt limit, the
                 // log is the only place a conflict that never clears shows up.
-                let loud = conflict_backoff >= policy.conflict_max_backoff;
+                let loud = conflict_backoff >= settings.conflict_max_backoff;
                 let delay = jitter(conflict_backoff);
-                conflict_backoff = (conflict_backoff * 2).min(policy.conflict_max_backoff);
+                conflict_backoff = (conflict_backoff * 2).min(settings.conflict_max_backoff);
                 (delay, loud)
             }
         };
@@ -219,14 +219,14 @@ mod tests {
 
     /// Backoff long enough to be visible if it were ever waited on, short enough that a test
     /// which does wait on it still finishes.
-    fn fast() -> Retry {
-        let policy = RetryPolicy {
+    fn fast() -> RetryPlan {
+        let backoff = BackoffSettings {
             initial_backoff: Duration::from_millis(1),
             max_backoff: Duration::from_millis(4),
             conflict_initial_backoff: Duration::from_millis(1),
             conflict_max_backoff: Duration::from_millis(4),
         };
-        Retry::new(policy)
+        RetryPlan::new(backoff)
     }
 
     #[tokio::test]
@@ -288,11 +288,11 @@ mod tests {
     /// failures are still waited out.
     #[tokio::test]
     async fn without_conflict_replay_returns_the_first_conflict() {
-        let retry = fast().without_conflict_replay();
+        let plan = fast().without_conflict_replay();
 
         let calls = AtomicU32::new(0);
         let calls = &calls;
-        let result: Result<(), _> = with_retry(&retry, "test", move || async move {
+        let result: Result<(), _> = with_retry(&plan, "test", move || async move {
             calls.fetch_add(1, Ordering::Relaxed);
             Err(backend_error(BackendErrorKind::Conflict))
         })
@@ -306,7 +306,7 @@ mod tests {
 
         let calls = AtomicU32::new(0);
         let calls = &calls;
-        let result = with_retry(&retry, "test", move || async move {
+        let result = with_retry(&plan, "test", move || async move {
             let seen = calls.fetch_add(1, Ordering::Relaxed) + 1;
             if seen < 3 {
                 Err(backend_error(BackendErrorKind::Connection))
