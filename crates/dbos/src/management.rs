@@ -1439,8 +1439,10 @@ impl DBOS {
     /// id is an operator saying *this one, now*, and refusing would leave no way to clear a
     /// workflow that is wedged.
     ///
-    /// The executor running a deleted workflow finds its row gone at the next step boundary and
-    /// fails with `NonExistentWorkflow`, rather than stopping cleanly. Cancel first if that matters.
+    /// The executor running a deleted workflow finds its row gone at its next durable call — a
+    /// step, a patch, an event, a child start — and stops there, and its caller gets
+    /// [`Error::WorkflowNotFound`]. Nothing it ran is recorded, since the row is gone; cancel
+    /// first to stop it with its history kept.
     ///
     /// Deleting an id with no row is not an error, and children are left alone —
     /// [`delete_all`](Self::delete_all) with [`Children::Include`] is how a tree goes.

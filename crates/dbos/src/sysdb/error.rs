@@ -134,10 +134,10 @@ pub enum Error {
     /// This execution no longer owns its workflow, so it must stop and wait for the owner's
     /// outcome.
     ///
-    /// The workflow was handed to another execution (resumed or recovered) or suspended, and the
-    /// write that found out rolled back. Every write a workflow makes from inside its execution checks first. A
-    /// write refused because the workflow was cancelled is
-    /// [`WorkflowCancelled`](Self::WorkflowCancelled) instead.
+    /// The workflow was handed to another execution (resumed or recovered) or suspended, or it was
+    /// deleted, which leaves no outcome to wait for. A write that finds this out rolls back: every write a
+    /// workflow makes from inside its execution checks first. A write refused because the workflow
+    /// was cancelled is [`WorkflowCancelled`](Self::WorkflowCancelled) instead.
     WorkflowConflict {
         /// The workflow this execution no longer owns.
         workflow_id: String,
@@ -293,7 +293,7 @@ impl std::fmt::Display for Error {
             Error::WorkflowConflict { workflow_id } => {
                 write!(
                     f,
-                    "workflow {workflow_id} is no longer owned by this execution"
+                    "workflow {workflow_id} is no longer owned by this execution, or was deleted"
                 )
             }
             Error::NoForkPoint {
@@ -385,8 +385,7 @@ impl Error {
     /// Never recorded:
     ///
     /// - **A connection loss or a conflict.** Accidents of the moment: the work rolled back, and
-    ///   [`with_retry`](super::retry::with_retry) runs it again. A caller that has turned those
-    ///   retries off gets the failure back, still unrecorded.
+    ///   [`with_retry`](super::retry::with_retry) runs it again.
     /// - **Signals about the calling execution** — cancelled, no longer the workflow's owner, or
     ///   replaying code that has changed — which end the run rather than answer the call.
     ///
@@ -464,15 +463,14 @@ impl std::fmt::Display for BackendError {
 pub enum BackendErrorKind {
     /// The connection failed, or the server cannot serve requests right now.
     ///
-    /// Retried by default. A caller that would rather see the failure than block can opt out
-    /// with [`super::retry::RetryPolicy::retry_connection_errors`].
+    /// Retried until it can.
     Connection,
     /// A transaction conflict the database has already rolled back: a serialization failure, a
     /// deadlock, or a lock another transaction held (`NOWAIT`, or a wait past `lock_timeout`).
     ///
     /// The database is working; it asked this transaction to step aside so another could commit.
-    /// Replaying it is safe because nothing of it was kept. Replayed by default; a caller can opt
-    /// out with [`super::retry::RetryPolicy::retry_conflicts`].
+    /// Replaying it is safe because nothing of it was kept. Replayed, except by a dequeue, which
+    /// has its own answer to losing a race.
     Conflict,
     /// The database understood the request and rejected it.
     ///
