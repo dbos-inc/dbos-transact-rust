@@ -92,6 +92,7 @@ pub struct WorkflowOptions {
 
     /// How many times an interrupted workflow is recovered before it is given up on. 100 by
     /// default; `None` is no limit.
+    /// `Some(10)` allows at most 11 runs: the first, and 10 recoveries.
     ///
     /// A workflow that keeps being interrupted may be what is crashing its executors. The recovery
     /// past this limit doesn't run it, and leaves it
