@@ -70,9 +70,6 @@ pub(crate) struct RetryPlan {
     /// Whether to replay transaction conflicts. Only a dequeue turns it off; see
     /// [`without_conflict_replay`](Self::without_conflict_replay).
     retry_conflicts: bool,
-    /// Whether to wait out connection failures. Only a partitioned sweep's later batches turn it
-    /// off; see [`without_connection_retry`](Self::without_connection_retry).
-    retry_connections: bool,
 }
 
 impl RetryPlan {
@@ -80,7 +77,6 @@ impl RetryPlan {
         Self {
             backoff,
             retry_conflicts: true,
-            retry_connections: true,
         }
     }
 
@@ -93,18 +89,6 @@ impl RetryPlan {
     pub(super) fn without_conflict_replay(&self) -> Self {
         Self {
             retry_conflicts: false,
-            ..self.clone()
-        }
-    }
-
-    /// This, with connection failures returned rather than waited out.
-    ///
-    /// For a partitioned sweep's batches after the first. The earlier batches' claims are
-    /// committed and reach dispatch only when the sweep returns, so a later batch that waited out
-    /// a failure would hold them back for as long as it lasted; the next poll retries the rest.
-    pub(super) fn without_connection_retry(&self) -> Self {
-        Self {
-            retry_connections: false,
             ..self.clone()
         }
     }
@@ -148,7 +132,6 @@ where
         // Whether this retry is worth a warning, alongside how long it waits.
         let (delay, loud) = match kind {
             BackendErrorKind::Permanent => return Err(error),
-            BackendErrorKind::Connection if !plan.retry_connections => return Err(error),
             BackendErrorKind::Connection => {
                 let delay = jitter(backoff);
                 backoff = (backoff * 2).min(settings.max_backoff);

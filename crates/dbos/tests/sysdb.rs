@@ -14867,15 +14867,10 @@ async fn a_failed_batch_keeps_the_claims_of_the_batches_before_it() {
     assert_eq!(next, [last.as_str()]);
 }
 
-/// **A later batch does not wait out a lost connection while earlier claims wait to be
-/// dispatched.**
-///
-/// A connection failure is otherwise retried until the database comes back. That is right for the
-/// first batch, which has claimed nothing, but a later one would hold back the claims the batches
-/// before it committed, `PENDING` and undispatched, for as long as the database is away. So a
-/// later batch reports the failure, and the sweep returns what it has.
+/// **A later batch waits out a lost connection, as the first does**, and then claims its
+/// partitions. The claims earlier batches committed wait with it, and the sweep returns them all.
 #[tokio::test]
-async fn a_later_batch_does_not_wait_out_a_lost_connection() {
+async fn a_later_batch_waits_out_a_lost_connection() {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -14887,7 +14882,7 @@ async fn a_later_batch_does_not_wait_out_a_lost_connection() {
     let queue = partitioned_queue(&sys, name).await;
     let ids = enqueue_across_partitions(&sys, name, 3).await;
 
-    // The second batch loses its connection once; retried, it would claim the last partition.
+    // The second batch loses its connection once; retried, it claims the last partition.
     let batches = Arc::new(AtomicUsize::new(0));
     let hook = dbos::__test_hooks::on(dbos::__test_hooks::points::PARTITION_CLAIM, name, {
         let batches = Arc::clone(&batches);
@@ -14908,22 +14903,10 @@ async fn a_later_batch_does_not_wait_out_a_lost_connection() {
     let started = sys
         .start_queued_partitioned_workflows(&queue, "exec-1", "v1", "claim", None)
         .await
-        .expect("the first batch's claims should be returned");
-    assert_eq!(
-        hook.fired(),
-        2,
-        "the failed batch should not have been retried"
-    );
+        .expect("the sweep should wait out the lost connection");
+    assert_eq!(hook.fired(), 3, "the failed batch should have been retried");
     drop(hook);
-    assert_eq!(started, ids[..2]);
-    assert_eq!(
-        sys.get_workflow(ids.last().unwrap())
-            .await
-            .unwrap()
-            .unwrap()
-            .status,
-        WorkflowState::Enqueued
-    );
+    assert_eq!(started, ids);
 }
 
 /// A batch that fails before any batch committed fails the sweep, which claimed nothing, and the
