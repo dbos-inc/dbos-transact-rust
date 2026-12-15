@@ -164,7 +164,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::checkpoint::{Built, PendingStep, StepPlacement, StepWriter};
+use crate::checkpoint::{Built, PendingStep, StepPlacement, StepWriter, refuse_nul_argument};
 use crate::client::Transport;
 use crate::client_step::{AsHandle, AsHandles, AsValue, client_step, names};
 use crate::db_connection::DbConnection;
@@ -909,6 +909,7 @@ pub fn list_workflow_steps_with<'a, E: DurableError + 'a>(
 /// ```
 pub fn retrieve_workflow<R, E: DurableError>(workflow_id: &str) -> Result<WorkflowHandle<R, E>, E> {
     let db_conn = StepPlacement::ambient_db_connection("retrieve_workflow").map_err(Error::lift)?;
+    refuse_nul_argument("retrieve_workflow", "workflow_id", [workflow_id]).map_err(Error::lift)?;
     Ok(retrieved(db_conn, workflow_id))
 }
 
@@ -1006,6 +1007,7 @@ impl DBOS {
     /// # Ok(()) }
     /// ```
     pub fn retrieve_workflow<R, E>(&self, workflow_id: &str) -> Result<WorkflowHandle<R, E>> {
+        refuse_nul_argument("retrieve_workflow", "workflow_id", [workflow_id])?;
         Ok(retrieved(
             Arc::clone(self.executor("retrieve a workflow")?.db_connection()),
             workflow_id,

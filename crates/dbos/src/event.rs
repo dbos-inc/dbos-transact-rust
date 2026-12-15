@@ -26,7 +26,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 
 use crate::DBOS;
-use crate::checkpoint::{Built, PendingStep, StepPlacement, StepWriter};
+use crate::checkpoint::{Built, PendingStep, StepPlacement, StepWriter, refuse_nul_argument};
 use crate::client::Transport;
 use crate::client_step::{AsEncoded, client_step, names as client_names};
 use crate::context::Ctx;
@@ -84,7 +84,7 @@ where
     T: Serialize,
     E: DurableError + 'a,
 {
-    let built = place_set_event(value, options.serialization);
+    let built = place_set_event(key, value, options.serialization);
     PendingStep::placed(
         step_names::SET_EVENT,
         built,
@@ -131,13 +131,14 @@ pub struct SetEventOptions {
     pub serialization: SerializationFormat,
 }
 
-/// Everything [`set_event`] does before it has run anything: the two refusals, the encoding, and
-/// then the id.
+/// Everything [`set_event`] does before it has run anything: the two refusals, a key holding a NUL,
+/// the encoding, and then the id.
 ///
 /// Split out because the order is the contract and a function is what keeps it readable: refuse,
 /// encode, *then* place. Written inline the `?`s would need the call's error channel, where here
 /// they are the engine's and [`PendingStep::placed`] lifts them at the poll.
 fn place_set_event<T: Serialize>(
+    key: &str,
     value: &T,
     serialization: SerializationFormat,
 ) -> Built<(Arc<crate::Executor>, String, PayloadEncoding)> {
@@ -151,6 +152,7 @@ fn place_set_event<T: Serialize>(
             operation: "set_event".into(),
         });
     }
+    refuse_nul_argument("set_event", "key", [key])?;
     let encoding = PayloadEncoding::resolve(serialization, ctx.encoding());
     let encoded = encode(value, &encoding, "event value")?;
     // The refusals above already settled that this stands at a step boundary of its own workflow,
@@ -189,9 +191,11 @@ where
     T: DeserializeOwned + 'a,
     E: DurableError + 'a,
 {
-    let built = Ctx::current()
-        .ok_or(Error::NotInWorkflow {
-            operation: "get_event".into(),
+    let built = refuse_get_event_nuls(workflow_id, key)
+        .and_then(|()| {
+            Ctx::current().ok_or(Error::NotInWorkflow {
+                operation: "get_event".into(),
+            })
         })
         .map(|ctx| {
             // Served by the ambient workflow's own executor, so there is no second connection for
@@ -239,12 +243,12 @@ impl DBOS {
         // so a context belonging to another instance is `Error::WrongInstance` rather than a
         // silent read from the wrong database. Inside a step the placement records nothing, so
         // there is nothing to disagree about — that read is plain whichever instance serves it.
-        let built = StepPlacement::taken(self.executor("get_event"), "get_event").map(
-            |(executor, placement)| {
+        let built = refuse_get_event_nuls(workflow_id, key)
+            .and_then(|()| StepPlacement::taken(self.executor("get_event"), "get_event"))
+            .map(|(executor, placement)| {
                 let timeout_step_id = placement.next_step_id();
                 ((executor, timeout_step_id), placement)
-            },
-        );
+            });
         pending_get_event(built, workflow_id, key, timeout)
     }
 }
@@ -278,7 +282,7 @@ impl crate::Client {
         let transport = self.transport().clone();
         client_step(
             client_names::GET_EVENT,
-            Ok(()),
+            refuse_get_event_nuls(workflow_id, key),
             move |()| async move {
                 match transport {
                     Transport::Database(db_conn) => db_conn
@@ -294,6 +298,12 @@ impl crate::Client {
             AsEncoded::new(self.serializer()),
         )
     }
+}
+
+/// Refuses a read whose workflow id or key holds a NUL, which no row can, before it takes a step id.
+fn refuse_get_event_nuls(workflow_id: &str, key: &str) -> crate::Result<()> {
+    refuse_nul_argument("get_event", "workflow_id", [workflow_id])?;
+    refuse_nul_argument("get_event", "key", [key])
 }
 
 /// An event read as a [`PendingStep`], for the two surfaces that take a step id.

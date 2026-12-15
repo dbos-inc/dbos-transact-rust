@@ -41,7 +41,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
-use crate::checkpoint::StepPlacement;
+use crate::checkpoint::{StepPlacement, refuse_nul_name};
 use crate::context::Ctx;
 use crate::error::{DurableError, Error};
 use crate::sysdb::types::{Outcome, StepTiming, Timestamp, step_names};
@@ -266,6 +266,7 @@ impl PatchPoint {
                 operation: operation.into(),
             });
         }
+        refuse_nul_name(operation, name)?;
         let step_id = ctx.peek_step_id();
         Ok(Self {
             ctx,

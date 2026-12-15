@@ -10,7 +10,9 @@ use tracing::Instrument;
 
 use tokio_util::sync::CancellationToken;
 
-use crate::checkpoint::{AnswerCodec, PendingStep, RecordedOutput, StepDurability, StepPlacement};
+use crate::checkpoint::{
+    AnswerCodec, PendingStep, RecordedOutput, StepDurability, StepPlacement, refuse_nul_name,
+};
 use crate::context::{Ctx, StepStatus};
 use crate::error::{DurableError, EngineOnly, Error, Result};
 use crate::serialization::{Serializer, decode_tagged};
@@ -338,15 +340,13 @@ where
     // **The whole of what happens at the call**: read where we are, and take the id if this is a
     // place that checkpoints. Everything below is deferred into the run, which does not begin
     // until something polls it.
-    let placement = StepPlacement::here();
+    //
+    // A name nothing can be recorded under takes no id, and the body never runs.
+    let built = refuse_nul_name("step", name).map(|()| ((), StepPlacement::here()));
     let name: Arc<str> = Arc::from(name);
-    // The placement is held by both halves: the run needs the answer it gives, and the
-    // `PendingStep` needs to ask it again on every poll. Cloning it is a couple of `Arc` bumps.
-    PendingStep::new(
-        Arc::clone(&name),
-        placement.clone(),
-        run(placement, name, options, body),
-    )
+    PendingStep::placed(Arc::clone(&name), built, move |(), placement| {
+        run(placement, name, options, body)
+    })
 }
 
 /// The step itself, once something polls it.

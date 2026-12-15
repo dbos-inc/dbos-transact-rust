@@ -332,6 +332,15 @@ pub(crate) fn resolve(config: &Config, env: &Environment) -> Result<Identity> {
             None,
         )
     };
+    // Both stamp every workflow this process writes, so one the database can't store would have
+    // every start refused.
+    for (field, value) in [("app_version", &app_version), ("executor_id", &executor_id)] {
+        if value.contains('\0') {
+            return Err(Error::Config(format!(
+                "`{field}` cannot contain a NUL character: {value:?}"
+            )));
+        }
+    }
 
     Ok(Identity {
         app_name,
@@ -468,6 +477,28 @@ mod tests {
             ..Environment::default()
         };
         assert_eq!(resolve(&config, &env).unwrap().executor_id, "local");
+    }
+
+    /// The version and executor id stamp every row the process writes, and the database can't
+    /// store a NUL, so one holding a NUL fails launch rather than every start.
+    #[test]
+    fn a_version_or_executor_id_holding_a_nul_is_refused() {
+        for config in [
+            Config {
+                app_version: Some("v1\0".to_owned()),
+                ..config()
+            },
+            Config {
+                executor_id: Some("exec\0utor".to_owned()),
+                ..config()
+            },
+        ] {
+            let err = resolve(&config, &deployed()).unwrap_err();
+            assert!(
+                matches!(&err, Error::Config(detail) if detail.contains("NUL")),
+                "{err}"
+            );
+        }
     }
 
     #[test]

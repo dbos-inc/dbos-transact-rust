@@ -69,7 +69,7 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 
 use crate::DBOS;
-use crate::checkpoint::{Built, PendingStep, StepPlacement, StepWriter};
+use crate::checkpoint::{Built, PendingStep, StepPlacement, StepWriter, refuse_nul_argument};
 use crate::client::Transport;
 use crate::client_step::{AsValue, names as client_names, placed_client_step};
 use crate::context::Ctx;
@@ -283,7 +283,7 @@ where
 {
     PendingStep::placed(
         step_names::RECV,
-        place_recv("recv"),
+        place_recv("recv", topic),
         move |(executor, timeout_step_id), placement| async move {
             receive(&executor, &placement, timeout_step_id, topic, timeout).await
         },
@@ -324,7 +324,7 @@ where
 {
     PendingSuspend::from_step(PendingStep::placed(
         step_names::RECV,
-        place_recv("recv_suspend"),
+        place_recv("recv_suspend", topic),
         move |(executor, timeout_step_id), placement| async move {
             let StepPlacement::Recorded { ctx, step_id } = &placement else {
                 unreachable!("recv_suspend is refused outside a workflow and inside a step")
@@ -431,14 +431,15 @@ where
 }
 
 /// Everything [`recv`] or [`recv_suspend`], the `operation`, settles before it has run anything: the
-/// two refusals, and then both ids.
+/// two refusals, a topic holding a NUL, and then both ids.
 ///
 /// **Two ids, and only one of them fits in a [`StepPlacement`].** Field order is the contract, as
 /// it is for [`get_event`](crate::get_event)'s caller: the read's id first, the deadline's second,
 /// matching what every SDK records and what a replay looks up. So the deadline's id comes from the
 /// counter immediately behind the one the placement took.
-fn place_recv(operation: &'static str) -> Built<(Arc<crate::Executor>, i32)> {
+fn place_recv(operation: &'static str, topic: Option<&str>) -> Built<(Arc<crate::Executor>, i32)> {
     let ctx = Ctx::require_workflow_body(operation)?;
+    refuse_nul_argument(operation, "topic", topic)?;
     // The refusals above settled that this stands at a step boundary of its own workflow, served
     // by its own executor, so there is no second connection to disagree with and the placement
     // cannot fail. It takes the context those refusals read rather than reading it again.
@@ -582,13 +583,26 @@ impl EncodedSendMessage {
     }
 }
 
+/// What a send refuses an argument as.
+const SEND_OPERATION: &str = "send a message";
+
 /// One message, encoded in `encoding`, which the caller has resolved.
 ///
-/// Encoded before the step id is taken, for the reason [`place_send`] gives.
+/// Encoded before the step id is taken, for the reason [`place_send`] gives, and refused before
+/// that if its destination, topic or idempotency key holds a NUL, by the system database's own
+/// check.
 fn encode_one<T: Serialize>(
     message: &SendMessage<'_, T>,
     encoding: PayloadEncoding,
 ) -> Result<EncodedSendMessage> {
+    SysdbMessage {
+        destination_id: message.destination_id,
+        topic: message.topic,
+        message: "",
+        idempotency_key: message.idempotency_key,
+    }
+    .validate()
+    .map_err(|error| Error::refused_argument(SEND_OPERATION, error))?;
     Ok(EncodedSendMessage {
         destination_id: message.destination_id.to_owned(),
         topic: message.topic.map(str::to_owned),

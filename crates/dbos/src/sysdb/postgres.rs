@@ -100,7 +100,7 @@ use super::types::{
     StreamRecord, Timestamp, UpdatedQueue, UpsertedQueue, VersionInfo, WakeTime, WorkflowDelay,
     WorkflowFilter, WorkflowIdReusePolicy, WorkflowOwner, WorkflowState, WorkflowStatus, WrittenBy,
     decode_step_value, duration_from_ms, duration_from_secs, duration_to_ms, encode_step_error,
-    encode_step_value, is_valid_application_name,
+    encode_step_value, is_valid_application_name, refuse_nul, refuse_nuls,
 };
 use super::{
     BackendError, BackendErrorKind, DEFAULT_SCHEMA, Error, INTERNAL_QUEUE, NULL_TOPIC,
@@ -5033,6 +5033,7 @@ impl SystemDatabase for PostgresSystemDatabase {
     }
 
     async fn get_workflow(&self, workflow_id: &str) -> Result<Option<WorkflowStatus>, Error> {
+        refuse_nul("workflow_id", workflow_id)?;
         let workflow_table = &self.tables.workflow_status;
         let select = format!(
             "SELECT {WORKFLOW_COLUMNS}, {} FROM {workflow_table} WHERE workflow_uuid = $1",
@@ -5058,6 +5059,7 @@ impl SystemDatabase for PostgresSystemDatabase {
         workflow_id: &str,
         caller: Option<StepCaller<'_>>,
     ) -> Result<Option<WorkflowStatus>, Error> {
+        refuse_nul("workflow_id", workflow_id)?;
         let workflow_table = &self.tables.workflow_status;
         let select = format!(
             "SELECT {WORKFLOW_COLUMNS}, {} FROM {workflow_table} WHERE workflow_uuid = $1",
@@ -5090,6 +5092,9 @@ impl SystemDatabase for PostgresSystemDatabase {
         filter: &WorkflowFilter<'_>,
         caller: Option<StepCaller<'_>>,
     ) -> Result<Vec<WorkflowStatus>, Error> {
+        // A filter the column could never contain is a caller's mistake, and one holding a NUL is
+        // a statement the database refuses on every attempt.
+        filter.validate()?;
         let workflow_table = &self.tables.workflow_status;
         // `status` is the one filter whose values are not already strings.
         let statuses: &[WorkflowState] = if filter.queues_only && filter.status.is_empty() {
@@ -5280,6 +5285,7 @@ impl SystemDatabase for PostgresSystemDatabase {
     }
 
     async fn get_workflow_children(&self, workflow_id: &str) -> Result<Vec<String>, Error> {
+        refuse_nul("workflow_id", workflow_id)?;
         // The retry wraps the whole walk. Unlike the cascade in `cancel_workflows`, every
         // statement here is a read, so restarting from the root reproduces the same answer —
         // there is nothing a failed attempt did that a later one needs to know about.
@@ -5374,6 +5380,7 @@ impl SystemDatabase for PostgresSystemDatabase {
         poll_interval: Duration,
         fail_if_missing: bool,
     ) -> Result<AwaitedOutcome, Error> {
+        refuse_nul("workflow_id", workflow_id)?;
         let workflow_table = &self.tables.workflow_status;
         let (workflow_table, pool) = (workflow_table.as_str(), &self.pool);
         // Four columns and the attempt count, not the whole row: this runs once per interval for
@@ -5472,6 +5479,7 @@ impl SystemDatabase for PostgresSystemDatabase {
         workflow_ids: &[&str],
         poll_interval: Duration,
     ) -> Result<String, Error> {
+        refuse_nuls("workflow_ids", workflow_ids.iter().copied())?;
         // Refused rather than parked forever: `= ANY('{}')` matches nothing, so an empty wait would
         // be a wait with no possible end.
         if workflow_ids.is_empty() {
@@ -5529,6 +5537,7 @@ impl SystemDatabase for PostgresSystemDatabase {
         workflow_ids: &[&str],
         poll_interval: Duration,
     ) -> Result<(), Error> {
+        refuse_nuls("workflow_ids", workflow_ids.iter().copied())?;
         // Nothing to wait for is a satisfied wait — and unlike the first-form above there is no
         // answer missing, so this returns rather than refusing.
         if workflow_ids.is_empty() {
@@ -5594,6 +5603,7 @@ impl SystemDatabase for PostgresSystemDatabase {
         delay: WorkflowDelay,
         caller: Option<StepCaller<'_>>,
     ) -> Result<(), Error> {
+        refuse_nul("workflow_id", workflow_id)?;
         let workflow_table = &self.tables.workflow_status;
         // A relative delay is resolved by the statement, against the database clock the release
         // sweep compares it with, as on `init_workflow`; an absolute one is written as given.
@@ -5658,6 +5668,7 @@ impl SystemDatabase for PostgresSystemDatabase {
         update: AttributeUpdate<'_>,
         caller: Option<StepCaller<'_>>,
     ) -> Result<(), Error> {
+        refuse_nuls("workflow_ids", workflow_ids.iter().copied())?;
         update.validate()?;
         // Empty and uncheckpointed, so there is nothing to record and nothing to run: see
         // `cancel_workflows` for why the caller decides this.
@@ -5888,6 +5899,7 @@ impl SystemDatabase for PostgresSystemDatabase {
         from_workflow: Option<&str>,
         caller: Option<StepCaller<'_>>,
     ) -> Result<Vec<String>, Error> {
+        refuse_nuls("workflow_ids", workflow_ids.iter().copied())?;
         // An empty batch still has to reach `run_transactional_step` when there is a caller: the
         // step id was taken where the call was written, so returning here would leave a workflow
         // holding an id nothing recorded, and a replay whose list is no longer empty would perform
@@ -5987,6 +5999,9 @@ impl SystemDatabase for PostgresSystemDatabase {
         from_workflow: Option<&str>,
         caller: Option<StepCaller<'_>>,
     ) -> Result<Vec<String>, Error> {
+        refuse_nuls("workflow_ids", workflow_ids.iter().copied())?;
+        refuse_nuls("queue_name", queue_name)?;
+        refuse_nuls("queue_partition_key", queue_partition_key)?;
         // Refused rather than written: an empty queue name is no queue, and an empty partition
         // key is one the partitioned sweep refuses on every poll, which would strand the row.
         for (field, value) in [
@@ -6080,6 +6095,7 @@ impl SystemDatabase for PostgresSystemDatabase {
         delete_children: bool,
         caller: Option<StepCaller<'_>>,
     ) -> Result<u64, Error> {
+        refuse_nuls("workflow_ids", workflow_ids.iter().copied())?;
         // Empty and uncheckpointed, so there is nothing to record and nothing to run: see
         // `cancel_workflows` for why the caller decides this.
         if workflow_ids.is_empty() && caller.is_none() {
@@ -6239,6 +6255,9 @@ impl SystemDatabase for PostgresSystemDatabase {
             "COALESCE(MAX(function_id) FILTER (WHERE error IS NOT NULL), MAX(function_id))";
 
         options.validate()?;
+        if let ForkPoint::StepNamed(name) = point {
+            refuse_nul("step_name", name)?;
+        }
         // The checks `fork_workflows` makes on each [`Fork`], made here because this builds none:
         // three of the four fork points are not known until the resolve runs, and it runs inside
         // the transaction. Ids are always generated — a caller who is not choosing the step is
@@ -6442,6 +6461,7 @@ impl SystemDatabase for PostgresSystemDatabase {
         topic: Option<&str>,
         timeout: Duration,
     ) -> Result<Option<EncodedValue>, Error> {
+        refuse_nuls("topic", topic)?;
         // When the receive began, for the record of a failure; a step it records itself is
         // stamped on the database's clock, as the body describes.
         let started_at = Timestamp::now();
@@ -6471,6 +6491,7 @@ impl SystemDatabase for PostgresSystemDatabase {
         serialization: Option<&str>,
         written_by: WrittenBy,
     ) -> Result<(), Error> {
+        refuse_nul("key", key)?;
         // Derived, not passed: a close is recorded as a close whichever entry point reached it.
         // The label is part of the match, so a user value that encodes to the same text is not.
         let step_name = if is_stream_closed(value, serialization) {
@@ -6518,6 +6539,7 @@ impl SystemDatabase for PostgresSystemDatabase {
         key: &str,
         written_by: WrittenBy,
     ) -> Result<(), Error> {
+        refuse_nul("key", key)?;
         self.write_stream(caller, key, STREAM_CLOSED, Some(PORTABLE_JSON), written_by)
             .await
     }
@@ -6686,6 +6708,7 @@ impl SystemDatabase for PostgresSystemDatabase {
         timing: Option<StepTiming>,
         owner_xid: &str,
     ) -> Result<(), Error> {
+        refuse_nul("child_workflow_id", child_workflow_id)?;
         let pool = &self.pool;
         with_retry(&self.retry, "record_child_result", move || async move {
             let mut tx = pool.begin().await?;
@@ -6723,6 +6746,7 @@ impl SystemDatabase for PostgresSystemDatabase {
         offset: Option<i64>,
         caller: Option<StepCaller<'_>>,
     ) -> Result<Vec<StepRecord>, Error> {
+        refuse_nul("workflow_id", workflow_id)?;
         let steps_table = self.tables.operation_outputs.as_str();
         let started_at = Timestamp::now();
 
@@ -6798,6 +6822,7 @@ impl SystemDatabase for PostgresSystemDatabase {
         value: &str,
         serialization: Option<&str>,
     ) -> Result<(), Error> {
+        refuse_nul("key", key)?;
         // Fixed before the retry, like every other step token: a second attempt is recording the
         // same step, and a fresh clock reading would look like a step recorded twice.
         let timing = StepTiming {
@@ -6829,6 +6854,8 @@ impl SystemDatabase for PostgresSystemDatabase {
         timeout: Duration,
         caller: Option<GetEventCaller<'_>>,
     ) -> Result<Option<EncodedValue>, Error> {
+        refuse_nul("workflow_id", workflow_id)?;
+        refuse_nul("key", key)?;
         // When the read began, for the record of a failure; a step it records itself is stamped
         // on the database's clock, as the body describes.
         let started_at = Timestamp::now();
@@ -6859,6 +6886,7 @@ impl SystemDatabase for PostgresSystemDatabase {
         &self,
         workflow_id: &str,
     ) -> Result<Vec<NotificationRecord>, Error> {
+        refuse_nul("workflow_id", workflow_id)?;
         let notifications_table = &self.tables.notifications;
         let (notifications_table, pool) = (notifications_table.as_str(), &self.pool);
 
@@ -6895,6 +6923,7 @@ impl SystemDatabase for PostgresSystemDatabase {
     }
 
     async fn get_all_events(&self, workflow_id: &str) -> Result<Vec<EventRecord>, Error> {
+        refuse_nul("workflow_id", workflow_id)?;
         let events_table = &self.tables.workflow_events;
         let (events_table, pool) = (events_table.as_str(), &self.pool);
 
@@ -6930,6 +6959,8 @@ impl SystemDatabase for PostgresSystemDatabase {
         offset: i32,
         limit: i32,
     ) -> Result<StreamRead, Error> {
+        refuse_nul("workflow_id", workflow_id)?;
+        refuse_nul("key", key)?;
         let workflow_table = self.tables.workflow_status.as_str();
         let streams_table = self.tables.streams.as_str();
         let (pool, polling) = (&self.pool, &self.polling);
@@ -7020,6 +7051,8 @@ impl SystemDatabase for PostgresSystemDatabase {
         deadline: Option<Timestamp>,
         polling_interval: Duration,
     ) -> Result<AwaitedStream, Error> {
+        refuse_nul("workflow_id", workflow_id)?;
+        refuse_nul("key", key)?;
         // **Before the first look, never after.** A caller that looked first and registered second
         // would miss a value written in between and then wait out a whole interval for it. The loop
         // below delivers on its own; a wakeup only shortens it.
@@ -7071,6 +7104,7 @@ impl SystemDatabase for PostgresSystemDatabase {
     }
 
     async fn get_all_stream_entries(&self, workflow_id: &str) -> Result<Vec<StreamRecord>, Error> {
+        refuse_nul("workflow_id", workflow_id)?;
         let streams_table = &self.tables.streams;
         let (streams_table, pool) = (streams_table.as_str(), &self.pool);
 
@@ -7105,6 +7139,8 @@ impl SystemDatabase for PostgresSystemDatabase {
         version_name: &str,
         application_name: Option<&str>,
     ) -> Result<(), Error> {
+        refuse_nul("version_name", version_name)?;
+        refuse_nuls("application_name", application_name)?;
         let versions_table = &self.tables.application_versions;
         // Generated outside the retry, like every other identity here. It matters less than
         // `creator_xid` does — a retry finds the row already there and claims nothing — but the
@@ -7214,6 +7250,7 @@ impl SystemDatabase for PostgresSystemDatabase {
         &self,
         application_name: Option<&str>,
     ) -> Result<Option<VersionInfo>, Error> {
+        refuse_nuls("application_name", application_name)?;
         let versions_table = &self.tables.application_versions;
         let (versions_table, pool) = (versions_table.as_str(), &self.pool);
         let application_name = application_name.or(self.application_name.as_deref());
@@ -7236,6 +7273,8 @@ impl SystemDatabase for PostgresSystemDatabase {
         version_name: &str,
         application_name: Option<&str>,
     ) -> Result<(), Error> {
+        refuse_nul("version_name", version_name)?;
+        refuse_nuls("application_name", application_name)?;
         let versions_table = &self.tables.application_versions;
         let (versions_table, pool) = (versions_table.as_str(), &self.pool);
         let application_name = application_name.or(self.application_name.as_deref());
@@ -7315,6 +7354,7 @@ impl SystemDatabase for PostgresSystemDatabase {
         queue: &NewQueue<'_>,
         on_existing: OnExistingQueue,
     ) -> Result<UpsertedQueue, Error> {
+        queue.validate()?;
         let queues_table = self.tables.queues.as_str();
         let pool = &self.pool;
         let application_name = queue.application_name.or(self.application_name.as_deref());
@@ -7838,6 +7878,7 @@ impl SystemDatabase for PostgresSystemDatabase {
     }
 
     async fn count_pending_queue_workflows(&self, queue_name: &str) -> Result<i64, Error> {
+        refuse_nul("queue_name", queue_name)?;
         let workflow_table = self.tables.workflow_status.as_str();
         let pool = &self.pool;
         let application_name = self.application_name.as_deref();
@@ -7860,6 +7901,7 @@ impl SystemDatabase for PostgresSystemDatabase {
     }
 
     async fn get_queue_partitions(&self, queue_name: &str) -> Result<Vec<String>, Error> {
+        refuse_nul("queue_name", queue_name)?;
         let workflow_table = self.tables.workflow_status.as_str();
         let pool = &self.pool;
         let application_name = self.application_name.as_deref();
@@ -8323,6 +8365,8 @@ impl SystemDatabase for PostgresSystemDatabase {
         deduplication_id: &str,
         caller: Option<InitWorkflowCaller<'_>>,
     ) -> Result<Option<String>, Error> {
+        refuse_nul("queue_name", queue_name)?;
+        refuse_nul("deduplication_id", deduplication_id)?;
         let workflow_table = self.tables.workflow_status.as_str();
         let pool = &self.pool;
 
@@ -8393,6 +8437,7 @@ impl SystemDatabase for PostgresSystemDatabase {
     }
 
     async fn get_queue(&self, name: &str) -> Result<Option<QueueRecord>, Error> {
+        refuse_nul("name", name)?;
         let queues_table = self.tables.queues.as_str();
         let pool = &self.pool;
 
@@ -8409,6 +8454,7 @@ impl SystemDatabase for PostgresSystemDatabase {
     }
 
     async fn list_queues(&self, applications: &AppScope<'_>) -> Result<Vec<QueueRecord>, Error> {
+        applications.validate()?;
         let queues_table = self.tables.queues.as_str();
         let pool = &self.pool;
         let application_name = self.application_name.as_deref();
@@ -8434,6 +8480,7 @@ impl SystemDatabase for PostgresSystemDatabase {
              dyn for<'r, 's> Fn(&'r QueueRecord, &'s QueueRecord) -> Result<(), Error> + Send + Sync
          ),
     ) -> Result<UpdatedQueue, Error> {
+        refuse_nul("name", name)?;
         let queues_table = self.tables.queues.as_str();
         let pool = &self.pool;
 
@@ -8709,6 +8756,7 @@ impl SystemDatabase for PostgresSystemDatabase {
     }
 
     async fn delete_queue(&self, name: &str) -> Result<(), Error> {
+        refuse_nul("name", name)?;
         let queues_table = self.tables.queues.as_str();
         let pool = &self.pool;
 
@@ -8729,6 +8777,7 @@ impl SystemDatabase for PostgresSystemDatabase {
         schedule: &NewSchedule<'_>,
         caller: Option<StepCaller<'_>>,
     ) -> Result<(), Error> {
+        schedule.validate()?;
         let schedules_table = self.tables.workflow_schedules.as_str();
         let application_name = schedule
             .application_name
@@ -8822,6 +8871,7 @@ impl SystemDatabase for PostgresSystemDatabase {
         schedule: &NewSchedule<'_>,
         caller: Option<StepCaller<'_>>,
     ) -> Result<(), Error> {
+        schedule.validate()?;
         let schedule_id = schedule
             .schedule_id
             .map_or_else(|| uuid::Uuid::new_v4().to_string(), str::to_owned);
@@ -8849,6 +8899,7 @@ impl SystemDatabase for PostgresSystemDatabase {
         name: &str,
         caller: Option<StepCaller<'_>>,
     ) -> Result<Option<ScheduleRecord>, Error> {
+        refuse_nul("name", name)?;
         let schedules_table = self.tables.workflow_schedules.as_str();
         let started_at = Timestamp::now();
 
@@ -8876,6 +8927,9 @@ impl SystemDatabase for PostgresSystemDatabase {
     }
 
     async fn apply_schedules(&self, schedules: &[NewSchedule<'_>]) -> Result<(), Error> {
+        for schedule in schedules {
+            schedule.validate()?;
+        }
         let pool = &self.pool;
         // Identities for the rows this call may create, generated once for the same reason
         // `create_schedule` generates its one outside the retry.
@@ -8906,6 +8960,7 @@ impl SystemDatabase for PostgresSystemDatabase {
         filter: &ScheduleFilter<'_>,
         caller: Option<StepCaller<'_>>,
     ) -> Result<Vec<ScheduleRecord>, Error> {
+        filter.validate()?;
         let schedules_table = self.tables.workflow_schedules.as_str();
         let application_name = self.application_name.as_deref();
         let statuses: Vec<&str> = filter.statuses.iter().map(|s| s.as_str()).collect();
@@ -8967,6 +9022,8 @@ impl SystemDatabase for PostgresSystemDatabase {
         update: &ScheduleUpdate<'_>,
         caller: Option<StepCaller<'_>>,
     ) -> Result<(), Error> {
+        refuse_nul("name", name)?;
+        update.validate()?;
         let schedules_table = self.tables.workflow_schedules.as_str();
         let started_at = Timestamp::now();
 
@@ -9038,6 +9095,7 @@ impl SystemDatabase for PostgresSystemDatabase {
         status: ScheduleStatus,
         caller: Option<StepCaller<'_>>,
     ) -> Result<(), Error> {
+        refuse_nul("name", name)?;
         let schedules_table = self.tables.workflow_schedules.as_str();
         // Pause and resume are two step names, so a replay of one is not mistaken for the other.
         // Both are shared with other SDKs on the same database.
@@ -9150,6 +9208,7 @@ impl SystemDatabase for PostgresSystemDatabase {
         name: &str,
         caller: Option<StepCaller<'_>>,
     ) -> Result<(), Error> {
+        refuse_nul("name", name)?;
         let schedules_table = self.tables.workflow_schedules.as_str();
         let started_at = Timestamp::now();
 
@@ -9179,6 +9238,8 @@ impl SystemDatabase for PostgresSystemDatabase {
         new_name: &str,
         batching: RenameBatching,
     ) -> Result<ApplicationRowCounts, Error> {
+        refuse_nuls("source", source.application())?;
+        refuse_nul("new_name", new_name)?;
         if !is_valid_application_name(new_name) {
             return Err(Error::InvalidInput {
                 field: "new_name".into(),
@@ -10117,6 +10178,9 @@ impl PostgresSystemDatabase {
         // leave that hole, and an empty send is cheap to record.
         //
         // With nothing to send *and* no step to record, there is genuinely nothing to do.
+        for message in messages {
+            message.validate()?;
+        }
         if messages.is_empty() && caller.is_none() {
             return Ok(());
         }

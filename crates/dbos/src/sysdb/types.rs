@@ -1006,6 +1006,29 @@ impl<'a> NewWorkflow<'a> {
                 validate_positive_duration(field, value)?;
             }
         }
+        for (field, value) in [
+            ("workflow_id", Some(self.workflow_id)),
+            ("name", self.name),
+            ("class_name", self.class_name),
+            ("config_name", self.config_name),
+            ("queue_name", self.queue_name),
+            ("deduplication_id", self.deduplication_id),
+            ("queue_partition_key", self.queue_partition_key),
+            ("schedule_name", self.schedule_name),
+            ("executor_id", self.executor_id),
+            ("creator_xid", self.creator_xid),
+            ("application_name", self.application_name),
+            ("application_version", self.application_version),
+            ("application_id", self.application_id),
+            ("authenticated_user", self.authenticated_user),
+            ("assumed_role", self.assumed_role),
+        ] {
+            refuse_nuls(field, value)?;
+        }
+        refuse_nuls(
+            "authenticated_roles",
+            self.authenticated_roles.iter().copied(),
+        )?;
         validate_attributes(self.attributes)?;
         Ok(())
     }
@@ -1026,6 +1049,218 @@ impl<'a> NewWorkflow<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A NUL anywhere in attributes is refused before the database sees it: the `JSONB` column
+    /// can't store one, and would refuse the statement on every attempt.
+    #[test]
+    fn attributes_holding_a_nul_are_refused() {
+        let refused = |result: Result<(), Error>| {
+            matches!(
+                result,
+                Err(Error::InvalidInput { field, detail })
+                    if field == "attributes" && detail == "must not contain a NUL character"
+            )
+        };
+        for json in [
+            r#"{"a\u0000b": 1}"#,
+            r#"{"a": "b\u0000"}"#,
+            r#"{"a": ["b", {"c\u0000": 1}]}"#,
+            r#"{"a": {"b": ["\u0000"]}}"#,
+            // A repeated key's earlier value, which a map would drop and the database still reads.
+            r#"{"a": "\u0000", "a": "ok"}"#,
+            r#"{"a": {"b": "\u0000", "b": "ok"}}"#,
+        ] {
+            assert!(refused(validate_attributes(Some(json))), "{json}");
+            assert!(
+                refused(AttributeUpdate::Replace(Some(json)).validate()),
+                "{json}"
+            );
+            assert!(
+                refused(
+                    AttributeUpdate::Merge {
+                        set: json,
+                        remove: &[]
+                    }
+                    .validate()
+                ),
+                "{json}"
+            );
+        }
+        assert!(refused(
+            AttributeUpdate::Merge {
+                set: "{}",
+                remove: &["a\0b"],
+            }
+            .validate()
+        ));
+
+        // An escaped backslash before `u0000` is text, not a NUL.
+        validate_attributes(Some(r#"{"a": "\\u0000"}"#)).unwrap();
+    }
+
+    /// A NUL in any string a row stores or a query matches is refused by the field that holds
+    /// it: a text column can't store one, and would refuse the statement on every attempt.
+    #[test]
+    fn strings_holding_a_nul_are_refused_by_field() {
+        fn refused(result: Result<(), Error>, expected: &str) {
+            match result {
+                Err(Error::InvalidInput { field, detail }) => {
+                    assert_eq!(field, expected);
+                    assert!(detail.contains("NUL"), "{detail}");
+                }
+                other => panic!("{expected}: {other:?}"),
+            }
+        }
+        const NUL: &str = "a\0b";
+
+        refuse_nuls("ids", ["a", "b"]).unwrap();
+        refused(refuse_nuls("ids", ["a", NUL]), "ids");
+        refused(refuse_nul("id", NUL), "id");
+
+        let workflow = NewWorkflow::new("wf");
+        refused(NewWorkflow::new(NUL).validate(), "workflow_id");
+        for (expected, with_nul) in [
+            (
+                "name",
+                NewWorkflow {
+                    name: Some(NUL),
+                    ..workflow.clone()
+                },
+            ),
+            (
+                "queue_name",
+                NewWorkflow {
+                    queue_name: Some(NUL),
+                    ..workflow.clone()
+                },
+            ),
+            (
+                "executor_id",
+                NewWorkflow {
+                    executor_id: Some(NUL),
+                    ..workflow.clone()
+                },
+            ),
+            (
+                "assumed_role",
+                NewWorkflow {
+                    assumed_role: Some(NUL),
+                    ..workflow.clone()
+                },
+            ),
+            (
+                "authenticated_roles",
+                NewWorkflow {
+                    authenticated_roles: vec!["r", NUL],
+                    ..workflow.clone()
+                },
+            ),
+        ] {
+            refused(with_nul.validate(), expected);
+        }
+
+        refused(
+            WorkflowFilter {
+                names: vec![NUL],
+                ..WorkflowFilter::default()
+            }
+            .validate(),
+            "names",
+        );
+        refused(
+            WorkflowFilter {
+                app_scope: AppScope::Named(vec!["app", NUL]),
+                ..WorkflowFilter::default()
+            }
+            .validate(),
+            "app_scope",
+        );
+        WorkflowFilter::default().validate().unwrap();
+
+        refused(NewQueue::new(NUL).validate(), "name");
+        let message = Message {
+            destination_id: "wf",
+            topic: None,
+            message: "{}",
+            idempotency_key: None,
+        };
+        refused(
+            Message {
+                topic: Some(NUL),
+                ..message
+            }
+            .validate(),
+            "topic",
+        );
+        refused(
+            Message {
+                destination_id: NUL,
+                ..message
+            }
+            .validate(),
+            "destination_id",
+        );
+        message.validate().unwrap();
+
+        refused(NewSchedule::new("s", "wf", NUL).validate(), "schedule");
+        refused(
+            ScheduleUpdate {
+                queue_name: Change::Set(Some(NUL)),
+                ..ScheduleUpdate::default()
+            }
+            .validate(),
+            "queue_name",
+        );
+        refused(
+            ScheduleFilter {
+                workflow_names: vec![NUL],
+                ..ScheduleFilter::default()
+            }
+            .validate(),
+            "workflow_names",
+        );
+
+        refused(Fork::new(NUL).validate(), "original_id");
+        refused(
+            ForkOptions {
+                replacement_children: &[("a", NUL)],
+                ..ForkOptions::default()
+            }
+            .validate(),
+            "replacement_children",
+        );
+        refused(
+            Rewind {
+                workflow_id: NUL,
+                start_step: 0,
+            }
+            .validate(),
+            "workflow_id",
+        );
+        refused(
+            RewindOptions {
+                queue_name: Some(NUL),
+                ..RewindOptions::default()
+            }
+            .validate(),
+            "queue_name",
+        );
+
+        let debounced = QualifiedWorkflowName::new(NUL);
+        refused(
+            DebounceRequest {
+                workflow: &debounced,
+                queue_name: "q",
+                deduplication_id: "k",
+                period: Duration::from_secs(1),
+                inputs: None,
+                serialization: None,
+                application_name: None,
+            }
+            .validate(),
+            "workflow",
+        );
+    }
 
     /// Every recorded step name, spelled out. A replay compares these exactly, so renaming one
     /// strands every workflow recorded under the old name; this test is where such a rename has to
@@ -1568,6 +1803,16 @@ pub enum AppScope<'a> {
     Named(Vec<&'a str>),
 }
 
+impl AppScope<'_> {
+    /// Rejects an application name holding a NUL, which no row can hold.
+    pub(crate) fn validate(&self) -> Result<(), Error> {
+        match self {
+            AppScope::Named(names) => refuse_nuls("app_scope", names.iter().copied()),
+            AppScope::Unset | AppScope::Any => Ok(()),
+        }
+    }
+}
+
 /// Which workflows to list, and how much of each to load.
 ///
 /// Every field is a narrowing, and the default narrows nothing — so
@@ -1663,7 +1908,8 @@ pub struct WorkflowFilter<'a> {
     /// Encoded JSON the workflow's attributes must contain.
     ///
     /// Containment, not equality: `{"tenant": "acme"}` matches a workflow with that key among
-    /// others. Served by the GIN index on the column.
+    /// others. Served by the GIN index on the column. Checked as the stored attributes are: a
+    /// JSON object, holding no NUL character.
     pub attributes: Option<&'a str>,
 
     /// Most rows to return.
@@ -1680,6 +1926,34 @@ pub struct WorkflowFilter<'a> {
     pub load_input: bool,
     /// Whether to load the `output` and `error` columns, with the same caveat.
     pub load_output: bool,
+}
+
+impl WorkflowFilter<'_> {
+    /// Rejects a filter holding a NUL in any of its strings, or attributes
+    /// [`validate_attributes`] rejects: the database would refuse the query, and no row could
+    /// match it.
+    pub(crate) fn validate(&self) -> Result<(), Error> {
+        for (field, values) in [
+            ("workflow_ids", &self.workflow_ids),
+            ("workflow_id_prefixes", &self.workflow_id_prefixes),
+            ("names", &self.names),
+            ("class_names", &self.class_names),
+            ("config_names", &self.config_names),
+            ("app_versions", &self.app_versions),
+            ("executor_ids", &self.executor_ids),
+            ("authenticated_users", &self.authenticated_users),
+            ("queue_names", &self.queue_names),
+            ("schedule_names", &self.schedule_names),
+            ("deduplication_ids", &self.deduplication_ids),
+            ("parent_workflow_ids", &self.parent_workflow_ids),
+            ("forked_from", &self.forked_from),
+        ] {
+            refuse_nuls(field, values.iter().copied())?;
+        }
+        refuse_nuls("status", self.status.iter().map(WorkflowState::as_str))?;
+        self.app_scope.validate()?;
+        validate_attributes(self.attributes)
+    }
 }
 
 impl Default for WorkflowFilter<'_> {
@@ -1904,7 +2178,30 @@ pub struct StepTiming {
     pub completed_at: Timestamp,
 }
 
-/// Rejects attributes that are not a JSON *object*.
+/// [`Error::InvalidInput`] for `field` if `value` holds a NUL, which a text column can't store.
+///
+/// Checked before the statement, so the database never sees a value it would refuse on every
+/// attempt, which a workflow's own call would wait out. A read for such a value is refused too,
+/// rather than answered "none", since no row written through this crate can hold it.
+pub(crate) fn refuse_nul(field: &'static str, value: &str) -> Result<(), Error> {
+    refuse_nuls(field, [value])
+}
+
+/// [`refuse_nul`] for each of `values`: the items of a list, or an `Option`'s one.
+pub(crate) fn refuse_nuls<'s>(
+    field: &'static str,
+    values: impl IntoIterator<Item = &'s str>,
+) -> Result<(), Error> {
+    match values.into_iter().find(|value| value.contains('\0')) {
+        None => Ok(()),
+        Some(value) => Err(Error::InvalidInput {
+            field: field.into(),
+            detail: format!("must not contain a NUL character, got {value:?}"),
+        }),
+    }
+}
+
+/// Rejects attributes that are not a JSON *object*, or that hold a NUL character.
 ///
 /// The contract is an object, not arbitrary JSON, and it is shared with the other SDKs that read
 /// the column. Since this layer takes the encoded form, so a host across an FFI boundary can hand
@@ -1913,6 +2210,9 @@ pub struct StepTiming {
 ///
 /// It matters beyond tidiness: `attributes @> …` in [`WorkflowFilter`] is containment against an
 /// object, so a stored array or scalar would silently never match.
+///
+/// The column is `JSONB`, which can't store a NUL in a key or a string (`\u0000`). Refused here,
+/// before the statement, so that the database never sees a value it would refuse on every attempt.
 pub(crate) fn validate_attributes(attributes: Option<&str>) -> Result<(), Error> {
     if let Some(json) = attributes {
         parse_attributes(json)?;
@@ -1920,12 +2220,86 @@ pub(crate) fn validate_attributes(attributes: Option<&str>) -> Result<(), Error>
     Ok(())
 }
 
-/// The object `json` encodes, or why it isn't one.
+/// The object `json` encodes, or why it isn't one or can't be stored.
 fn parse_attributes(json: &str) -> Result<serde_json::Map<String, serde_json::Value>, Error> {
-    serde_json::from_str(json).map_err(|e| Error::InvalidInput {
+    let attributes: serde_json::Map<String, serde_json::Value> = serde_json::from_str(json)
+        .map_err(|e| Error::InvalidInput {
+            field: "attributes".into(),
+            detail: format!("must be a JSON object: {e}"),
+        })?;
+    // Read again from the text rather than the map: the map keeps only a repeated key's last
+    // value, and the database refuses a NUL in any of them.
+    if matches!(serde_json::from_str(json), Ok(HoldsNul(true))) {
+        return Err(nul_in_attributes());
+    }
+    Ok(attributes)
+}
+
+/// Whether a NUL is in any key or string of the JSON it is read from, a repeated key's every
+/// value included. Recursion is bounded by the parser's own nesting limit.
+struct HoldsNul(bool);
+
+impl<'de> serde::Deserialize<'de> for HoldsNul {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        deserializer.deserialize_any(HoldsNulVisitor)
+    }
+}
+
+struct HoldsNulVisitor;
+
+impl<'de> serde::de::Visitor<'de> for HoldsNulVisitor {
+    type Value = HoldsNul;
+
+    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("any JSON value")
+    }
+
+    fn visit_bool<E>(self, _: bool) -> Result<HoldsNul, E> {
+        Ok(HoldsNul(false))
+    }
+
+    fn visit_i64<E>(self, _: i64) -> Result<HoldsNul, E> {
+        Ok(HoldsNul(false))
+    }
+
+    fn visit_u64<E>(self, _: u64) -> Result<HoldsNul, E> {
+        Ok(HoldsNul(false))
+    }
+
+    fn visit_f64<E>(self, _: f64) -> Result<HoldsNul, E> {
+        Ok(HoldsNul(false))
+    }
+
+    fn visit_unit<E>(self) -> Result<HoldsNul, E> {
+        Ok(HoldsNul(false))
+    }
+
+    fn visit_str<E>(self, text: &str) -> Result<HoldsNul, E> {
+        Ok(HoldsNul(text.contains('\0')))
+    }
+
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut items: A) -> Result<HoldsNul, A::Error> {
+        let mut any = false;
+        while let Some(HoldsNul(item)) = items.next_element()? {
+            any |= item;
+        }
+        Ok(HoldsNul(any))
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut fields: A) -> Result<HoldsNul, A::Error> {
+        let mut any = false;
+        while let Some((HoldsNul(key), HoldsNul(value))) = fields.next_entry()? {
+            any |= key || value;
+        }
+        Ok(HoldsNul(any))
+    }
+}
+
+fn nul_in_attributes() -> Error {
+    Error::InvalidInput {
         field: "attributes".into(),
-        detail: format!("must be a JSON object: {e}"),
-    })
+        detail: "must not contain a NUL character".into(),
+    }
 }
 
 /// What an attribute update does to each workflow's attributes. The attributes are an encoded
@@ -1948,13 +2322,16 @@ pub enum AttributeUpdate<'a> {
 }
 
 impl AttributeUpdate<'_> {
-    /// Rejects an update whose attributes are not a JSON object, as [`validate_attributes`] does,
-    /// and a merge that both sets and removes a key.
+    /// Rejects an update whose attributes [`validate_attributes`] would, a merge that removes a
+    /// key holding a NUL, and a merge that both sets and removes a key.
     pub(crate) fn validate(&self) -> Result<(), Error> {
         match *self {
             AttributeUpdate::Replace(attributes) => validate_attributes(attributes),
             AttributeUpdate::Merge { set, remove } => {
                 let set = parse_attributes(set)?;
+                if remove.iter().any(|key| key.contains('\0')) {
+                    return Err(nul_in_attributes());
+                }
                 let conflicting: Vec<&str> = remove
                     .iter()
                     .copied()
@@ -2515,6 +2892,19 @@ impl DebounceRequest<'_> {
                 });
             }
         }
+        refuse_nuls(
+            "workflow",
+            [
+                Some(self.workflow.name()),
+                self.workflow.class_name(),
+                self.workflow.config_name(),
+            ]
+            .into_iter()
+            .flatten(),
+        )?;
+        refuse_nul("queue_name", self.queue_name)?;
+        refuse_nul("deduplication_id", self.deduplication_id)?;
+        refuse_nuls("application_name", self.application_name)?;
         Ok(())
     }
 }
@@ -2667,6 +3057,12 @@ pub struct NewQueue<'a> {
 }
 
 impl NewQueue<'_> {
+    /// Rejects a name holding a NUL, which the database can't store.
+    pub(crate) fn validate(&self) -> Result<(), Error> {
+        refuse_nul("name", self.name)?;
+        refuse_nuls("application_name", self.application_name)
+    }
+
     /// Whether the queue is partitioned, which any per-partition limit makes it. The same rule as
     /// [`QueueRecord::is_partitioned`], for the row before it is written.
     pub fn is_partitioned(&self) -> bool {
@@ -3405,6 +3801,8 @@ impl<'a> Fork<'a> {
                 detail: "must not be negative".to_owned(),
             });
         }
+        refuse_nul("original_id", self.original_id)?;
+        refuse_nuls("forked_id", self.forked_id)?;
         Ok(())
     }
 }
@@ -3491,6 +3889,15 @@ impl ForkOptions<'_> {
         if let Some(timeout) = self.timeout {
             validate_positive_duration("timeout", timeout)?;
         }
+        refuse_nuls("application_version", self.application_version)?;
+        refuse_nuls("queue_name", self.queue_name)?;
+        refuse_nuls("queue_partition_key", self.queue_partition_key)?;
+        refuse_nuls(
+            "replacement_children",
+            self.replacement_children
+                .iter()
+                .flat_map(|&(original, replacement)| [original, replacement]),
+        )?;
         // The replacements are applied by joining against them, so one child named twice would
         // match a copied step twice and duplicate it. The primary key would catch that as a
         // constraint violation, which says nothing about the map that caused it. Nor is taking
@@ -3561,6 +3968,7 @@ impl Rewind<'_> {
                 detail: format!("must not be negative, got {}", self.start_step),
             });
         }
+        refuse_nul("workflow_id", self.workflow_id)?;
         Ok(())
     }
 }
@@ -3597,6 +4005,9 @@ impl RewindOptions<'_> {
                 });
             }
         }
+        refuse_nuls("application_version", self.application_version)?;
+        refuse_nuls("queue_name", self.queue_name)?;
+        refuse_nuls("queue_partition_key", self.queue_partition_key)?;
         Ok(())
     }
 }
@@ -3800,6 +4211,16 @@ pub struct Message<'a> {
     pub idempotency_key: Option<&'a str>,
 }
 
+impl Message<'_> {
+    /// Rejects a destination, topic or idempotency key holding a NUL, which the database can't
+    /// store.
+    pub(crate) fn validate(&self) -> Result<(), Error> {
+        refuse_nul("destination_id", self.destination_id)?;
+        refuse_nuls("topic", self.topic)?;
+        refuse_nuls("idempotency_key", self.idempotency_key)
+    }
+}
+
 /// Who wrote to a stream, which decides whether the write is itself a durable step.
 ///
 /// A workflow's write and a step's write differ in nothing else. Naming the difference instead of
@@ -3929,6 +4350,26 @@ pub struct NewSchedule<'a> {
     pub application_name: Option<&'a str>,
 }
 
+impl NewSchedule<'_> {
+    /// Rejects a name, expression, timezone or queue holding a NUL, which the database can't
+    /// store.
+    pub(crate) fn validate(&self) -> Result<(), Error> {
+        for (field, value) in [
+            ("schedule_id", self.schedule_id),
+            ("schedule_name", Some(self.schedule_name)),
+            ("workflow_name", Some(self.workflow_name)),
+            ("workflow_class_name", self.workflow_class_name),
+            ("schedule", Some(self.schedule)),
+            ("cron_timezone", self.cron_timezone),
+            ("queue_name", self.queue_name),
+            ("application_name", self.application_name),
+        ] {
+            refuse_nuls(field, value)?;
+        }
+        Ok(())
+    }
+}
+
 impl<'a> NewSchedule<'a> {
     /// An active schedule with no context, firing the named workflow on the given expression.
     pub fn new(schedule_name: &'a str, workflow_name: &'a str, schedule: &'a str) -> Self {
@@ -3969,6 +4410,20 @@ pub struct ScheduleUpdate<'a> {
 }
 
 impl ScheduleUpdate<'_> {
+    /// Rejects an expression, timezone or queue holding a NUL, which the database can't store.
+    pub(crate) fn validate(&self) -> Result<(), Error> {
+        if let Change::Set(schedule) = self.schedule {
+            refuse_nul("schedule", schedule)?;
+        }
+        if let Change::Set(timezone) = self.cron_timezone {
+            refuse_nuls("cron_timezone", timezone)?;
+        }
+        if let Change::Set(queue_name) = self.queue_name {
+            refuse_nuls("queue_name", queue_name)?;
+        }
+        Ok(())
+    }
+
     /// Whether this would change nothing.
     pub fn is_empty(&self) -> bool {
         self.schedule.is_leave()
@@ -3994,4 +4449,16 @@ pub struct ScheduleFilter<'a> {
     pub schedule_name_prefixes: Vec<&'a str>,
     /// Which applications' schedules to return.
     pub app_scope: AppScope<'a>,
+}
+
+impl ScheduleFilter<'_> {
+    /// Rejects a filter holding a NUL in any of its strings, which no row could match.
+    pub(crate) fn validate(&self) -> Result<(), Error> {
+        refuse_nuls("workflow_names", self.workflow_names.iter().copied())?;
+        refuse_nuls(
+            "schedule_name_prefixes",
+            self.schedule_name_prefixes.iter().copied(),
+        )?;
+        self.app_scope.validate()
+    }
 }

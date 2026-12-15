@@ -889,3 +889,179 @@ async fn a_caught_primitive_failure_replays_on_the_same_branch() {
 
     dbos.shutdown().await;
 }
+
+async fn run_as<R>(workflow: &dbos::WorkflowRef<(), R>, id: &str) -> dbos::Result<R>
+where
+    R: serde::Serialize + serde::de::DeserializeOwned + Send + 'static,
+{
+    workflow
+        .run_with(
+            (),
+            RunOptions {
+                workflow_id: Some(id),
+                ..RunOptions::default()
+            },
+        )
+        .await
+}
+
+/// **A name holding a NUL is refused before anything runs**, since nothing can be recorded under
+/// it: a step's, a patch's and a workflow's.
+#[dbos_test_support::test]
+async fn a_name_holding_a_nul_is_refused() {
+    fn refused<T: std::fmt::Debug>(result: Result<T, Error>) {
+        assert!(
+            matches!(&result, Err(Error::InvalidArgument { detail, .. }) if detail.contains("NUL")),
+            "{result:?}"
+        );
+    }
+
+    let db = test_database().await;
+    let dbos = DBOS::new(config("nul-name-app", &db));
+    let ran = Arc::new(AtomicU32::new(0));
+    let step = dbos
+        .register_workflow("step", {
+            let ran = Arc::clone(&ran);
+            move |()| {
+                let ran = Arc::clone(&ran);
+                async move {
+                    dbos::step("ch\0arge", || async {
+                        ran.fetch_add(1, Ordering::SeqCst);
+                        Ok::<(), Error>(())
+                    })
+                    .await
+                }
+            }
+        })
+        .unwrap();
+    let patch = dbos
+        .register_workflow("patch", async |()| {
+            dbos::patch::<dbos::EngineOnly>("ch\0anged").await
+        })
+        .unwrap();
+    refused(dbos.register_workflow("na\0me", greet));
+    dbos.launch().await.expect("launch failed");
+
+    let id = format!("nul-step-{}", uuid::Uuid::new_v4());
+    refused(run_as(&step, &id).await);
+    assert_eq!(ran.load(Ordering::SeqCst), 0, "the body ran");
+    let reader = reader(&db).await;
+    let row = reader.get_workflow(&id).await.unwrap().unwrap();
+    assert_eq!(row.status, WorkflowState::Error);
+    let id = format!("nul-patch-{}", uuid::Uuid::new_v4());
+    refused(run_as(&patch, &id).await);
+    refused(
+        dbos.enqueue::<_, (), dbos::EngineOnly>("na\0me", "queue", ())
+            .await,
+    );
+
+    dbos.shutdown().await;
+}
+
+/// **A NUL in a durable call's arguments is refused where the call is written**, before it takes a
+/// step id, rather than sent to a database that would refuse it on every attempt. The workflow gets
+/// the refusal back and goes on.
+#[dbos_test_support::test]
+async fn a_durable_call_given_a_nul_is_refused() {
+    // The id the call claimed, and what it answered.
+    macro_rules! refused {
+        ($call:expr) => {{
+            let pending = $call;
+            let step_id = pending.step_id();
+            let answer = pending.await.map(|_| ());
+            format!("{step_id:?} {answer:?}")
+        }};
+    }
+
+    let db = test_database().await;
+    let dbos = DBOS::new(config("nul-call-app", &db));
+    // A client's handle takes its id on faith, so it is the one way left to hold a NUL id.
+    let client = dbos::Client::connect(dbos::ClientConfig::new(db.url()))
+        .await
+        .expect("connect failed");
+    let child = dbos.register_workflow("greet", greet).unwrap();
+    let calls = dbos
+        .register_workflow("calls", move |()| {
+            let child = child.clone();
+            let client = client.clone();
+            async move {
+                let short = Duration::from_millis(10);
+                Ok::<_, Error>(vec![
+                    refused!(dbos::send_with::<_, Error>(
+                        dbos::SendMessage {
+                            topic: Some("to\0pic"),
+                            ..dbos::SendMessage::new("nowhere", &1u32)
+                        },
+                        dbos::SendOptions::default(),
+                    )),
+                    refused!(dbos::send::<_, Error>("now\0here", &1u32)),
+                    refused!(dbos::set_event::<_, Error>("k\0ey", &1u32)),
+                    refused!(dbos::write_stream::<_, Error>("str\0eam", &1u32)),
+                    refused!(dbos::close_stream::<Error>("str\0eam")),
+                    refused!(dbos::recv::<u32, Error>(Some("to\0pic"), short)),
+                    refused!(dbos::get_event::<u32, Error>("nowhere", "k\0ey", short)),
+                    refused!(dbos::select_workflow::<Error>(&["nowhere", "w\0f"])),
+                    refused!(dbos::select_workflow_suspend::<Error>(&["w\0f"])),
+                    refused!(client.join_workflows(&["w\0f"])),
+                    format!(
+                        "None {:?}",
+                        dbos::join_workflows::<Error>(&["nowhere", "w\0f"]).await
+                    ),
+                    format!(
+                        "None {:?}",
+                        dbos::retrieve_workflow::<String, Error>("w\0f").map(|_| ())
+                    ),
+                    refused!(
+                        client
+                            .retrieve_workflow::<String, dbos::EngineOnly>("w\0f")
+                            .result()
+                    ),
+                    refused!(
+                        client
+                            .retrieve_workflow::<String, dbos::EngineOnly>("w\0f")
+                            .result_suspend()
+                    ),
+                    refused!(child.start_with(
+                        (),
+                        StartOptions {
+                            workflow_id: Some("ch\0ild"),
+                            ..StartOptions::default()
+                        },
+                    )),
+                    refused!(child.start_with(
+                        (),
+                        StartOptions {
+                            queue: Some(QueueRequest {
+                                deduplication_id: Some("k\0ey"),
+                                ..QueueRequest::new("queue")
+                            }),
+                            ..StartOptions::default()
+                        },
+                    )),
+                ])
+            }
+        })
+        .unwrap();
+    dbos.launch().await.expect("launch failed");
+
+    let id = format!("nul-call-{}", uuid::Uuid::new_v4());
+    let refusals = dbos::__rt::timeout(Duration::from_secs(60), run_as(&calls, &id))
+        .await
+        .expect("a durable call given a NUL waited instead of failing")
+        .unwrap();
+    for refusal in refusals {
+        assert!(
+            refusal.starts_with("None Err(InvalidArgument") && refusal.contains("NUL"),
+            "{refusal}"
+        );
+    }
+    assert!(
+        matches!(
+            dbos.retrieve_workflow::<String, Error>("w\0f"),
+            Err(Error::InvalidArgument { .. })
+        ),
+        "a handle can't hold a NUL id"
+    );
+
+    dbos.shutdown().await;
+}

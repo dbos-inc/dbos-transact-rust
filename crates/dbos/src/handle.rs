@@ -13,7 +13,9 @@ use std::sync::Arc;
 use serde::de::DeserializeOwned;
 
 use crate::Executor;
-use crate::checkpoint::{PendingStep, StepPlacement, StepPosition, StepWriter};
+use crate::checkpoint::{
+    PendingStep, StepPlacement, StepPosition, StepWriter, refuse_nul_argument,
+};
 use crate::client::Transport;
 use crate::client_step::{AsValue, client_step, names as client_names};
 use crate::context::Ctx;
@@ -271,14 +273,16 @@ where
     where
         R: 'a,
     {
-        // Allocated before anything can fail, and before the check it gates: the position of this
-        // await in the parent has to be the same on the replay as it was on the run. A refusal
-        // here is carried into the future by `placed`, so `handle.result().await?` keeps its
-        // single `?` and nothing was claimed on the way to it.
-        let placement = match &self.transport {
-            Transport::Database(db_conn) => ChildResultPlacement::of(db_conn),
-            Transport::Conductor(_) => Ok(ChildResultPlacement::for_client()),
-        };
+        // Allocated here, before the check it gates: the position of this await in the parent has
+        // to be the same on the replay as it was on the run. Only a NUL in the id is refused
+        // first, which takes no id, and a replay refuses it the same way; the id can come from
+        // the caller, and the await records it beside the child's outcome. A refusal is carried
+        // into the future by `placed`, so `handle.result().await?` keeps its single `?`.
+        let placement = refuse_nul_argument("result", "workflow_id", [self.workflow_id.as_str()])
+            .and_then(|()| match &self.transport {
+                Transport::Database(db_conn) => ChildResultPlacement::of(db_conn),
+                Transport::Conductor(_) => Ok(ChildResultPlacement::for_client()),
+            });
         let built = placement.map(|awaiting| {
             let placement = awaiting.placement().clone();
             (awaiting, placement)
@@ -329,6 +333,8 @@ where
     fn suspend_placement(&self) -> Result<((Arc<Executor>, ChildResultPlacement), StepPlacement)> {
         const OPERATION: &str = "result_suspend";
         let ctx = Ctx::require_workflow_body(OPERATION)?;
+        // A handle's id can come from its caller, and the suspend writes it.
+        refuse_nul_argument(OPERATION, "workflow_id", [self.workflow_id.as_str()])?;
         let db_conn = match &self.transport {
             Transport::Database(db_conn) if db_conn.owner() == Owner::Application => db_conn,
             _ => {

@@ -520,6 +520,100 @@ async fn a_client_enqueue_with_an_empty_value_is_refused_by_its_api_name() {
     client.close().await;
 }
 
+/// A NUL, which the database can't store, is refused as the call's argument before anything is
+/// written, named as the API spells it.
+#[tokio::test]
+async fn a_client_call_given_a_nul_is_refused_by_its_api_name() {
+    fn refused<T>(result: Result<T, Error>, operation: &str, field: &str) {
+        let result = result.map(|_| ());
+        assert!(
+            matches!(&result, Err(Error::InvalidArgument { operation: op, detail })
+                if op == operation
+                    && detail.contains(&format!("`{field}` must not contain a NUL character"))
+                    && !detail.contains('\0')),
+            "{operation} {field}: {result:?}"
+        );
+    }
+    let db = test_database().await;
+    let client = client("client-nul-values", &db).await;
+
+    for (options, field) in [
+        (EnqueueOptions::new("wo\0rk"), "name"),
+        (
+            EnqueueOptions {
+                deduplication_id: Some("k\0ey"),
+                ..EnqueueOptions::new("work")
+            },
+            "deduplication_id",
+        ),
+        (
+            EnqueueOptions {
+                partition_key: Some("p\0"),
+                ..EnqueueOptions::new("work")
+            },
+            "partition_key",
+        ),
+        (
+            EnqueueOptions {
+                app_version: Some("v\0"),
+                ..EnqueueOptions::new("work")
+            },
+            "app_version",
+        ),
+        (
+            EnqueueOptions {
+                workflow_id: Some("w\0f"),
+                ..EnqueueOptions::new("work")
+            },
+            "workflow_id",
+        ),
+    ] {
+        refused(
+            client
+                .enqueue_with::<_, (), EngineOnly>("never_registered", (), options)
+                .await,
+            "enqueue a workflow",
+            field,
+        );
+    }
+    refused(
+        client
+            .send_with(
+                SendMessage {
+                    topic: Some("to\0pic"),
+                    ..SendMessage::new("nowhere", &1u32)
+                },
+                SendOptions::default(),
+            )
+            .await,
+        "send a message",
+        "topic",
+    );
+    refused(
+        client
+            .get_event::<u32>("nowhere", "k\0ey", Duration::ZERO)
+            .await,
+        "get_event",
+        "key",
+    );
+    refused(
+        dbos::DebouncerClient::new(&client, "never_registered", "work")
+            .debounce::<_, (), EngineOnly>("k\0ey", Duration::from_secs(1), ())
+            .await,
+        "debounce a workflow",
+        "key",
+    );
+
+    let rows = reader(&db)
+        .await
+        .list_workflows(&Default::default(), None)
+        .await
+        .expect("read failed");
+    assert!(rows.is_empty(), "nothing was written");
+
+    client.close().await;
+}
+
 /// A key's empty class or config is absent, and is written as `NULL`.
 #[tokio::test]
 async fn an_enqueued_key_writes_an_empty_class_or_config_as_null() {

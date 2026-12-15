@@ -451,7 +451,7 @@ pub enum QueueConflict {
 ///   concurrency limit cannot be paused through `concurrency` at all.
 fn validate(name: &str, options: &QueueOptions) -> Result<()> {
     validate_fields(options)
-        .map_err(|(_, detail)| Error::Config(format!("queue `{name}`: {detail}")))
+        .map_err(|(_, detail)| Error::Config(format!("queue `{}`: {detail}", name.escape_debug())))
 }
 
 /// The rules themselves, naming the field that failed beside the message.
@@ -899,7 +899,7 @@ impl DbConnection {
                 // The refusal `validate` handed down, restored to the shape a registration's would
                 // have taken: the caller made an API mistake, not the database.
                 SysdbError::InvalidInput { detail, .. } => {
-                    Error::Config(format!("queue `{name}`: {detail}"))
+                    Error::Config(format!("queue `{}`: {detail}", name.escape_debug()))
                 }
                 SysdbError::NotRegistered { .. } => {
                     Error::Config(format!("no queue named `{name}` is registered"))
