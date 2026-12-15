@@ -56,7 +56,12 @@ pub(crate) struct RegisteredWorkflow {
     pub(crate) serialization: SerializationFormat,
     /// As [`WorkflowOptions::auto_upgrade`] said.
     pub(crate) auto_upgrade: Option<bool>,
+    /// As [`WorkflowOptions::max_recovery_attempts`] said.
+    pub(crate) max_recovery_attempts: Option<u32>,
 }
+
+/// How many times a workflow is recovered unless its registration says otherwise.
+const DEFAULT_MAX_RECOVERY_ATTEMPTS: u32 = 100;
 
 /// How a workflow is registered, beyond its name and its body.
 ///
@@ -69,7 +74,7 @@ pub(crate) struct RegisteredWorkflow {
 ///     ..Default::default()
 /// };
 /// ```
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WorkflowOptions {
     /// How a start of this workflow encodes its input, output and error, unless the start
     /// chooses otherwise.
@@ -84,6 +89,31 @@ pub struct WorkflowOptions {
     /// Whether this registration is auto-upgraded: `Some(true)` enrolls it, `Some(false)` keeps
     /// it out, and `None` follows [`Config::auto_upgrade`](crate::Config::auto_upgrade).
     pub auto_upgrade: Option<bool>,
+
+    /// How many times an interrupted workflow is recovered before it is given up on. 100 by
+    /// default; `None` is no limit.
+    ///
+    /// A workflow that keeps being interrupted may be what is crashing its executors. The recovery
+    /// past this limit doesn't run it, and leaves it
+    /// [`MaxRecoveryAttemptsExceeded`](crate::WorkflowState::MaxRecoveryAttemptsExceeded) instead.
+    /// [`DBOS::resume`](crate::DBOS::resume) starts it again with its count cleared. `Some(0)`
+    /// never recovers it: it runs at most once, and its first recovery gives up on it.
+    ///
+    /// The limit is the one registered by the executor that picks the workflow up, so a changed
+    /// limit applies to workflows already started, once an executor that has it picks them up.
+    /// Moving an unfinished workflow to a new version by [auto upgrade](Self::auto_upgrade) counts
+    /// as a recovery too.
+    pub max_recovery_attempts: Option<u32>,
+}
+
+impl Default for WorkflowOptions {
+    fn default() -> Self {
+        Self {
+            serialization: SerializationFormat::default(),
+            auto_upgrade: None,
+            max_recovery_attempts: Some(DEFAULT_MAX_RECOVERY_ATTEMPTS),
+        }
+    }
 }
 
 /// Every workflow this instance knows about, and its alert handler.
@@ -436,6 +466,7 @@ impl DBOS {
                 body: erased,
                 serialization: options.serialization,
                 auto_upgrade: options.auto_upgrade,
+                max_recovery_attempts: options.max_recovery_attempts,
             },
         )?;
         tracing::debug!(workflow = %name, "registered a workflow");

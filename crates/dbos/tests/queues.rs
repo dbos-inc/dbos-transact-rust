@@ -799,7 +799,7 @@ async fn a_queued_workflow_with_a_legacy_input_runs_with_it() {
 
 /// **A dequeue parks a workflow past its recovery limit instead of running it**, and runs one
 /// at the limit. The claim counts the attempt it starts, and the dispatch reads that count: with
-/// the shared limit of 100, a row the claim takes to 102 is parked and one it takes to 101 runs.
+/// the default limit of 100, a row the claim takes to 102 is parked and one it takes to 101 runs.
 ///
 /// The counts are written while the workflows sit on a queue nothing polls yet, then the queue is
 /// registered so the real dequeue takes both.
