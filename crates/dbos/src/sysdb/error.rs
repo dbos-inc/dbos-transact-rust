@@ -434,7 +434,7 @@ impl std::fmt::Display for BackendError {
 /// SQLite backend would decide on message text instead.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum BackendErrorKind {
-    /// The connection failed, or the server cannot serve requests right now.
+    /// The connection failed or was refused, or the server cannot serve requests right now.
     ///
     /// Retried until it can.
     Connection,

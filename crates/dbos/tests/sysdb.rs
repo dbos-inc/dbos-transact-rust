@@ -1492,6 +1492,97 @@ async fn a_killed_connection_is_a_connection_failure() {
     }
 }
 
+/// **A login the server refuses is waited out**, as while a password is rotated: the call goes on
+/// once the server accepts it. Connecting in the first place isn't, so a wrong password fails at
+/// launch.
+#[tokio::test]
+async fn a_refused_login_is_waited_out() {
+    use sqlx::Executor;
+
+    let db = test_database().await;
+    if matches!(db.backend(), Backend::Cockroach) {
+        eprintln!("skipped on CockroachDB: the test server runs insecure, and checks no password");
+        return;
+    }
+    let mut admin = db.admin_connection().await;
+    // Unique, because roles belong to the server, which the tests share.
+    let role = format!("rotated_{}", uuid::Uuid::new_v4().simple());
+    admin
+        .execute(sqlx::AssertSqlSafe(format!(
+            "CREATE ROLE {role} SUPERUSER LOGIN PASSWORD 'before'"
+        )))
+        .await
+        .unwrap();
+    let options = db.options().username(&role).password("after");
+    let pool = db.pool_options().connect_lazy_with(options.clone());
+
+    let refused = sqlx::query("SELECT 1").execute(&pool).await;
+    let refused = Error::from(refused.expect_err("the server accepted the wrong password"));
+    assert!(
+        matches!(
+            &refused,
+            Error::Backend(BackendError { sqlstate, kind: BackendErrorKind::Connection, .. })
+                if sqlstate.as_deref() == Some("28P01")
+        ),
+        "{refused:?}"
+    );
+
+    let url = format!(
+        "postgres://{role}:after@{}:{}/{}",
+        options.get_host(),
+        options.get_port(),
+        options.get_database().unwrap()
+    );
+    let connected = tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        PostgresSystemDatabase::connect(&Config {
+            url: &url,
+            max_connections: 1,
+            use_listen_notify: false,
+            idle_transaction_timeout: Default::default(),
+            migrate: false,
+            settings: Settings::default(),
+        }),
+    )
+    .await
+    .expect("connecting with a wrong password waited");
+    assert!(connected.is_err());
+
+    let sys = PostgresSystemDatabase::from_pool(
+        pool.clone(),
+        &Settings {
+            backoff: BackoffSettings {
+                initial_backoff: std::time::Duration::from_millis(50),
+                max_backoff: std::time::Duration::from_millis(200),
+                ..BackoffSettings::default()
+            },
+            ..Settings::default()
+        },
+    );
+    let wf = workflow("wf-rotated");
+    let mut call =
+        std::pin::pin!(sys.init_workflow(&wf, None, WorkflowIdReusePolicy::ReturnExisting));
+    tokio::time::timeout(std::time::Duration::from_millis(500), call.as_mut())
+        .await
+        .expect_err("the call didn't wait for the login to be accepted");
+    admin
+        .execute(sqlx::AssertSqlSafe(format!(
+            "ALTER ROLE {role} PASSWORD 'after'"
+        )))
+        .await
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(20), call)
+        .await
+        .expect("the retry never recovered")
+        .expect("the call should have succeeded once the login was accepted");
+
+    pool.close().await;
+    admin
+        .execute(sqlx::AssertSqlSafe(format!("DROP ROLE {role}")))
+        .await
+        .unwrap();
+}
+
 /// Seeds a fixed set of workflows for the filter tests, and returns the database holding them.
 ///
 /// Five workflows chosen so that every filter has both a match and a non-match. Some columns are

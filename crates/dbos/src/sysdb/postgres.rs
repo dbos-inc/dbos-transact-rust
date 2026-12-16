@@ -158,6 +158,7 @@ fn empty_to_none<S: AsRef<str>>(value: Option<S>) -> Option<S> {
 /// | `08…` | connection exception | connection |
 /// | `57…` | operator intervention — shutdown, cannot connect now | connection |
 /// | `53…` | insufficient resources — out of memory, too many connections | connection |
+/// | `28…`, `3D000` | login refused, no such database | connection |
 /// | `40001`, `40P01` | serialization failure, deadlock detected | conflict |
 /// | `25P03` | the session sat idle in a transaction too long, and was ended | connection |
 /// | `08P01` at `ERROR` | protocol violation — a malformed request | other |
@@ -166,7 +167,11 @@ fn empty_to_none<S: AsRef<str>>(value: Option<S>) -> Option<S> {
 /// | anything else | the request reached the database and was rejected | other |
 ///
 /// `53` is grouped with connections: `53300 too_many_connections` is a failure to obtain a
-/// connection.
+/// connection. So are class `28` and `3D000`: the server refused a new connection, for its password
+/// or its database, and the request never ran. Once a system database is in use, that is a password
+/// being rotated or a database being restored, and failing would end the workflows that met it. The
+/// cost is that a password that stays wrong is retried for as long as it does. Launch isn't, since
+/// it connects outside the retry.
 ///
 /// **Class `40` by exact code, every other class by prefix.** A prefix covers codes nobody has seen
 /// yet, which is right for a class whose every member means the same thing. Class `40` is not
@@ -183,7 +188,8 @@ fn empty_to_none<S: AsRef<str>>(value: Option<S>) -> Option<S> {
 /// `57014` is a statement cancelled while the connection stayed healthy, by `statement_timeout`
 /// or by someone cancelling the backend; a timeout fires again on every attempt, and a deliberate
 /// cancel is meant to stop the work, not delay it. `57P04` names a database that was dropped,
-/// which no wait brings back: a standby reports it when the primary drops the database.
+/// which no wait brings back: a standby reports it when the primary drops the database. Only the
+/// call it interrupts fails with it; a later one meets `3D000` as it reconnects, and waits.
 ///
 /// **CockroachDB's bare `query execution canceled` is the exception to `57014`.** A node that
 /// drains, as every rolling restart does, cuts off in-flight statements with it (or with `57P01`,
@@ -277,8 +283,12 @@ fn classify_sqlstate(
     if code == "25P03" {
         return BackendErrorKind::Connection;
     }
+    // No database of that name, which a new connection is told; see [`classify`].
+    if code == "3D000" {
+        return BackendErrorKind::Connection;
+    }
     match &code[..2.min(code.len())] {
-        "08" | "53" | "57" => BackendErrorKind::Connection,
+        "08" | "28" | "53" | "57" => BackendErrorKind::Connection,
         // `XX` is the internal-error class, and CockroachDB's `XXUUU` is its catch-all: the
         // code it attaches to a failure it has no better code for. That includes losing the
         // connection to a client mid-read, which it reports as an internal error whose
@@ -10274,6 +10284,26 @@ mod tests {
         );
     }
 
+    /// A missing database refuses the connection; a missing schema, table or grant refuses the
+    /// request.
+    #[test]
+    fn a_missing_database_is_a_connection_failure() {
+        for severity in [PgSeverity::Fatal, PgSeverity::Error] {
+            assert_eq!(
+                classify_sqlstate("3D000", Some(severity), None),
+                BackendErrorKind::Connection,
+                "{severity:?}"
+            );
+        }
+        for code in ["3F000", "42P01", "42501"] {
+            assert_eq!(
+                classify_sqlstate(code, Some(PgSeverity::Error), None),
+                BackendErrorKind::Other,
+                "{code}"
+            );
+        }
+    }
+
     /// A protocol violation the server raises as an error is a malformed request; one that ends
     /// the session is a pooler closing the connection, which reconnecting cures.
     #[test]
@@ -10297,7 +10327,9 @@ mod tests {
     /// The prefix classes are unchanged by the exact-code rules.
     #[test]
     fn connection_classes_match_by_prefix() {
-        for code in ["08000", "08006", "08007", "53300", "57P01", "57P05"] {
+        for code in [
+            "08000", "08006", "08007", "28000", "28P01", "53300", "57P01", "57P05",
+        ] {
             assert_eq!(
                 classify_sqlstate(code, Some(PgSeverity::Error), None),
                 BackendErrorKind::Connection,
