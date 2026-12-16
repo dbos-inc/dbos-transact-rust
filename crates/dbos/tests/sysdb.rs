@@ -14406,7 +14406,10 @@ fn answers_lost_at_commit() -> [Error; 2] {
 /// time, would start nothing more until the executor restarts.
 #[tokio::test]
 async fn a_claim_whose_answer_was_lost_returns_the_rows_it_took() {
-    let (sys, _db) = sysdb_with(&two_per_batch_retried_soon()).await;
+    let (sys, db) = sysdb_with(&two_per_batch()).await;
+    if skip_dequeue_completeness(&db) {
+        return;
+    }
     for lost in answers_lost_at_commit() {
         let name = unique_queue("lost-claim");
         sys.upsert_queue(
@@ -14456,7 +14459,10 @@ async fn a_sweep_whose_answer_was_lost_returns_each_row_once() {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
 
-    let (sys, _db) = sysdb_with(&two_per_batch_retried_soon()).await;
+    let (sys, db) = sysdb_with(&two_per_batch()).await;
+    if skip_dequeue_completeness(&db) {
+        return;
+    }
     for lost in answers_lost_at_commit() {
         let name = unique_queue("lost-sweep");
         let queue = partitioned_queue(&sys, name).await;
@@ -14521,18 +14527,6 @@ async fn a_failed_claim_that_took_nothing_is_still_an_error() {
     );
     let row = sys.get_workflow(name).await.unwrap().unwrap();
     assert_eq!(row.status, WorkflowState::Enqueued);
-}
-
-/// [`two_per_batch`], asking again moments rather than a second after a lost connection.
-fn two_per_batch_retried_soon() -> Settings<'static> {
-    Settings {
-        backoff: BackoffSettings {
-            initial_backoff: std::time::Duration::from_millis(20),
-            max_backoff: std::time::Duration::from_millis(100),
-            ..BackoffSettings::default()
-        },
-        ..two_per_batch()
-    }
 }
 
 /// Enqueues one workflow with the priority, version and partition key given.
@@ -15025,10 +15019,10 @@ async fn a_failed_batch_keeps_the_claims_of_the_batches_before_it() {
     assert_eq!(next, [last.as_str()]);
 }
 
-/// **A later batch waits out a lost connection, as the first does**, and then claims its
-/// partitions. The claims earlier batches committed wait with it, and the sweep returns them all.
+/// **A batch that loses its connection ends the sweep like any other failure**: the sweep returns
+/// what earlier batches claimed, and the next one claims the rest.
 #[tokio::test]
-async fn a_later_batch_waits_out_a_lost_connection() {
+async fn a_batch_that_loses_its_connection_ends_the_sweep() {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -15040,7 +15034,7 @@ async fn a_later_batch_waits_out_a_lost_connection() {
     let queue = partitioned_queue(&sys, name).await;
     let ids = enqueue_across_partitions(&sys, name, 3).await;
 
-    // The second batch loses its connection once; retried, it claims the last partition.
+    // The second batch loses its connection before it claims the last partition.
     let batches = Arc::new(AtomicUsize::new(0));
     let hook = dbos::__test_hooks::on(dbos::__test_hooks::points::PARTITION_CLAIM, name, {
         let batches = Arc::clone(&batches);
@@ -15061,10 +15055,12 @@ async fn a_later_batch_waits_out_a_lost_connection() {
     let started = sys
         .start_queued_partitioned_workflows(&queue, "exec-1", "v1", "claim", None)
         .await
-        .expect("the sweep should wait out the lost connection");
-    assert_eq!(hook.fired(), 3, "the failed batch should have been retried");
+        .expect("the first batch's claims should be returned, not the second's failure");
+    assert_eq!(hook.fired(), 2, "the failed batch was retried");
     drop(hook);
-    assert_eq!(started, ids);
+    assert_eq!(started, ids[..2]);
+    let last = sys.get_workflow(&ids[2]).await.unwrap().unwrap();
+    assert_eq!(last.status, WorkflowState::Enqueued);
 }
 
 /// A batch that fails before any batch committed fails the sweep, which claimed nothing, and the

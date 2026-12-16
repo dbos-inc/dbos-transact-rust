@@ -189,9 +189,8 @@ pub mod points {
     /// In `start_queued_workflows` and in each batch of the partitioned sweep, **after** the claim
     /// that marked its rows `PENDING` has committed. Scope: the queue name.
     ///
-    /// Failing here with a connection failure loses the acknowledgement of a claim that landed: the
-    /// retry must return the rows it took rather than claim more. Failing with any other, short of
-    /// a conflict, is a commit whose result the server doesn't know.
+    /// Failing here, with anything but a conflict, loses the acknowledgement of a claim that landed,
+    /// and the call must return the rows it took.
     pub const QUEUE_CLAIM_COMMIT: &str = "queue_claim_commit";
 
     /// In the partitioned sweep, inside a batch's transaction and **before** it takes the batch's

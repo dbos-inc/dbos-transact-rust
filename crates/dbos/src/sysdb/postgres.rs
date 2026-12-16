@@ -82,7 +82,7 @@ use super::migrations::{self, quote_identifier};
 use super::notify::{
     EVENTS_CHANNEL, Registry, STREAMS_CHANNEL, event_key, message_key, stream_key,
 };
-use super::retry::{BackoffSettings, RetryPlan, with_retry};
+use super::retry::{BackoffSettings, with_retry};
 use super::{PARTITIONED_DEQUEUE_BATCH_SIZE, PARTITIONED_DEQUEUE_SWEEP_CAP};
 use std::sync::{Arc, LazyLock, OnceLock};
 use std::time::Duration;
@@ -549,7 +549,7 @@ pub struct PostgresSystemDatabase {
     /// Shared with the enterprise crate's handle on the same pool, so that it reads this answer
     /// rather than asking again, and an answer either learns first serves both.
     dialect: Arc<tokio::sync::OnceCell<migrations::Dialect>>,
-    retry_plan: RetryPlan,
+    retry_plan: BackoffSettings,
     /// See [`Settings::partition_sweep_cap`].
     partition_sweep_cap: u32,
     /// See [`Settings::partition_batch_size`].
@@ -697,7 +697,7 @@ impl PostgresSystemDatabase {
                 Arc::clone(&notify),
                 config.settings.notification_coalesce,
             )),
-            retry_plan: RetryPlan::new(config.settings.backoff),
+            retry_plan: config.settings.backoff,
             pool,
             notify,
             listener_task: std::sync::Mutex::default(),
@@ -825,7 +825,7 @@ impl PostgresSystemDatabase {
 
     /// How this handle retries a statement that failed for a reason that will pass.
     #[cfg(feature = "engine")]
-    pub(crate) fn retry_plan(&self) -> &RetryPlan {
+    pub(crate) fn retry_plan(&self) -> &BackoffSettings {
         &self.retry_plan
     }
 
@@ -860,7 +860,7 @@ impl PostgresSystemDatabase {
                 Arc::clone(&notify),
                 settings.notification_coalesce,
             )),
-            retry_plan: RetryPlan::new(settings.backoff),
+            retry_plan: settings.backoff,
             pool,
             notify,
             listener_task: std::sync::Mutex::default(),
@@ -886,72 +886,40 @@ impl PostgresSystemDatabase {
         Ok(self.dialect().await? == migrations::Dialect::Postgres)
     }
 
-    /// Runs one queue claim, retrying it as [`with_retry`] does, and returns the rows it took even
-    /// when the answer to its commit was lost.
+    /// The rows a failed queue claim took, or its `error` if it took none.
     ///
     /// **A claim can commit and still fail**: the connection can drop during the commit, or the
-    /// server can say it doesn't know the result. Its rows are then `PENDING`, so claiming again
+    /// server can say it doesn't know the result. Its rows are then `PENDING`, so the next claim
     /// passes them by, and nothing would run them until this executor restarts, while they use up
-    /// the queue's concurrency. So a second attempt first looks for rows under this claim's own
-    /// `owner_xid` and returns those instead of claiming more, and so does a claim that fails for
-    /// good. A claim that works the first time pays nothing for this.
+    /// the queue's concurrency. So a claim is not retried here. This looks for rows under the
+    /// claim's own `owner_xid`, waiting out a lost connection to do it, and leaves claiming more to
+    /// the next poll. A commit still under way when this looks is missed, and left to recovery.
+    ///
+    /// A claim that lost a race rolled back, so it is returned at once for the poll to answer.
     ///
     /// `earlier` is what this `owner_xid` has already returned, from an earlier batch of the same
-    /// sweep. `started` turns the rows found into what the claim returns.
-    ///
-    /// Conflicts are not replayed. A claim expects to lose races to its peers, with a `NOWAIT` row
-    /// lock a peer holds, or on CockroachDB a serialization failure, and its caller's answer to a
-    /// lost one, poll again later or skip this partition, is the right one, which a replay
-    /// underneath it would hide.
-    async fn with_claim_retry<T, F, Fut>(
+    /// sweep.
+    async fn recover_claim(
         &self,
-        operation: &str,
         queue_name: &str,
         owner_xid: &str,
         earlier: &[String],
-        started: fn(Vec<String>) -> T,
-        claim: F,
-    ) -> Result<T, Error>
-    where
-        T: Send,
-        F: Fn() -> Fut + Send + Sync,
-        Fut: Future<Output = Result<T, Error>> + Send,
-    {
-        let plan = self.retry_plan.without_conflict_replay();
-        let mut retried = false;
-        let claimed = with_retry(&plan, operation, || {
-            let claim = claim();
-            let look_first = std::mem::replace(&mut retried, true);
-            async move {
-                if look_first {
-                    let kept = self.claimed_under(queue_name, owner_xid, earlier).await?;
-                    if !kept.is_empty() {
-                        return Ok(started(kept));
-                    }
-                }
-                claim.await
-            }
-        })
-        .await;
-        let error = match claimed {
-            Ok(claimed) => return Ok(claimed),
-            Err(error) => error,
-        };
-        // A lost race rolled back, so it kept nothing.
+        error: Error,
+    ) -> Result<Vec<String>, Error> {
         if lost_to_a_peer(&error) {
             return Err(error);
         }
-        let kept = with_retry(&plan, operation, || {
+        let claimed = with_retry(&self.retry_plan, "recover_claim", || {
             self.claimed_under(queue_name, owner_xid, earlier)
         })
         .await;
-        match kept {
-            Ok(kept) if !kept.is_empty() => {
+        match claimed {
+            Ok(claimed) if !claimed.is_empty() => {
                 tracing::warn!(
-                    queue = queue_name, started = kept.len(), error = %error,
+                    queue = queue_name, started = claimed.len(), error = %error,
                     "a queue claim failed after it committed; starting what it claimed"
                 );
-                Ok(started(kept))
+                Ok(claimed)
             }
             // The claim's own failure is the one to report, whether or not the look failed too.
             _ => Err(error),
@@ -967,7 +935,7 @@ impl PostgresSystemDatabase {
         earlier: &[String],
     ) -> Result<Vec<String>, Error> {
         let workflow_table = self.tables.workflow_status.as_str();
-        let claimed: Vec<String> = sqlx::query_scalar(AssertSqlSafe(format!(
+        Ok(sqlx::query_scalar(AssertSqlSafe(format!(
             "SELECT workflow_uuid FROM {workflow_table} \
              WHERE queue_name = $1 AND status = 'PENDING' AND owner_xid = $2 \
                AND workflow_uuid <> ALL($3::text[]) \
@@ -977,15 +945,7 @@ impl PostgresSystemDatabase {
         .bind(owner_xid)
         .bind(earlier)
         .fetch_all(&self.pool)
-        .await?;
-        if !claimed.is_empty() {
-            tracing::debug!(
-                queue = queue_name,
-                claimed = claimed.len(),
-                "found the rows of a claim whose answer was lost"
-            );
-        }
-        Ok(claimed)
+        .await?)
     }
 
     /// Which server this is, asking it only if [`connect`](Self::connect) did not.
@@ -1011,7 +971,7 @@ fn lost_to_a_peer(error: &Error) -> bool {
 pub(crate) async fn cached_dialect(
     cell: &tokio::sync::OnceCell<migrations::Dialect>,
     pool: &PgPool,
-    plan: &RetryPlan,
+    plan: &BackoffSettings,
 ) -> Result<migrations::Dialect, Error> {
     cell.get_or_try_init(|| {
         with_retry(plan, "detect_dialect", move || async move {
@@ -7563,7 +7523,7 @@ impl SystemDatabase for PostgresSystemDatabase {
             None => "BEGIN ISOLATION LEVEL READ COMMITTED",
         };
 
-        let claim = move || async move {
+        let claim = async move {
             let mut tx = pool.begin_with(begin).await?;
 
             if let Some((key, stop)) = claim_lock {
@@ -7800,15 +7760,13 @@ impl SystemDatabase for PostgresSystemDatabase {
             }
             Ok(Dequeued::Started(started))
         };
-        self.with_claim_retry(
-            "start_queued_workflows",
-            &queue.name,
-            owner_xid,
-            &[],
-            Dequeued::Started,
-            claim,
-        )
-        .await
+        match claim.await {
+            Err(error) => self
+                .recover_claim(&queue.name, owner_xid, &[], error)
+                .await
+                .map(Dequeued::Started),
+            claimed => claimed,
+        }
     }
 
     async fn count_pending_queue_workflows(&self, queue_name: &str) -> Result<i64, Error> {
@@ -7991,15 +7949,11 @@ impl SystemDatabase for PostgresSystemDatabase {
             "BEGIN ISOLATION LEVEL SERIALIZABLE"
         };
 
-        // Conflicts are not replayed, as in `start_queued_workflows`: losing a race is the caller's
-        // to answer.
-        let plan = self.retry_plan.without_conflict_replay();
-
         // **The walk takes no lock and claims nothing.** It finds the partitions worth claiming
         // from — idle, with a head this executor may run — and each batch below picks their heads
         // again under its locks.
         let (is_latest, partitions) = with_retry(
-            &plan,
+            &self.retry_plan,
             "start_queued_partitioned_workflows",
             move || async move {
                 let mut tx = pool.begin().await?;
@@ -8073,15 +8027,15 @@ impl SystemDatabase for PostgresSystemDatabase {
         // **One short transaction per batch**, so a sweep holds at most a batch's locks, and only
         // while it claims that batch: a peer's sweep waits for none of them, it passes them by.
         //
-        // **A later batch waits out a lost connection, as every batch does.** The claims earlier
-        // batches committed wait with it, `PENDING` and undispatched, since they reach dispatch
-        // only when this sweep returns. Dispatch would wait for the database too, unless the
-        // failure is one only this batch meets.
+        // **A batch that fails having claimed nothing ends the sweep.** `recover_claim` looks for
+        // what it took first. That look waits out a lost connection, and the claims earlier batches
+        // committed wait with it, `PENDING` and undispatched, but dispatch would wait for the
+        // database too.
         let mut started: Vec<String> = Vec::new();
         for batch in partitions.chunks(self.partition_batch_size.get()) {
             let lock_ids: Vec<i32> = batch.iter().map(|pk| partition_claim_lock_id(pk)).collect();
             let (version_predicate, lock_ids) = (version_predicate.as_str(), lock_ids.as_slice());
-            let claim = move || async move {
+            let claim = async move {
                 let mut tx = pool.begin_with(begin_batch).await?;
                 test_hook!(crate::test_hooks::points::PARTITION_LOCKS, &queue.name)?;
 
@@ -8244,23 +8198,19 @@ impl SystemDatabase for PostgresSystemDatabase {
                     .map(str::to_owned)
                     .collect::<Vec<String>>())
             };
-            let claimed = self
-                .with_claim_retry(
-                    "start_queued_partitioned_workflows",
-                    &queue.name,
-                    owner_xid,
-                    &started,
-                    std::convert::identity,
-                    claim,
-                )
-                .await;
+            let claimed = match claim.await {
+                Err(error) => {
+                    self.recover_claim(&queue.name, owner_xid, &started, error)
+                        .await
+                }
+                claimed => claimed,
+            };
             match claimed {
                 Ok(claimed) => started.extend(claimed),
                 // **Earlier batches committed, and their claims must reach dispatch**: a claimed
                 // row nobody dispatches stays `PENDING` until recovery, and gates its partition
-                // the whole time. So a batch that a peer won, or that failed for a reason waiting
-                // won't fix, stops the sweep here and returns them; the next poll retries the
-                // rest. A lost connection never lands here, since `with_retry` waits it out.
+                // the whole time. So a batch that a peer won, or that failed having claimed nothing,
+                // stops the sweep here and returns them; the next poll retries the rest.
                 Err(error) if !started.is_empty() => {
                     if lost_to_a_peer(&error) {
                         tracing::debug!(
@@ -10301,7 +10251,7 @@ pub(crate) async fn check_owner_in_table(
 mod tests {
     use super::{
         AssertSqlSafe, BackoffSettings, NOW_MS_SQL, PgPool, PgSeverity, PollingConcurrency,
-        PostgresSystemDatabase, RetryPlan, Settings, background_job_lock_name, classify_sqlstate,
+        PostgresSystemDatabase, Settings, background_job_lock_name, classify_sqlstate,
         is_transport_failure, latest_version_sql, split_database, status_list_sql,
         step_listing_query, timed_out_sweep_sql, with_retry,
     };
@@ -10698,7 +10648,7 @@ mod tests {
     async fn a_malformed_statement_is_refused_not_retried() {
         let db = dbos_test_support::test_database().await;
         let pool = &db.pool().await;
-        let plan = RetryPlan::new(BackoffSettings::default());
+        let plan = BackoffSettings::default();
 
         let outcome = crate::rt::timeout(
             std::time::Duration::from_secs(10),
@@ -10733,7 +10683,7 @@ mod tests {
     async fn a_statement_timeout_is_refused_not_retried() {
         let db = dbos_test_support::test_database().await;
         let pool = &db.pool().await;
-        let plan = RetryPlan::new(BackoffSettings::default());
+        let plan = BackoffSettings::default();
 
         let outcome = crate::rt::timeout(
             std::time::Duration::from_secs(10),

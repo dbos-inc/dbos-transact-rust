@@ -1,7 +1,8 @@
 //! Retrying system database operations that failed for reasons that may pass.
 //!
-//! Every sysdb call is wrapped in this. The bargain: if DBOS loses its database connection,
-//! everything pauses until the connection is recovered, trading availability for correctness.
+//! Every sysdb call is wrapped in this, except a queue claim, whose retry is the next poll. The
+//! bargain: if DBOS loses its database connection, everything pauses until the connection is
+//! recovered, trading availability for correctness.
 //!
 //! That trade is the point. A workflow engine whose durable state is briefly unreachable has
 //! two choices: block, or report a failure that the caller will treat as a real outcome and act
@@ -13,9 +14,8 @@
 //! backend-specific. This module only acts on the verdict:
 //!
 //! - [`BackendErrorKind::Connection`] — retried until the database answers.
-//! - [`BackendErrorKind::Conflict`] — replayed on a short schedule of its own, unless the call
-//!   opts out. The database rolled the transaction back so a peer could commit, which makes the
-//!   replay safe.
+//! - [`BackendErrorKind::Conflict`] — replayed on a short schedule of its own. The database
+//!   rolled the transaction back so a peer could commit, which makes the replay safe.
 //! - [`BackendErrorKind::Other`], and every non-backend error, are returned immediately.
 //!   None is known to pass, so waiting on one could wait forever.
 //!
@@ -66,38 +66,6 @@ impl Default for BackoffSettings {
     }
 }
 
-/// How a handle retries: the backoff settings it was configured with, and which failures are
-/// waited out, which the system database settles for itself.
-#[derive(Debug, Clone)]
-pub(crate) struct RetryPlan {
-    backoff: BackoffSettings,
-    /// Whether to replay transaction conflicts. Only a dequeue turns it off; see
-    /// [`without_conflict_replay`](Self::without_conflict_replay).
-    retry_conflicts: bool,
-}
-
-impl RetryPlan {
-    pub(crate) fn new(backoff: BackoffSettings) -> Self {
-        Self {
-            backoff,
-            retry_conflicts: true,
-        }
-    }
-
-    /// This, with conflict replay turned off and connection retries left as they are.
-    ///
-    /// For a dequeue, which expects to lose races to its peers: on CockroachDB, a serialization
-    /// failure. (A `NOWAIT` lock another worker holds is no conflict, and is never replayed.) The
-    /// poll loop's answer, to poll again later or skip the partition, is the right one, so the
-    /// conflict has to reach it rather than be slept off underneath it.
-    pub(super) fn without_conflict_replay(&self) -> Self {
-        Self {
-            retry_conflicts: false,
-            ..self.clone()
-        }
-    }
-}
-
 /// Runs `work` until it succeeds or fails for a reason that will not pass.
 ///
 /// There is no attempt limit, for connection failures or for conflicts. Giving up would hand the
@@ -111,7 +79,7 @@ impl RetryPlan {
 /// on stable. The practical consequence is that the future may not borrow from the closure, so
 /// call sites capture shared references (which are `Copy`) into a `move ||` and a `move` block.
 pub(crate) async fn with_retry<T, F, Fut>(
-    plan: &RetryPlan,
+    settings: &BackoffSettings,
     operation: &str,
     mut work: F,
 ) -> Result<T, Error>
@@ -119,7 +87,6 @@ where
     F: FnMut() -> Fut,
     Fut: Future<Output = Result<T, Error>> + Send,
 {
-    let settings = &plan.backoff;
     let mut backoff = settings.initial_backoff;
     let mut conflict_backoff = settings.conflict_initial_backoff;
     let mut attempt: u32 = 0;
@@ -141,7 +108,6 @@ where
                 backoff = (backoff * 2).min(settings.max_backoff);
                 (delay, true)
             }
-            BackendErrorKind::Conflict if !plan.retry_conflicts => return Err(error),
             BackendErrorKind::Conflict => {
                 // A conflict is ordinary contention and usually clears within a replay or two,
                 // so it is logged at debug. Once the backoff has reached its ceiling the call has
@@ -206,14 +172,13 @@ mod tests {
 
     /// Backoff long enough to be visible if it were ever waited on, short enough that a test
     /// which does wait on it still finishes.
-    fn fast() -> RetryPlan {
-        let backoff = BackoffSettings {
+    fn fast() -> BackoffSettings {
+        BackoffSettings {
             initial_backoff: Duration::from_millis(1),
             max_backoff: Duration::from_millis(4),
             conflict_initial_backoff: Duration::from_millis(1),
             conflict_max_backoff: Duration::from_millis(4),
-        };
-        RetryPlan::new(backoff)
+        }
     }
 
     #[tokio::test]
@@ -269,45 +234,6 @@ mod tests {
         .await;
         assert!(matches!(result, Err(Error::ConflictingWorkflow { .. })));
         assert_eq!(calls.load(Ordering::Relaxed), 1);
-    }
-
-    /// With conflict replay off, the first conflict is the caller's to handle, while connection
-    /// failures are still waited out.
-    #[tokio::test]
-    async fn without_conflict_replay_returns_the_first_conflict() {
-        let plan = fast().without_conflict_replay();
-
-        let calls = AtomicU32::new(0);
-        let calls = &calls;
-        let result: Result<(), _> = with_retry(&plan, "test", move || async move {
-            calls.fetch_add(1, Ordering::Relaxed);
-            Err(backend_error(BackendErrorKind::Conflict))
-        })
-        .await;
-        assert!(result.is_err());
-        assert_eq!(
-            calls.load(Ordering::Relaxed),
-            1,
-            "the conflict was replayed"
-        );
-
-        let calls = AtomicU32::new(0);
-        let calls = &calls;
-        let result = with_retry(&plan, "test", move || async move {
-            let seen = calls.fetch_add(1, Ordering::Relaxed) + 1;
-            if seen < 3 {
-                Err(backend_error(BackendErrorKind::Connection))
-            } else {
-                Ok(())
-            }
-        })
-        .await;
-        assert!(result.is_ok());
-        assert_eq!(
-            calls.load(Ordering::Relaxed),
-            3,
-            "connection retries stay on"
-        );
     }
 
     /// The delay stays inside the advertised band, and never exceeds the ceiling.

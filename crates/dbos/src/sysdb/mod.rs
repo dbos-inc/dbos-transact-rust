@@ -1535,8 +1535,10 @@ pub trait SystemDatabase: Send + Sync {
     /// race from the caller that decides how long to wait.
     ///
     /// A deadlock (`40P01`) is returned unreplayed too, but it is not a lost race: nothing in the
-    /// dequeue expects one, so the caller treats it as an error. Connection failures are still
-    /// retried here.
+    /// dequeue expects one, so the caller treats it as an error.
+    ///
+    /// Any other failure is returned too, unless the claim committed before it failed: then the
+    /// rows it took are returned. A lost connection is waited out to find out.
     ///
     /// `application_version` is this executor's. A workflow with no version recorded is eligible
     /// only when this executor is running the *latest* registered version, so a rolling deploy
