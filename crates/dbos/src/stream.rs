@@ -671,7 +671,9 @@ where
                     let timed_out = self.read.timed_out();
                     return Err(placement.fail(name, started_at, timed_out).await);
                 }
-                Err(failed) => return Err(placement.fail(name, started_at, failed).await),
+                Err(failed) => {
+                    return Err(fail_read(placement, name, started_at, failed).await);
+                }
             }
         }
 
@@ -702,6 +704,21 @@ where
             "stream value",
         )
         .map(Some)
+    }
+}
+
+/// What a read whose wait failed answers with. A refusal, such as a workflow that does not exist, is
+/// recorded as the read's answer; a database failure is returned with nothing recorded, so a replay
+/// reads again.
+async fn fail_read(
+    placement: &StepPlacement,
+    name: &str,
+    started_at: Timestamp,
+    failed: Error,
+) -> Error {
+    match failed {
+        Error::SystemDatabase(crate::sysdb::Error::Backend(_)) => failed,
+        refused => placement.fail(name, started_at, refused).await,
     }
 }
 
@@ -765,7 +782,9 @@ where
                 Ok(AwaitedStream::TimedOut) => {
                     return Err(placement.fail(name, started_at, read.timed_out()).await);
                 }
-                Err(failed) => return Err(placement.fail(name, started_at, failed).await),
+                Err(failed) => {
+                    return Err(fail_read(&placement, name, started_at, failed).await);
+                }
             };
             let delivered = entry.as_ref().map_or(Delivered::Ended, Delivered::Value);
             placement

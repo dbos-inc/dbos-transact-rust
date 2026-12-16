@@ -1617,7 +1617,7 @@ async fn a_batch_is_one_transaction() {
         dbos::sysdb::Error::Backend(dbos::sysdb::BackendError {
             message: "injected at the second workflow's turn".to_owned(),
             sqlstate: None,
-            kind: dbos::sysdb::BackendErrorKind::Permanent,
+            kind: dbos::sysdb::BackendErrorKind::Other,
         })
     };
     let second_hook = fail_once(points::REWIND_WORKFLOWS, &second, injected());

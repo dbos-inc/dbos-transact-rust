@@ -84,7 +84,6 @@ use super::notify::{
 };
 use super::retry::{BackoffSettings, RetryPlan, with_retry};
 use super::{PARTITIONED_DEQUEUE_BATCH_SIZE, PARTITIONED_DEQUEUE_SWEEP_CAP};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, OnceLock};
 use std::time::Duration;
 
@@ -160,12 +159,11 @@ fn empty_to_none<S: AsRef<str>>(value: Option<S>) -> Option<S> {
 /// | `57…` | operator intervention — shutdown, cannot connect now | connection |
 /// | `53…` | insufficient resources — out of memory, too many connections | connection |
 /// | `40001`, `40P01` | serialization failure, deadlock detected | conflict |
-/// | `55P03` | lock not available — a `NOWAIT` lock, or a wait past `lock_timeout` | conflict |
 /// | `25P03` | the session sat idle in a transaction too long, and was ended | connection |
-/// | `08P01` at `ERROR` | protocol violation — a malformed request | permanent |
-/// | `57014` | statement cancelled — but see CockroachDB's drain below | permanent |
-/// | `57P04` | database dropped | permanent |
-/// | anything else | the request reached the database and was rejected | permanent |
+/// | `08P01` at `ERROR` | protocol violation — a malformed request | other |
+/// | `57014` | statement cancelled — but see CockroachDB's drain below | other |
+/// | `57P04` | database dropped | other |
+/// | anything else | the request reached the database and was rejected | other |
 ///
 /// `53` is grouped with connections: `53300 too_many_connections` is a failure to obtain a
 /// connection.
@@ -175,15 +173,11 @@ fn empty_to_none<S: AsRef<str>>(value: Option<S>) -> Option<S> {
 /// one: only `40001` and `40P01` say the database rolled the transaction back so a peer could
 /// commit, which is what makes a replay safe. `40002`, an integrity constraint violated at commit,
 /// is a rejection like any other; `40003`, statement completion unknown, is how CockroachDB reports
-/// an ambiguous result, where the transaction may have committed and a replay could apply it
-/// twice. Both are permanent, so they reach the caller.
+/// an ambiguous result, where the transaction may have committed.
 ///
-/// **`55P03` is a conflict too, by exact code.** Another transaction holds the lock and will let
-/// go of it, and the statement that waited aborted its own transaction, so a replay starts clean.
-/// Refused, it would be recorded as a durable call's answer, and every replay would return a lock
-/// wait that ended long ago. The rest of class `55` says an object is not in a state the request
-/// needs, which is no contention, and stays permanent. A caller that expects to lose a lock to a
-/// peer, such as a queue claim's `NOWAIT`, turns conflict replay off and sees it at once.
+/// **`55P03`, lock not available, is `Other`.** A queue claim's `NOWAIT` expects to lose a lock to a
+/// peer, and reads the code itself; see `contention` in the dequeue. Anywhere else it is a
+/// `lock_timeout` someone set, and, like a `statement_timeout`, it ends the call it fires on.
 ///
 /// **Two codes are carved out of the connection classes**, because asking again cannot help.
 /// `57014` is a statement cancelled while the connection stayed healthy, by `statement_timeout`
@@ -202,10 +196,10 @@ fn empty_to_none<S: AsRef<str>>(value: Option<S>) -> Option<S> {
 /// **`08P01` is split by severity**, because two different failures share it. Postgres raises it
 /// at `ERROR` for a malformed request — a bind that supplies the wrong number of parameters, say
 /// — and leaves the session usable; the same request is malformed on every attempt, so it is
-/// permanent. PgBouncer uses it as the code for the errors it raises itself, and sends the ones
+/// `Other`. PgBouncer uses it as the code for the errors it raises itself, and sends the ones
 /// that close the client connection at `FATAL`: a pool wait that timed out, a server shutting
 /// down, a client limit reached. Those are what reconnecting is for, so a `FATAL` one is a
-/// connection error. The cost is that PgBouncer's permanent refusals, such as a failed login, are
+/// connection error. The cost is that PgBouncer's lasting refusals, such as a failed login, are
 /// retried too.
 ///
 /// `08007`, transaction resolution unknown, stays in its class. Nothing Postgres raises carries
@@ -215,7 +209,7 @@ fn empty_to_none<S: AsRef<str>>(value: Option<S>) -> Option<S> {
 ///
 /// `XX`, the internal-error class, is the one prefix whose message is read as well as its code:
 /// CockroachDB reports a lost client connection as an internal error, so the code alone would
-/// call a transport failure permanent. See [`is_transport_failure`].
+/// call a transport failure `Other`. See [`is_transport_failure`].
 fn classify(error: &sqlx::Error, sqlstate: Option<&str>) -> BackendErrorKind {
     if let Some(code) = sqlstate {
         let database = error.as_database_error();
@@ -235,8 +229,8 @@ fn classify(error: &sqlx::Error, sqlstate: Option<&str>) -> BackendErrorKind {
         // for good — sqlx has no way to reopen one — so waiting for it to come back never ends.
         // Calling it a connection error makes any operation issued after shutdown hang instead of
         // returning, which is the one outcome the retry layer must never produce.
-        sqlx::Error::PoolClosed => BackendErrorKind::Permanent,
-        _ => BackendErrorKind::Permanent,
+        sqlx::Error::PoolClosed => BackendErrorKind::Other,
+        _ => BackendErrorKind::Other,
     }
 }
 
@@ -252,12 +246,12 @@ fn classify_sqlstate(
     severity: Option<PgSeverity>,
     message: Option<&str>,
 ) -> BackendErrorKind {
-    if matches!(code, "40001" | "40P01" | "55P03") {
+    if matches!(code, "40001" | "40P01") {
         return BackendErrorKind::Conflict;
     }
     // Inside the connection classes, but nothing a reconnect cures; see [`classify`].
     if code == "57P04" {
-        return BackendErrorKind::Permanent;
+        return BackendErrorKind::Other;
     }
     // A cancelled statement, unless it is CockroachDB ending the session under it; see
     // [`classify`].
@@ -266,7 +260,7 @@ fn classify_sqlstate(
             Some(message) if message.trim() == COCKROACH_SESSION_CANCELED => {
                 BackendErrorKind::Connection
             }
-            _ => BackendErrorKind::Permanent,
+            _ => BackendErrorKind::Other,
         };
     }
     // A session-ending `08P01` is a pooler closing the connection; any other is a malformed
@@ -274,7 +268,7 @@ fn classify_sqlstate(
     if code == "08P01" {
         return match severity {
             Some(PgSeverity::Fatal | PgSeverity::Panic) => BackendErrorKind::Connection,
-            _ => BackendErrorKind::Permanent,
+            _ => BackendErrorKind::Other,
         };
     }
     // `idle_in_transaction_session_timeout`: the server ended a session that sat idle inside a
@@ -293,9 +287,9 @@ fn classify_sqlstate(
         // code outside the connection set end the decision.
         "XX" => match message {
             Some(message) if is_transport_failure(message) => BackendErrorKind::Connection,
-            _ => BackendErrorKind::Permanent,
+            _ => BackendErrorKind::Other,
         },
-        _ => BackendErrorKind::Permanent,
+        _ => BackendErrorKind::Other,
     }
 }
 
@@ -304,7 +298,7 @@ fn classify_sqlstate(
 /// Only consulted for the internal-error class, where the code says nothing beyond "something went
 /// wrong". The needles are Go's `net` package errors, which is what CockroachDB embeds when the
 /// connection to a client dies under it — `read tcp 10.0.0.1:26257->10.0.0.2:5432: i/o timeout` and
-/// its siblings. Deliberately narrow: a false match here classifies a permanent failure as a
+/// its siblings. Deliberately narrow: a false match here classifies some other failure as a
 /// connection one, and [`with_retry`] retries those forever.
 fn is_transport_failure(message: &str) -> bool {
     const NEEDLES: [&str; 5] = [
@@ -570,7 +564,7 @@ pub struct PostgresSystemDatabase {
     /// asleep, not querying, so a permit held through the backoff is held for up to a minute.
     ///
     /// Never closed, which is what makes `acquire` infallible at the call sites. Closing the handle
-    /// closes the pool, so every in-flight poll fails permanently and releases its permit, and a
+    /// closes the pool, so every in-flight poll fails for good and releases its permit, and a
     /// waiter parked here then acquires, queries, and gets the same failure one query later.
     polling: tokio::sync::Semaphore,
     /// Who is waiting for what, so that something knowing a row was written can cut a wait short.
@@ -611,8 +605,8 @@ pub struct PostgresSystemDatabase {
 impl PostgresSystemDatabase {
     /// Connects, creating the database if it does not exist, and migrates it.
     ///
-    /// A sharded system schema is refused, migrating or not, with a permanent
-    /// [`Error::Backend`]: see
+    /// A sharded system schema is refused, migrating or not, with an
+    /// [`Error::Backend`] that is not retried: see
     /// [`MigrateError::Sharded`](migrations::runner::MigrateError::Sharded).
     ///
     /// Creating the database is part of connecting rather than part of migrating: you cannot
@@ -672,7 +666,7 @@ impl PostgresSystemDatabase {
             Error::Backend(BackendError {
                 message: e.to_string(),
                 sqlstate: None,
-                kind: BackendErrorKind::Permanent,
+                kind: BackendErrorKind::Other,
             })
         })?;
 
@@ -1350,11 +1344,13 @@ impl PostgresSystemDatabase {
     /// - **Succeeds** — the result and the checkpoint commit together, so no crash can leave one
     ///   without the other.
     /// - **Fails** — the transaction rolls back, and the failure is recorded afterwards on a
-    ///   connection of its own when [`Error::should_record`] says to. See
-    ///   [`record_step_failure`](Self::record_step_failure).
-    /// - **The checkpoint fails** — checking the step, recording the result or committing it:
-    ///   that failure is returned, as [`Error::Unrecorded`] where it would otherwise read as the
-    ///   step's answer, and nothing is recorded.
+    ///   connection of its own when [`Error::should_record`] says to. A result the codec refuses is
+    ///   such a failure too. See [`answer_failure`](Self::answer_failure).
+    /// - **Cannot be checked, recorded or committed** — that failure is returned and nothing is
+    ///   recorded, so a replay runs the work again unless the commit landed.
+    ///
+    /// A failure that may pass is returned for the [`with_retry`] around this, which runs all of it
+    /// again.
     ///
     /// Without a `caller` this is just the work on its own transaction: no step is checked and
     /// none is written.
@@ -1395,58 +1391,40 @@ impl PostgresSystemDatabase {
 
         // Check, then work: the owner check comes first, so a refusal rolls the work back with
         // it, and the work and its record commit together under the lock the check took.
-        let (tx, recorded) = async {
-            let mut tx = self.pool.begin().await?;
-            self.check_owner_on(&mut tx, caller.owner()).await?;
-            let recorded = self
-                .check_step_on(&mut tx, caller.workflow_id, caller.step_id, step_name)
-                .await?;
-            test_hook!(crate::test_hooks::points::STEP_CHECK, caller.workflow_id)?;
-            Ok::<_, Error>((tx, recorded))
-        }
-        .await
-        .map_err(Error::unrecorded)?;
+        let mut tx = self.pool.begin().await?;
+        self.check_owner_on(&mut tx, caller.owner()).await?;
+        let recorded = self
+            .check_step_on(&mut tx, caller.workflow_id, caller.step_id, step_name)
+            .await?;
+        test_hook!(crate::test_hooks::points::STEP_CHECK, caller.workflow_id)?;
         if let Some(step) = recorded {
             end_replayed_read(tx, caller).await;
             return replayed_output(&step, caller, step_name);
         }
 
-        // A failure drops the transaction inside `work`, which rolls it back.
-        let (mut tx, value) = match work(tx).await {
-            Ok(done) => done,
-            Err(error) => {
-                return Err(self
-                    .record_step_failure(caller, step_name, error, started_at)
-                    .await);
-            }
-        };
-
-        // Encoded before the checkpoint. A value the codec refuses is the step's failure, and is
-        // recorded as one: the work rolls back with the transaction, and a replay reads the
-        // refusal back rather than running the work again for an answer that may differ.
-        let recorded = match encode_step_value(&value, caller.codec, "an output") {
-            Ok(recorded) => recorded,
-            Err(refused) => {
-                drop(tx);
-                return Err(self
-                    .record_step_failure(caller, step_name, refused, started_at)
-                    .await);
-            }
-        };
-        // Then record, commit. The commit is where the work and its record land together, so a
-        // failure there is the record's: nothing of either is kept.
-        async {
-            self.record_step_output(&mut tx, caller, step_name, &recorded, started_at)
-                .await?;
-            tx.commit().await?;
-            test_hook!(
-                crate::test_hooks::points::STEP_RUNNER_COMMIT,
-                caller.workflow_id
-            )?;
-            Ok::<_, Error>(())
+        let ran = async {
+            let (tx, value) = work(tx).await?;
+            let recorded = encode_step_value(&value, caller.codec, "an output")?;
+            Ok((tx, value, recorded))
         }
-        .await
-        .map_err(Error::unrecorded)?;
+        .await;
+        let (mut tx, value, recorded) = match ran {
+            Ok(ran) => ran,
+            // The transaction has been dropped, which rolls it back.
+            Err(failed) => {
+                return Err(self
+                    .answer_failure(caller, step_name, failed, ErrorRecord::Plain, started_at)
+                    .await);
+            }
+        };
+        // The commit is where the work and its record land together.
+        self.record_step_output(&mut tx, caller, step_name, &recorded, started_at)
+            .await?;
+        tx.commit().await?;
+        test_hook!(
+            crate::test_hooks::points::STEP_RUNNER_COMMIT,
+            caller.workflow_id
+        )?;
         Ok(value)
     }
 
@@ -1524,8 +1502,7 @@ impl PostgresSystemDatabase {
     /// run the work on and not in what they record.
     ///
     /// `recorded` is the value as the caller's [`StepCodec`](super::types::StepCodec) encoded it,
-    /// and the row is tagged with whatever the codec names. The runner encodes it first, since a
-    /// failure to encode is the step's answer and a failure here is its checkpoint's.
+    /// and the row is tagged with whatever the codec names.
     async fn record_step_output(
         &self,
         conn: &mut sqlx::PgConnection,
@@ -1550,104 +1527,6 @@ impl PostgresSystemDatabase {
             None,
         )
         .await
-    }
-
-    /// Records a step runner's failed work as the step's outcome, when [`Error::should_record`]
-    /// says to, and gives back the error the caller should see. A result the codec refuses is
-    /// such a failure too, with the work rolled back.
-    ///
-    /// Shared by [`run_transactional_step`](Self::run_transactional_step) and
-    /// [`run_single_statement_step`](Self::run_single_statement_step). By the time this runs, the
-    /// work's transaction has rolled back, so the record goes in on a transaction of its own
-    /// rather than beside the work. That costs nothing on the success path, which a savepoint
-    /// around the work would.
-    ///
-    /// A transaction rather than a bare connection because [`record_step_on`](Self::record_step_on)
-    /// is two statements — the step, then the executor claim — and the workflow must see the
-    /// failure that is recorded. Committed apart, a claim that failed after the step landed would
-    /// hand the workflow the claim's error while a replay gave back the recorded one.
-    ///
-    /// - **Not to be recorded** — returned as it is. A connection loss or a conflict goes back to
-    ///   [`with_retry`], which runs the whole step again.
-    /// - **Recorded** — the failure itself is returned, and a replay raises it again. One the
-    ///   codec refuses is recorded as a stand-in, which is returned in its place: see
-    ///   [`encode_step_error`]. If the codec refuses the stand-in too, nothing is recorded, and the
-    ///   refusal reaches the workflow as [`Error::Unrecorded`].
-    /// - **The record fails** — that failure is returned instead, and the step stays unrecorded.
-    ///   A connection loss or a conflict has `with_retry` run the step again from the check;
-    ///   anything else reaches the workflow as [`Error::Unrecorded`].
-    /// - **The step is recorded already** — [`Error::StepNondeterminism`], exactly as when a
-    ///   success finds it so.
-    ///
-    /// The gap between the rollback and the record is safe because the workflow sees the failure
-    /// only once it is recorded. A crash in between leaves nothing recorded and nothing observed,
-    /// so the replay runs the step as a first run would.
-    ///
-    /// The dropped transaction's `ROLLBACK` is sent when its connection goes back to the pool, so
-    /// a record that needs a row the work had locked waits until it is sent, and no longer.
-    ///
-    /// The error is encoded by the caller's [`StepCodec`](super::types::StepCodec), as a
-    /// successful result is.
-    async fn record_step_failure(
-        &self,
-        caller: StepCaller<'_>,
-        step_name: &str,
-        error: Error,
-        started_at: Timestamp,
-    ) -> Error {
-        if !error.should_record() {
-            return error;
-        }
-        let StepCaller {
-            workflow_id,
-            step_id,
-            codec,
-            ..
-        } = caller;
-        let (recorded, stand_in) = match encode_step_error(
-            workflow_id,
-            step_id,
-            step_name,
-            codec,
-            &error,
-            ErrorRecord::Plain,
-        ) {
-            Ok(encoded) => encoded,
-            Err(not_recorded) => return not_recorded,
-        };
-        let record = async {
-            let mut tx = self.pool.begin().await?;
-            self.check_owner_on(&mut tx, caller.owner()).await?;
-            self.record_step_on(
-                &mut tx,
-                workflow_id,
-                step_id,
-                step_name,
-                Outcome::Error(&recorded.value),
-                recorded.serialization.as_deref(),
-                Some(StepTiming {
-                    started_at,
-                    completed_at: Timestamp::now(),
-                }),
-                None,
-            )
-            .await?;
-            tx.commit().await?;
-            Ok::<(), Error>(())
-        };
-        match record.await {
-            Ok(()) => {
-                tracing::debug!(
-                    workflow_id,
-                    step_id,
-                    step_name,
-                    error = %error,
-                    "the step failed; its error is recorded"
-                );
-                stand_in.unwrap_or(error)
-            }
-            Err(record_error) => record_error.unrecorded(),
-        }
     }
 
     /// [`run_transactional_step`](Self::run_transactional_step) for work that is **one
@@ -1684,17 +1563,12 @@ impl PostgresSystemDatabase {
             return Ok(value);
         };
 
-        let (conn, recorded) = async {
-            let mut conn = StepConn::Transactional(Box::new(self.pool.begin().await?));
-            self.check_owner_on(&mut conn, caller.owner()).await?;
-            let recorded = self
-                .check_step_on(&mut conn, caller.workflow_id, caller.step_id, step_name)
-                .await?;
-            test_hook!(crate::test_hooks::points::STEP_CHECK, caller.workflow_id)?;
-            Ok::<_, Error>((conn, recorded))
-        }
-        .await
-        .map_err(Error::unrecorded)?;
+        let mut conn = StepConn::Transactional(Box::new(self.pool.begin().await?));
+        self.check_owner_on(&mut conn, caller.owner()).await?;
+        let recorded = self
+            .check_step_on(&mut conn, caller.workflow_id, caller.step_id, step_name)
+            .await?;
+        test_hook!(crate::test_hooks::points::STEP_CHECK, caller.workflow_id)?;
         if let Some(step) = recorded {
             // Unreachable otherwise: this arm of the function built a `Transactional` above.
             if let StepConn::Transactional(tx) = conn {
@@ -1703,43 +1577,33 @@ impl PostgresSystemDatabase {
             return replayed_output(&step, caller, step_name);
         }
 
-        // A failure drops the transaction inside `work`, which rolls it back.
-        let (mut conn, value) = match work(conn).await {
-            Ok(done) => done,
-            Err(error) => {
-                return Err(self
-                    .record_step_failure(caller, step_name, error, started_at)
-                    .await);
-            }
-        };
-        // As in `run_transactional_step`: encoded first, then the checkpoint, and a refusal is the
-        // step's recorded failure, with the work rolled back.
-        let recorded = match encode_step_value(&value, caller.codec, "an output") {
-            Ok(recorded) => recorded,
-            Err(refused) => {
-                drop(conn);
-                return Err(self
-                    .record_step_failure(caller, step_name, refused, started_at)
-                    .await);
-            }
-        };
-        async {
-            self.record_step_output(&mut conn, caller, step_name, &recorded, started_at)
-                .await?;
-            match conn {
-                StepConn::Transactional(tx) => (*tx).commit().await?,
-                // Unreachable: this arm of the function built a `Transactional` above, and `work`
-                // hands back what it was given.
-                StepConn::Pooled(_) => {}
-            }
-            test_hook!(
-                crate::test_hooks::points::STEP_RUNNER_COMMIT,
-                caller.workflow_id
-            )?;
-            Ok::<_, Error>(())
+        let ran = async {
+            let (conn, value) = work(conn).await?;
+            let recorded = encode_step_value(&value, caller.codec, "an output")?;
+            Ok((conn, value, recorded))
         }
-        .await
-        .map_err(Error::unrecorded)?;
+        .await;
+        let (mut conn, value, recorded) = match ran {
+            Ok(ran) => ran,
+            // The transaction has been dropped, which rolls it back.
+            Err(failed) => {
+                return Err(self
+                    .answer_failure(caller, step_name, failed, ErrorRecord::Plain, started_at)
+                    .await);
+            }
+        };
+        self.record_step_output(&mut conn, caller, step_name, &recorded, started_at)
+            .await?;
+        match conn {
+            StepConn::Transactional(tx) => (*tx).commit().await?,
+            // Unreachable: this arm of the function built a `Transactional` above, and `work`
+            // hands back what it was given.
+            StepConn::Pooled(_) => {}
+        }
+        test_hook!(
+            crate::test_hooks::points::STEP_RUNNER_COMMIT,
+            caller.workflow_id
+        )?;
         Ok(value)
     }
 
@@ -1812,6 +1676,24 @@ impl PostgresSystemDatabase {
         if !missing.is_empty() {
             return Err(Error::NonExistentWorkflow {
                 workflow_ids: missing,
+            });
+        }
+
+        // An id some other workflow has, which the insert below would refuse anyway, without saying
+        // what it refused.
+        let taken = sqlx::query(AssertSqlSafe(format!(
+            "SELECT workflow_uuid, status, name FROM {workflow_table} \
+             WHERE workflow_uuid = ANY($1) LIMIT 1"
+        )))
+        .bind(forked_ids)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if let Some(row) = taken {
+            let name: Option<String> = row.try_get("name")?;
+            return Err(Error::WorkflowIdInUse {
+                workflow_id: row.try_get("workflow_uuid")?,
+                status: WorkflowState::from(row.try_get::<String, _>("status")?),
+                name: name.filter(|name| !name.is_empty()),
             });
         }
 
@@ -3596,6 +3478,8 @@ impl PostgresSystemDatabase {
         let first: OnceLock<(Timestamp, Result<Timestamp, Error>)> = OnceLock::new();
         let first = &first;
 
+        // `Ok` is the sleep's answer, which may be a refusal it recorded; a failure is returned
+        // and nothing is recorded for it.
         with_retry(&self.retry_plan, "checkpoint_sleep", move || async move {
             // A transaction for the owner check, which locks the workflow's row until the record
             // commits; the record itself is the only write, and the wake time its output.
@@ -3721,11 +3605,7 @@ impl PostgresSystemDatabase {
                 Err(e) => Err(e),
             }
         })
-        .await
-        // Every failure out here is of the sleep's checkpoint, which is all a sleep does: it never
-        // reads as the sleep's answer. The answer inside, a replayed sleep's record included, is
-        // left as it is, so one this build cannot read still ends the workflow `ERROR`.
-        .map_err(Error::unrecorded)?
+        .await?
     }
 }
 
@@ -4099,17 +3979,14 @@ impl PostgresSystemDatabase {
 }
 
 impl PostgresSystemDatabase {
-    /// Records `error` as the outcome of `caller`'s step, encoded by its codec: the record of a
-    /// failed send, or of a failed child start keyed as [`ErrorRecord::ChildStart`], which goes in
-    /// on its own since the failed write left nothing behind.
+    /// Records `error` as the outcome of `caller`'s step, encoded by its codec and keyed as
+    /// `record` says. In a write of its own, since the failed work left nothing behind.
     ///
     /// Through [`record_step`](SystemDatabase::record_step), so the write is retried, holds the
-    /// owner check, and recognises its own earlier attempt by `timing`'s completion. A failure to
-    /// record it is returned instead, and nothing is recorded.
+    /// owner check, and recognises its own earlier attempt by `timing`'s completion.
     ///
-    /// An error the codec refuses is recorded as a stand-in, as [`encode_step_error`] describes,
-    /// and the stand-in is returned for the call to answer with in the error's place. Otherwise
-    /// `None`.
+    /// Returns the error the call answers with in `error`'s place, if one was recorded instead:
+    /// [`encode_step_error`]'s stand-in for one the codec refuses.
     async fn record_step_error(
         &self,
         caller: StepCaller<'_>,
@@ -4124,14 +4001,14 @@ impl PostgresSystemDatabase {
             codec,
             owner_xid,
         } = caller;
-        let (recorded, stand_in) =
+        let (encoded, stand_in) =
             encode_step_error(workflow_id, step_id, step_name, codec, error, record)?;
         self.record_step(
             workflow_id,
             step_id,
             step_name,
-            Outcome::Error(&recorded.value),
-            recorded.serialization.as_deref(),
+            Outcome::Error(&encoded.value),
+            encoded.serialization.as_deref(),
             Some(timing),
             owner_xid,
         )
@@ -4139,32 +4016,27 @@ impl PostgresSystemDatabase {
         Ok(stand_in)
     }
 
-    /// What a recorded call returns for `failed`, the failure that ended its last attempt: the
-    /// tail a durable primitive's failure goes through.
+    /// What a durable call returns for `failed`, a failure of its own work.
     ///
-    /// - **A failure of the call's own work is its answer**, recorded at `caller`'s step so a
-    ///   replay returns it too, when [`should_record`](Error::should_record) accepts it. The
-    ///   transaction that met it rolled back, so the record goes in on its own, and the error
-    ///   comes back, or the stand-in recorded in its place. A failure to record it comes back
-    ///   instead, as [`Error::Unrecorded`].
-    /// - **A failure of the checkpoint around the work** — the owner check, the replay check, the
-    ///   step record, the commit — has nothing recorded for it, and comes back as
-    ///   [`Error::Unrecorded`] when it would otherwise read as the answer.
-    /// - **A transient failure or a signal** comes back as it is, either way.
+    /// - **One [`should_record`](Error::should_record) accepts is the call's answer**: it is
+    ///   recorded at `caller`'s step, keyed as `record` says, so a replay returns it too. What
+    ///   comes back is `failed`, or the stand-in recorded in its place.
+    /// - **Any other** comes back as it is.
+    /// - **A failure to record it** comes back instead, and nothing is recorded.
     ///
-    /// `in_work` says which side of that line the failure fell on: the call sets it while its work
-    /// runs, and clears it before and after. `started_at` is when the call began.
+    /// For the calls that record a failure: the step runners, for any their work meets, and a send
+    /// and a child start, for a refusal that depends on another workflow's row. Every other durable
+    /// call returns its failure with nothing recorded, so a replay makes the call again.
+    ///
+    /// `started_at` is when the call began.
     async fn answer_failure(
         &self,
         caller: StepCaller<'_>,
         step_name: &str,
         failed: Error,
-        in_work: bool,
+        record: ErrorRecord,
         started_at: Timestamp,
     ) -> Error {
-        if !in_work {
-            return failed.unrecorded();
-        }
         if !failed.should_record() {
             return failed;
         }
@@ -4175,7 +4047,7 @@ impl PostgresSystemDatabase {
             completed_at: Timestamp::now(),
         };
         match self
-            .record_step_error(caller, step_name, &failed, ErrorRecord::Plain, timing)
+            .record_step_error(caller, step_name, &failed, record, timing)
             .await
         {
             Ok(stand_in) => {
@@ -4188,7 +4060,17 @@ impl PostgresSystemDatabase {
                 );
                 stand_in.unwrap_or(failed)
             }
-            Err(record_error) => record_error.unrecorded(),
+            Err(record_error) => {
+                tracing::warn!(
+                    workflow_id = caller.workflow_id,
+                    step_id = caller.step_id,
+                    step_name,
+                    error = %failed,
+                    %record_error,
+                    "the call failed, and its failure could not be recorded"
+                );
+                record_error
+            }
         }
     }
 
@@ -4239,12 +4121,8 @@ impl PostgresSystemDatabase {
     /// `creator_xid` as the call's creator token.
     ///
     /// **A failed start is the start's answer**, and recorded at the parent's step so a replay gets
-    /// it too, when [`InitWorkflowCaller::records`] says so and the failure is the start's own
-    /// work's: the insert, the reads of the row it returns, the refusals, and the input. The rest
-    /// is the parent's checkpoint, recorded as one: its owner check, the record of the child, and
-    /// the commit. A failure of those has no checkpoint to record, and is returned as it is. An
-    /// argument refused before the transaction opens is not recorded either, since a replay
-    /// refuses it the same.
+    /// it too, when [`InitWorkflowCaller::records`] says so. An argument refused before the
+    /// transaction opens is not recorded, since a replay refuses it the same.
     async fn insert_workflow(
         &self,
         workflow: &NewWorkflow<'_>,
@@ -4307,13 +4185,7 @@ impl PostgresSystemDatabase {
             &self.pool,
         );
 
-        // Whether the attempt that ended the retry failed in the start's own work, rather than in
-        // the parent's checkpoint around it. Each attempt clears it first, so it speaks of the
-        // last attempt only.
-        let in_work = AtomicBool::new(false);
-        let in_work = &in_work;
         let started = with_retry(&self.retry_plan, "init_workflow", move || async move {
-            in_work.store(false, Ordering::Relaxed);
             // **A transaction, because the caller's record has to land with the row.**
             //
             // That is the one thing the `INSERT .. ON CONFLICT .. RETURNING` below cannot do on
@@ -4335,7 +4207,6 @@ impl PostgresSystemDatabase {
                 )
                 .await?;
             }
-            in_work.store(true, Ordering::Relaxed);
             test_hook!(crate::test_hooks::points::INIT_WORKFLOW, workflow.workflow_id)?;
 
             // Every column a creation sets, the two debounce columns included. Columns absent
@@ -4600,7 +4471,6 @@ impl PostgresSystemDatabase {
             // started a child either way, and the id it needs to record is the same. A failure
             // here takes the child's row down with it, so the caller's "the start failed" is true
             // rather than a lie told over a workflow that exists.
-            in_work.store(false, Ordering::Relaxed);
             if let Some(caller) = caller {
                 self.record_child_workflow_on(
                     &mut tx,
@@ -4629,68 +4499,17 @@ impl PostgresSystemDatabase {
             })
         })
         .await;
-        let (Some(caller), Err(error)) = (caller, &started) else {
-            return started;
-        };
-        if !caller.records(error) {
-            return started;
-        }
-        // A failure of the parent's checkpoint around the start, which nothing recorded.
-        if !in_work.load(Ordering::Relaxed) {
-            return started.map_err(Error::unrecorded);
-        }
-        // Read once, outside the retry inside the record, so a retried write carries the same
-        // completion time and is recognised as this call's own.
-        let timing = StepTiming {
-            started_at: caller.started_at,
-            completed_at: Timestamp::now(),
-        };
-        let stand_in = match self
-            .record_step_error(
-                caller.step_caller(),
-                caller.step_name,
-                error,
-                ErrorRecord::ChildStart,
-                timing,
-            )
-            .await
-        {
-            Ok(stand_in) => stand_in,
-            // **An earlier attempt of this start committed**, the child and the parent's record of
-            // it, and lost its acknowledgement; this attempt then failed before its insert could
-            // find the row. The record holds the owner check, so the step it met is this
-            // execution's, and it says the child started: that is the start's answer, which a
-            // replay adopts. This attempt's failure is not, so it goes back unrecorded and leaves
-            // the parent for that replay.
-            //
-            // **Nothing else can have recorded the step.** The owner check keeps out every other
-            // execution, the parent found the step empty before starting the child, a step id
-            // belongs to one call, and a failed start is recorded only once the retry ends. So the
-            // record met is the earlier attempt's, and it is met as nondeterminism because it
-            // carries a completion time, which `record_child_workflow_on` always stamps here, and
-            // this record's differs from it. A record with no completion time on either side would
-            // be taken as this write's own and the duplicate accepted, so the start would report
-            // a failure over a step that says the child started.
-            Err(Error::StepNondeterminism { .. }) => {
-                tracing::debug!(
-                    parent_workflow_id = caller.parent_workflow_id,
-                    step_id = caller.step_id,
-                    %error,
-                    "a retried child start failed after an earlier attempt recorded it"
-                );
-                return started.map_err(Error::unrecorded);
-            }
-            Err(record_error) => return Err(record_error.unrecorded()),
-        };
-        tracing::debug!(
-            parent_workflow_id = caller.parent_workflow_id,
-            step_id = caller.step_id,
-            %error,
-            "the child workflow start failed; the replay returns the same error"
-        );
-        match stand_in {
-            Some(stand_in) => Err(stand_in),
-            None => started,
+        match (started, caller) {
+            (Err(failed), Some(caller)) if caller.records(&failed) => Err(self
+                .answer_failure(
+                    caller.step_caller(),
+                    caller.step_name,
+                    failed,
+                    ErrorRecord::ChildStart,
+                    caller.started_at,
+                )
+                .await),
+            (started, _) => started,
         }
     }
 
@@ -5356,11 +5175,14 @@ impl SystemDatabase for PostgresSystemDatabase {
 
                 test_hook!(crate::test_hooks::points::WORKFLOW_OUTCOME, workflow_id)?;
                 tx.commit().await?;
+                test_hook!(
+                    crate::test_hooks::points::WORKFLOW_OUTCOME_COMMIT,
+                    workflow_id
+                )?;
                 Ok(OutcomeWrite::Recorded)
             },
         )
         .await
-        .map_err(Error::unrecorded)
     }
 
     async fn await_workflow_result(
@@ -6500,25 +6322,8 @@ impl SystemDatabase for PostgresSystemDatabase {
         timeout: Duration,
     ) -> Result<Option<EncodedValue>, Error> {
         refuse_nuls("topic", topic)?;
-        // When the receive began, for the record of a failure; a step it records itself is
-        // stamped on the database's clock, as the body describes.
-        let started_at = Timestamp::now();
-        let in_work = AtomicBool::new(false);
-        match self
-            .recv_attempts(caller, timeout_step_id, topic, timeout, &in_work)
+        self.recv_attempts(caller, timeout_step_id, topic, timeout)
             .await
-        {
-            Ok(answer) => answer,
-            Err(failed) => Err(self
-                .answer_failure(
-                    caller,
-                    step_names::RECV,
-                    failed,
-                    in_work.load(Ordering::Relaxed),
-                    started_at,
-                )
-                .await),
-        }
     }
 
     async fn write_stream(
@@ -6542,33 +6347,16 @@ impl SystemDatabase for PostgresSystemDatabase {
             started_at: Timestamp::now(),
             completed_at: Timestamp::now(),
         };
-        let in_work = AtomicBool::new(false);
-        match self
-            .write_stream_attempts(
-                caller,
-                step_name,
-                key,
-                value,
-                serialization,
-                written_by,
-                timing,
-                &in_work,
-            )
-            .await
-        {
-            Ok(answer) => answer,
-            // A write inside a step is that step's work, and its failure is the step's to record.
-            Err(failed) if written_by == WrittenBy::Step => Err(failed),
-            Err(failed) => Err(self
-                .answer_failure(
-                    caller,
-                    step_name,
-                    failed,
-                    in_work.load(Ordering::Relaxed),
-                    timing.started_at,
-                )
-                .await),
-        }
+        self.write_stream_attempts(
+            caller,
+            step_name,
+            key,
+            value,
+            serialization,
+            written_by,
+            timing,
+        )
+        .await
     }
 
     async fn close_stream(
@@ -6604,7 +6392,7 @@ impl SystemDatabase for PostgresSystemDatabase {
         }
 
         // Closing the pool is the whole of it for the waits parked on a polling permit: every
-        // in-flight poll's query fails permanently and releases its permit, so a parked waiter
+        // in-flight poll's query fails for good and releases its permit, so a parked waiter
         // acquires, queries, and gets the same failure. Closing the limiter as well would end
         // those waits one query sooner, and buys nothing a test can see.
         self.pool.close().await;
@@ -6638,7 +6426,6 @@ impl SystemDatabase for PostgresSystemDatabase {
             Ok(found)
         })
         .await
-        .map_err(Error::unrecorded)
     }
 
     async fn check_step_at_or_after(
@@ -6696,7 +6483,6 @@ impl SystemDatabase for PostgresSystemDatabase {
             },
         )
         .await
-        .map_err(Error::unrecorded)
     }
 
     async fn record_step(
@@ -6720,6 +6506,7 @@ impl SystemDatabase for PostgresSystemDatabase {
                 },
             )
             .await?;
+            test_hook!(crate::test_hooks::points::STEP_RECORD, workflow_id)?;
             self.record_step_on(
                 &mut tx,
                 workflow_id,
@@ -6736,7 +6523,6 @@ impl SystemDatabase for PostgresSystemDatabase {
             Ok(())
         })
         .await
-        .map_err(Error::unrecorded)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -6781,7 +6567,6 @@ impl SystemDatabase for PostgresSystemDatabase {
             },
         )
         .await
-        .map_err(Error::unrecorded)
     }
 
     async fn list_workflow_steps(
@@ -6884,22 +6669,8 @@ impl SystemDatabase for PostgresSystemDatabase {
             started_at: Timestamp::now(),
             completed_at: Timestamp::now(),
         };
-        let in_work = AtomicBool::new(false);
-        match self
-            .set_event_attempts(caller, key, value, serialization, timing, &in_work)
+        self.set_event_attempts(caller, key, value, serialization, timing)
             .await
-        {
-            Ok(answer) => answer,
-            Err(failed) => Err(self
-                .answer_failure(
-                    caller,
-                    step_names::SET_EVENT,
-                    failed,
-                    in_work.load(Ordering::Relaxed),
-                    timing.started_at,
-                )
-                .await),
-        }
     }
 
     async fn get_event(
@@ -6911,30 +6682,8 @@ impl SystemDatabase for PostgresSystemDatabase {
     ) -> Result<Option<EncodedValue>, Error> {
         refuse_nul("workflow_id", workflow_id)?;
         refuse_nul("key", key)?;
-        // When the read began, for the record of a failure; a step it records itself is stamped
-        // on the database's clock, as the body describes.
-        let started_at = Timestamp::now();
-        let in_work = AtomicBool::new(false);
-        match self
-            .get_event_attempts(workflow_id, key, timeout, caller, &in_work)
+        self.get_event_attempts(workflow_id, key, timeout, caller)
             .await
-        {
-            Ok(answer) => answer,
-            Err(failed) => match caller {
-                Some(caller) => Err(self
-                    .answer_failure(
-                        caller.step_caller(),
-                        step_names::GET_EVENT,
-                        failed,
-                        in_work.load(Ordering::Relaxed),
-                        started_at,
-                    )
-                    .await),
-                // Outside a workflow nothing is checkpointed, and a failure is the caller's
-                // answer as it is.
-                None => Err(failed),
-            },
-        }
     }
 
     async fn get_all_notifications(
@@ -8382,13 +8131,13 @@ impl SystemDatabase for PostgresSystemDatabase {
                 // won't fix, stops the sweep here and returns them; the next poll retries the
                 // rest. A lost connection never lands here, since `with_retry` waits it out.
                 Err(error) if !started.is_empty() => {
-                    if matches!(
+                    // A conflict, or a `NOWAIT` lock a peer holds.
+                    let lost_to_a_peer = matches!(
                         &error,
-                        Error::Backend(BackendError {
-                            kind: BackendErrorKind::Conflict,
-                            ..
-                        })
-                    ) {
+                        Error::Backend(failed) if failed.kind == BackendErrorKind::Conflict
+                            || failed.sqlstate.as_deref() == Some("55P03")
+                    );
+                    if lost_to_a_peer {
                         tracing::debug!(
                             queue = %queue.name, claimed = started.len(), error = %error,
                             "a peer won a batch of the partitioned sweep; keeping what it claimed"
@@ -8420,14 +8169,13 @@ impl SystemDatabase for PostgresSystemDatabase {
         &self,
         queue_name: &str,
         deduplication_id: &str,
-        caller: Option<InitWorkflowCaller<'_>>,
     ) -> Result<Option<String>, Error> {
         refuse_nul("queue_name", queue_name)?;
         refuse_nul("deduplication_id", deduplication_id)?;
         let workflow_table = self.tables.workflow_status.as_str();
         let pool = &self.pool;
 
-        let read = with_retry(
+        with_retry(
             &self.retry_plan,
             "get_deduplication_key_holder",
             move || async move {
@@ -8454,43 +8202,7 @@ impl SystemDatabase for PostgresSystemDatabase {
                 Ok(holder)
             },
         )
-        .await;
-        // **A failure of the read is the start's answer**, as a failure of its insert is: a
-        // replay that read the key again could join a holder, or start a child, where this run
-        // failed. The read has no transaction of the parent's to roll back, so the record goes in
-        // on its own.
-        let (Some(caller), Err(error)) = (caller, &read) else {
-            return read;
-        };
-        if !error.should_record() {
-            return read;
-        }
-        // Read once, outside the retry inside the record, so a retried write carries the same
-        // completion time and is recognised as this call's own.
-        let timing = StepTiming {
-            started_at: caller.started_at,
-            completed_at: Timestamp::now(),
-        };
-        let stand_in = self
-            .record_step_error(
-                caller.step_caller(),
-                caller.step_name,
-                error,
-                ErrorRecord::ChildStart,
-                timing,
-            )
-            .await
-            .map_err(Error::unrecorded)?;
-        tracing::debug!(
-            parent_workflow_id = caller.parent_workflow_id,
-            step_id = caller.step_id,
-            %error,
-            "reading the deduplication key's holder failed; the replay returns the same error"
-        );
-        match stand_in {
-            Some(stand_in) => Err(stand_in),
-            None => read,
-        }
+        .await
     }
 
     async fn get_queue(&self, name: &str) -> Result<Option<QueueRecord>, Error> {
@@ -9438,14 +9150,11 @@ impl SystemDatabase for PostgresSystemDatabase {
             },
         )
         .await
-        .map_err(Error::unrecorded)
     }
 }
 
 impl PostgresSystemDatabase {
-    /// [`set_event`](SystemDatabase::set_event)'s attempts: `Ok` is the call's answer, the write's
-    /// or a replay's, and `Err` the failure that ended the last attempt, with `in_work` saying
-    /// whether it fell in the write's own work.
+    /// [`set_event`](SystemDatabase::set_event), retried as [`with_retry`] says.
     async fn set_event_attempts(
         &self,
         caller: StepCaller<'_>,
@@ -9453,8 +9162,7 @@ impl PostgresSystemDatabase {
         value: &str,
         serialization: Option<&str>,
         timing: StepTiming,
-        in_work: &AtomicBool,
-    ) -> Result<Result<(), Error>, Error> {
+    ) -> Result<(), Error> {
         let StepCaller {
             workflow_id,
             step_id,
@@ -9465,7 +9173,6 @@ impl PostgresSystemDatabase {
         let (events, history, pool) = (events.as_str(), history.as_str(), &self.pool);
 
         with_retry(&self.retry_plan, "set_event", move || async move {
-            in_work.store(false, Ordering::Relaxed);
             let mut tx = pool.begin().await?;
             self.check_owner_on(&mut tx, caller.owner()).await?;
 
@@ -9484,7 +9191,6 @@ impl PostgresSystemDatabase {
                 );
             }
             tracing::debug!(workflow_id, step_id, key, "running set_event");
-            in_work.store(true, Ordering::Relaxed);
             test_hook!(crate::test_hooks::points::SET_EVENT, workflow_id)?;
 
             // The current value, which is what a reader sees.
@@ -9516,7 +9222,6 @@ impl PostgresSystemDatabase {
             .execute(&mut *tx)
             .await?;
 
-            in_work.store(false, Ordering::Relaxed);
             test_hook!(crate::test_hooks::points::PRIMITIVE_RECORD, workflow_id)?;
             self.record_step_on(
                 &mut tx,
@@ -9536,21 +9241,17 @@ impl PostgresSystemDatabase {
             self.notifier.signal(EVENTS_CHANNEL, workflow_id, key);
             Ok(Ok(()))
         })
-        .await
+        .await?
     }
 
-    /// [`recv`](SystemDatabase::recv)'s attempts: `Ok` is the call's answer — a message, the
-    /// absence of one, a replay's, or a recorded deadline this build cannot read — and `Err` the
-    /// failure that ended the last attempt, with `in_work` saying whether it fell in the receive's
-    /// own work.
+    /// [`recv`](SystemDatabase::recv), each of its statements retried as [`with_retry`] says.
     async fn recv_attempts(
         &self,
         caller: StepCaller<'_>,
         timeout_step_id: i32,
         topic: Option<&str>,
         timeout: Duration,
-        in_work: &AtomicBool,
-    ) -> Result<Result<Option<EncodedValue>, Error>, Error> {
+    ) -> Result<Option<EncodedValue>, Error> {
         let StepCaller {
             workflow_id,
             step_id,
@@ -9621,7 +9322,7 @@ impl PostgresSystemDatabase {
                 topic = stored_topic,
                 "replaying recv"
             );
-            return Ok(replayed_read(step, caller, step_names::RECV));
+            return replayed_read(step, caller, step_names::RECV);
         }
 
         // Before the first look: registering after looking would miss a message that landed in
@@ -9640,23 +9341,16 @@ impl PostgresSystemDatabase {
         let deadline = if timeout.is_zero() {
             None
         } else {
-            match self
-                .checkpoint_sleep(
+            Some(
+                self.checkpoint_sleep(
                     workflow_id,
                     timeout_step_id,
                     timeout,
                     SleepKind::Deadline,
                     owner_xid,
                 )
-                .await
-            {
-                Ok(deadline) => Some(deadline),
-                // The deadline's own checkpoint failures come back from it marked already, so any
-                // other failure is a recorded deadline this build cannot read: the receive's
-                // answer, as any step's unreadable record is.
-                Err(unreadable) if unreadable.should_record() => return Ok(Err(unreadable)),
-                Err(failed) => return Err(failed),
-            }
+                .await?,
+            )
         };
         // On the monotonic clock from here on: the deadline is an instant on the database's clock,
         // and this host's wall clock need not agree with it. With no deadline, the time is already
@@ -9688,8 +9382,6 @@ impl PostgresSystemDatabase {
         // records nothing and the loop goes on, still subscribed; an empty result is recorded only
         // by a take at or past the deadline.
         loop {
-            // The look is the receive's own work, and so is the take's consume below.
-            in_work.store(true, Ordering::Relaxed);
             let has_message = with_retry(&self.retry_plan, "recv", move || async move {
                 // Inside the retried region and dropped before the wait, so neither a backoff nor a
                 // parked receiver holds a permit. See the `polling` field.
@@ -9706,7 +9398,6 @@ impl PostgresSystemDatabase {
                     .is_some())
             })
             .await?;
-            in_work.store(false, Ordering::Relaxed);
 
             // Past the deadline and exactly on it are the same answer — no time left — and
             // `saturating_duration_since` reports both as zero. Leaving the zero case to the wait
@@ -9734,7 +9425,6 @@ impl PostgresSystemDatabase {
                 // policy replays as a conflict, so it comes back round and sees the winner's
                 // commit as a PostgreSQL loser would.
                 let take = with_retry(&self.retry_plan, "recv", move || async move {
-                    in_work.store(false, Ordering::Relaxed);
                     let mut tx = pool.begin().await?;
                     // First, so a refusal rolls the consume back with it: the message stays for the
                     // workflow's new owner.
@@ -9768,7 +9458,6 @@ impl PostgresSystemDatabase {
                         )));
                     }
 
-                    in_work.store(true, Ordering::Relaxed);
                     let row = sqlx::query(AssertSqlSafe(consume.clone()))
                         .bind(workflow_id)
                         .bind(stored_topic)
@@ -9783,7 +9472,6 @@ impl PostgresSystemDatabase {
                         None => None,
                     };
                     test_hook!(crate::test_hooks::points::RECV_TAKE, workflow_id)?;
-                    in_work.store(false, Ordering::Relaxed);
                     test_hook!(crate::test_hooks::points::PRIMITIVE_RECORD, workflow_id)?;
 
                     // Nothing to consume: the message the probe saw went to a take that ran
@@ -9828,6 +9516,7 @@ impl PostgresSystemDatabase {
                     )
                     .await?;
                     tx.commit().await?;
+                    test_hook!(crate::test_hooks::points::PRIMITIVE_COMMIT, workflow_id)?;
                     tracing::debug!(
                         workflow_id,
                         step_id = step_id,
@@ -9839,7 +9528,7 @@ impl PostgresSystemDatabase {
                 })
                 .await?;
                 if let Take::Answered(answer) = take {
-                    return Ok(answer);
+                    return answer;
                 }
                 // Missed: straight back to the probe rather than to the wait. If another message
                 // is already there it is this receive's; if none is, the probe says so and the
@@ -9856,18 +9545,15 @@ impl PostgresSystemDatabase {
         }
     }
 
-    /// [`get_event`](SystemDatabase::get_event)'s attempts: `Ok` is the call's answer — a value,
-    /// the absence of one, a replay's, or a recorded deadline this build cannot read — and `Err`
-    /// the failure that ended the last attempt, with `in_work` saying whether it fell in the read's
-    /// own work.
+    /// [`get_event`](SystemDatabase::get_event), each of its statements retried as [`with_retry`]
+    /// says.
     async fn get_event_attempts(
         &self,
         workflow_id: &str,
         key: &str,
         timeout: Duration,
         caller: Option<GetEventCaller<'_>>,
-        in_work: &AtomicBool,
-    ) -> Result<Result<Option<EncodedValue>, Error>, Error> {
+    ) -> Result<Option<EncodedValue>, Error> {
         let events_table = self.tables.workflow_events.as_str();
         let (pool, polling) = (&self.pool, &self.polling);
         // One statement, and the pass that finds a row is the one that answers the call. A miss
@@ -9893,11 +9579,7 @@ impl PostgresSystemDatabase {
                 key,
                 "replaying get_event"
             );
-            return Ok(replayed_read(
-                step,
-                caller.step_caller(),
-                step_names::GET_EVENT,
-            ));
+            return replayed_read(step, caller.step_caller(), step_names::GET_EVENT);
         }
 
         // **Before the first look, never after.** A caller that looked first and registered second
@@ -9918,7 +9600,7 @@ impl PostgresSystemDatabase {
         // an earlier run recorded there is never read.
         let (until, clock) = match caller {
             Some(caller) if !timeout.is_zero() => {
-                let deadline = match self
+                let deadline = self
                     .checkpoint_sleep(
                         caller.workflow_id,
                         caller.timeout_step_id,
@@ -9926,15 +9608,7 @@ impl PostgresSystemDatabase {
                         SleepKind::Deadline,
                         caller.owner_xid,
                     )
-                    .await
-                {
-                    Ok(deadline) => deadline,
-                    // The deadline's own checkpoint failures come back from it marked already, so
-                    // any other failure is a recorded deadline this build cannot read: the read's
-                    // answer, as any step's unreadable record is.
-                    Err(unreadable) if unreadable.should_record() => return Ok(Err(unreadable)),
-                    Err(failed) => return Err(failed),
-                };
+                    .await?;
                 (Some(deadline.arrives()), Some(deadline.clock))
             }
             // Outside a workflow nothing is recorded, so the timeout is this process's alone. One
@@ -9950,8 +9624,6 @@ impl PostgresSystemDatabase {
         // Look, wait a bounded interval, look again. **This loop is what delivers** — a wakeup only
         // ever shortens the interval, so the wait is correct with nothing pushing at all, which is
         // every SDK's CockroachDB configuration and this crate's CI.
-        // The looks are the read's own work.
-        in_work.store(true, Ordering::Relaxed);
         let found = loop {
             let row = with_retry(&self.retry_plan, "get_event", move || async move {
                 // Inside the retried region, so a look that is backing off is not holding a permit
@@ -9998,7 +9670,6 @@ impl PostgresSystemDatabase {
             )
             .await;
         };
-        in_work.store(false, Ordering::Relaxed);
         // Nothing below waits, and the registration is only worth its map entry while something
         // does.
         drop(subscription);
@@ -10013,7 +9684,7 @@ impl PostgresSystemDatabase {
                 found = found.is_some(),
                 "get_event finished"
             );
-            return Ok(Ok(found));
+            return Ok(found);
         };
 
         let found = found.as_ref();
@@ -10094,12 +9765,10 @@ impl PostgresSystemDatabase {
             );
             Ok(Ok(found.cloned()))
         })
-        .await
+        .await?
     }
 
-    /// [`write_stream`](SystemDatabase::write_stream)'s attempts: `Ok` is the call's answer, the
-    /// write's or a replay's, and `Err` the failure that ended the last attempt, with `in_work`
-    /// saying whether it fell in the write's own work.
+    /// [`write_stream`](SystemDatabase::write_stream), retried as [`with_retry`] says.
     #[allow(clippy::too_many_arguments)]
     async fn write_stream_attempts(
         &self,
@@ -10110,8 +9779,7 @@ impl PostgresSystemDatabase {
         serialization: Option<&str>,
         written_by: WrittenBy,
         timing: StepTiming,
-        in_work: &AtomicBool,
-    ) -> Result<Result<(), Error>, Error> {
+    ) -> Result<(), Error> {
         let StepCaller {
             workflow_id,
             step_id,
@@ -10133,7 +9801,6 @@ impl PostgresSystemDatabase {
 
         with_retry(&self.retry_plan, "write_stream", move || async move {
             for attempt in 0..STREAM_OFFSET_ATTEMPTS {
-                in_work.store(false, Ordering::Relaxed);
                 let mut tx = pool.begin().await?;
                 // A write made inside a step is checked as one made by the workflow is: either
                 // way the execution writing it must still own the workflow.
@@ -10155,7 +9822,6 @@ impl PostgresSystemDatabase {
                     });
                 }
 
-                in_work.store(true, Ordering::Relaxed);
                 test_hook!(crate::test_hooks::points::WRITE_STREAM, workflow_id)?;
                 match sqlx::query(AssertSqlSafe(insert.clone()))
                     .bind(workflow_id)
@@ -10185,7 +9851,6 @@ impl PostgresSystemDatabase {
                     Err(e) => return Err(e.into()),
                 }
 
-                in_work.store(false, Ordering::Relaxed);
                 test_hook!(crate::test_hooks::points::PRIMITIVE_RECORD, workflow_id)?;
                 if written_by == WrittenBy::Workflow {
                     self.record_step_on(
@@ -10202,6 +9867,7 @@ impl PostgresSystemDatabase {
                 }
 
                 tx.commit().await?;
+                test_hook!(crate::test_hooks::points::PRIMITIVE_COMMIT, workflow_id)?;
                 // Committed, so a reader woken by this finds the entry — including the sentinel a
                 // close writes, which is how a reader learns the stream has ended. No trigger does
                 // this (migration 43 removes it), so the writer must. The replay above returns
@@ -10219,7 +9885,7 @@ impl PostgresSystemDatabase {
                 kind: BackendErrorKind::Conflict,
             }))
         })
-        .await
+        .await?
     }
 }
 
@@ -10297,16 +9963,9 @@ impl PostgresSystemDatabase {
         let pool = &self.pool;
         let fallback_ids = &fallback_ids;
 
-        // Whether the attempt that ended the retry failed in the send's own work, rather than in
-        // the owner check, the replay check or the checkpoint around it. Each attempt clears it
-        // first, so it speaks of the last attempt only.
-        let in_work = AtomicBool::new(false);
-        let in_work = &in_work;
-
-        // `Ok` is the send's answer: delivered, or a replay's, which may be a recorded failure. `Err`
+        // `Ok` is the send's answer: delivered, or a replay's, which may be a recorded refusal. `Err`
         // is a failure of this attempt.
-        let failed = match with_retry(&self.retry_plan, "send_messages", move || async move {
-            in_work.store(false, Ordering::Relaxed);
+        let delivered = with_retry(&self.retry_plan, "send_messages", move || async move {
             let mut tx = pool.begin().await?;
             // The sending execution, from a workflow or from inside one of its steps, must still
             // own its workflow; a refusal rolls the delivery back.
@@ -10330,15 +9989,13 @@ impl PostgresSystemDatabase {
                 // **A recorded failure this build cannot read is the replay's answer too**, not
                 // a failure of this attempt: every replay reads the same row and fails the same
                 // way, so a workflow that returns it ends `ERROR`, as with any step's unreadable
-                // record. Out here it would meet the tail below as a failure outside the send's
-                // work, and be returned as unrecorded.
+                // record.
                 return Ok(match Self::replayed_error(&step, caller, step_name) {
                     Some(recorded) => Err(recorded),
                     None => Ok(()),
                 });
             }
 
-            in_work.store(true, Ordering::Relaxed);
             for message in messages {
                 test_hook!(
                     crate::test_hooks::points::SEND_MESSAGES,
@@ -10438,7 +10095,6 @@ impl PostgresSystemDatabase {
 
             // Recorded last and in the same transaction: a step committed without its messages
             // would make a replay skip a send that never happened.
-            in_work.store(false, Ordering::Relaxed);
             if let Some(caller) = caller {
                 self.record_step_on(
                     &mut tx,
@@ -10454,29 +10110,30 @@ impl PostgresSystemDatabase {
             }
 
             tx.commit().await?;
+            if let Some(caller) = caller {
+                test_hook!(
+                    crate::test_hooks::points::PRIMITIVE_COMMIT,
+                    caller.workflow_id
+                )?;
+            }
             Ok(Ok(()))
         })
-        .await
-        {
-            Ok(answer) => return answer,
-            Err(failed) => failed,
-        };
-
-        // **A failure of the send's own work is the send's answer**, recorded at the caller's step
-        // so a replay gets it too: a destination that does not exist, or any other failure that is
-        // neither transient nor a signal.
-        let Some(caller) = caller else {
-            return Err(failed);
-        };
-        Err(self
-            .answer_failure(
-                caller,
-                step_name,
-                failed,
-                in_work.load(Ordering::Relaxed),
-                timing.started_at,
-            )
-            .await)
+        .await;
+        match (delivered, caller) {
+            // A missing destination is the send's answer: it may exist by the replay, which would
+            // then send the message and take the other branch. Any other failure is returned with
+            // nothing recorded.
+            (Err(missing @ Error::NonExistentWorkflow { .. }), Some(caller)) => Err(self
+                .answer_failure(
+                    caller,
+                    step_name,
+                    missing,
+                    ErrorRecord::Plain,
+                    timing.started_at,
+                )
+                .await),
+            (delivered, _) => delivered?,
+        }
     }
 }
 
@@ -10555,32 +10212,31 @@ mod tests {
         );
     }
 
-    /// Only the codes that mean "lost to a peer, and rolled back" are conflicts: a serialization
-    /// failure, a deadlock and a lock not available. The rest of class 40 is refused like any
-    /// other error: `40002` failed a constraint at commit, and `40003` may have committed, so
-    /// replaying either would be wrong. The rest of class 55 is no contention.
+    /// Only the codes that say the database rolled the transaction back for a peer are conflicts: a
+    /// serialization failure and a deadlock. `40002` failed a constraint at commit, `40003` may have
+    /// committed, and `55P03` is a lock timeout, so each fails the call like any other error.
     #[test]
     fn only_lost_races_are_conflicts() {
-        for code in ["40001", "40P01", "55P03"] {
+        for code in ["40001", "40P01"] {
             assert_eq!(
                 classify_sqlstate(code, Some(PgSeverity::Error), None),
                 BackendErrorKind::Conflict,
                 "{code}"
             );
         }
-        for code in ["40000", "40002", "40003", "55000", "55006"] {
+        for code in ["40000", "40002", "40003", "55000", "55006", "55P03"] {
             assert_eq!(
                 classify_sqlstate(code, Some(PgSeverity::Error), None),
-                BackendErrorKind::Permanent,
+                BackendErrorKind::Other,
                 "{code}"
             );
         }
     }
 
-    /// A cancelled statement and a dropped database sit in connection classes, but asking again
-    /// cannot help, so they are refused rather than retried, whatever the severity.
+    /// A cancelled statement and a dropped database sit in connection classes, but a new connection
+    /// cannot help, so they are not connection failures, whatever the severity.
     #[test]
-    fn the_connection_class_exceptions_are_permanent() {
+    fn the_connection_class_exceptions_are_not_connection_failures() {
         let cancellations = [
             Some("canceling statement due to statement timeout"),
             Some("canceling statement due to user request"),
@@ -10591,13 +10247,13 @@ mod tests {
             for message in cancellations {
                 assert_eq!(
                     classify_sqlstate("57014", severity, message),
-                    BackendErrorKind::Permanent,
+                    BackendErrorKind::Other,
                     "{severity:?} {message:?}"
                 );
             }
             assert_eq!(
                 classify_sqlstate("57P04", severity, None),
-                BackendErrorKind::Permanent,
+                BackendErrorKind::Other,
                 "{severity:?}"
             );
         }
@@ -10624,7 +10280,7 @@ mod tests {
         for severity in [Some(PgSeverity::Error), Some(PgSeverity::Log), None] {
             assert_eq!(
                 classify_sqlstate("08P01", severity, None),
-                BackendErrorKind::Permanent,
+                BackendErrorKind::Other,
                 "{severity:?}"
             );
         }
@@ -10657,11 +10313,11 @@ mod tests {
         );
         assert_eq!(
             classify_sqlstate("XX000", Some(PgSeverity::Error), Some("internal error")),
-            BackendErrorKind::Permanent
+            BackendErrorKind::Other
         );
         assert_eq!(
             classify_sqlstate("23505", Some(PgSeverity::Error), None),
-            BackendErrorKind::Permanent
+            BackendErrorKind::Other
         );
     }
 
@@ -10850,12 +10506,12 @@ mod tests {
         (sys, db)
     }
 
-    /// The SQLSTATE of a permanent backend failure, and `None` for anything else.
+    /// The SQLSTATE of a backend failure that is not retried, and `None` for anything else.
     fn sqlstate_of(error: &Error) -> Option<&str> {
         match error {
             Error::Backend(BackendError {
                 sqlstate,
-                kind: BackendErrorKind::Permanent,
+                kind: BackendErrorKind::Other,
                 ..
             }) => sqlstate.as_deref(),
             _ => None,
@@ -10911,7 +10567,7 @@ mod tests {
 
         match outcome {
             Err(Error::Backend(backend)) => {
-                assert_eq!(backend.kind, BackendErrorKind::Permanent, "{backend:?}");
+                assert_eq!(backend.kind, BackendErrorKind::Other, "{backend:?}");
                 if db.backend() == dbos_test_support::Backend::Postgres {
                     assert_eq!(backend.sqlstate.as_deref(), Some("08P01"), "{backend:?}");
                 }
@@ -10948,20 +10604,20 @@ mod tests {
 
         match outcome {
             Err(Error::Backend(backend)) => {
-                assert_eq!(backend.kind, BackendErrorKind::Permanent, "{backend:?}");
+                assert_eq!(backend.kind, BackendErrorKind::Other, "{backend:?}");
                 assert_eq!(backend.sqlstate.as_deref(), Some("57014"), "{backend:?}");
             }
             other => panic!("expected a backend error, got {other:?}"),
         }
     }
 
-    /// A permanent backend failure inside the work is recorded as the step's outcome, with none of
-    /// the work's writes, and a replay raises it again without running the work.
+    /// A backend failure inside the work, of a kind not retried, is recorded as the step's outcome,
+    /// with none of the work's writes, and a replay raises it again without running the work.
     ///
     /// The failure is a real one from the server, a division by zero (`22012`), which nothing
     /// retries.
     #[tokio::test]
-    async fn a_permanent_failure_in_the_work_is_recorded_and_replayed() {
+    async fn a_failure_in_the_work_is_recorded_and_replayed() {
         let (sys, _db) = caller().await;
         let sys = &sys;
         let ran = &AtomicU32::new(0);
@@ -10983,7 +10639,7 @@ mod tests {
                 .await
                 .unwrap()
                 .is_some_and(|step| step.error.is_some()),
-            "a permanent failure is recorded"
+            "the failure is recorded"
         );
         assert_eq!(name_of_caller(sys).await.as_deref(), Some("checkout"));
 
@@ -10995,7 +10651,7 @@ mod tests {
         assert_eq!(ran.load(Ordering::SeqCst), 1, "the replay runs no work");
     }
 
-    /// A statement timeout (`57014`) is recorded like any other permanent failure: the workflow
+    /// A statement timeout (`57014`) is recorded like any other unretried failure: the workflow
     /// has seen it, and a replay that ran the work again could answer differently.
     #[tokio::test]
     async fn a_statement_timeout_in_the_work_is_recorded() {
@@ -11058,7 +10714,7 @@ mod tests {
         assert_eq!(sqlstate_of(&single), Some("22012"), "{single:?}");
     }
 
-    /// A single statement's permanent failure is recorded and replayed as a transactional step's
+    /// A single statement's failure is recorded and replayed as a transactional step's
     /// is.
     #[tokio::test]
     async fn a_failed_single_statement_is_recorded_and_replayed() {
@@ -11087,7 +10743,7 @@ mod tests {
                 .await
                 .unwrap()
                 .is_some_and(|step| step.error.is_some()),
-            "a permanent failure is recorded"
+            "the failure is recorded"
         );
         assert_eq!(
             run().await.unwrap_err(),
@@ -11117,8 +10773,8 @@ mod tests {
 
     /// **A record that fails returns its own failure**, whether the work succeeded or failed: the
     /// step stays unrecorded, the work's writes roll back, and the caller sees why the record
-    /// failed, marked as unrecorded. Here the codec refuses the output or the error, and the
-    /// stand-in recorded in its place too.
+    /// failed. Here the codec refuses the output or the error, and the stand-in recorded in its
+    /// place too.
     #[tokio::test]
     async fn a_record_that_fails_returns_its_failure_and_records_nothing() {
         let (sys, _db) = caller().await;
@@ -11146,13 +10802,7 @@ mod tests {
             .unwrap_err();
 
         for outcome in [succeeded, failed] {
-            assert!(
-                matches!(
-                    &outcome,
-                    Error::Unrecorded(inner) if matches!(**inner, Error::Malformed(_))
-                ),
-                "{outcome:?}"
-            );
+            assert!(matches!(&outcome, Error::Malformed(_)), "{outcome:?}");
         }
         assert_eq!(
             sys.check_step("wf-caller", 0, STEP).await.unwrap(),
@@ -11164,7 +10814,7 @@ mod tests {
 
     /// **An error that can't be encoded, nor its stand-in, is not recorded** when a caller records
     /// it as a step's outcome itself, as a refused child start is: nothing is written, and the
-    /// caller sees the encoding failure, marked as unrecorded.
+    /// caller sees the encoding failure.
     #[tokio::test]
     async fn an_error_its_codec_cannot_encode_is_not_recorded() {
         let (sys, _db) = caller().await;
@@ -11192,13 +10842,7 @@ mod tests {
             .await
             .unwrap_err();
 
-        assert!(
-            matches!(
-                &outcome,
-                Error::Unrecorded(inner) if matches!(**inner, Error::Malformed(_))
-            ),
-            "{outcome:?}"
-        );
+        assert!(matches!(&outcome, Error::Malformed(_)), "{outcome:?}");
         assert_eq!(
             sys.check_step("wf-caller", 0, STEP).await.unwrap(),
             None,
@@ -11385,11 +11029,11 @@ mod tests {
                 && message.contains("duration"))
     }
 
-    /// **A check or a commit that fails returns its own failure**, in either runner, marked as
-    /// unrecorded: a permanent failure at the check runs no work, and one at the commit is
-    /// returned without being taken for the step's answer.
+    /// **A failure at the check, or after a commit that landed, is returned and not recorded**, in
+    /// either runner. One at the check runs no work, and one after the commit leaves the step's
+    /// record as it is.
     #[tokio::test]
-    async fn a_check_or_a_commit_that_fails_returns_its_failure() {
+    async fn a_failure_at_the_check_or_after_the_commit_is_not_recorded() {
         use crate::test_hooks::{fail_once, points};
 
         let db = dbos_test_support::test_database().await;
@@ -11399,7 +11043,7 @@ mod tests {
             Error::Backend(BackendError {
                 message: "injected by a test hook".to_owned(),
                 sqlstate: None,
-                kind: BackendErrorKind::Permanent,
+                kind: BackendErrorKind::Other,
             })
         };
         for (point, single) in [
@@ -11443,7 +11087,13 @@ mod tests {
             assert_eq!(failing.fired(), 1, "{point}");
             assert_eq!(
                 outcome,
-                Err(Error::Unrecorded(Box::new(injected()))),
+                Err(injected()),
+                "{point}, single statement: {single}"
+            );
+            let step = sys.check_step(&id, 0, STEP).await.unwrap();
+            assert_eq!(
+                step.and_then(|step| step.error),
+                None,
                 "{point}, single statement: {single}"
             );
 
@@ -12856,7 +12506,7 @@ mod tests {
             Error::Backend(BackendError {
                 message: "injected by a test hook".to_owned(),
                 sqlstate: None,
-                kind: BackendErrorKind::Permanent,
+                kind: BackendErrorKind::Other,
             }),
         );
         let rolled_back = sys

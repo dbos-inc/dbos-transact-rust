@@ -812,16 +812,16 @@ async fn the_engine_hands_over_the_pool_the_schema_and_the_retry() {
     let attempts = AtomicU32::new(0);
     let attempts = &attempts;
     let refused: Result<(), _> = postgres
-        .with_retry("test permanent", move || async move {
+        .with_retry("test other", move || async move {
             attempts.fetch_add(1, Ordering::SeqCst);
-            Err(backend_error(BackendErrorKind::Permanent))
+            Err(backend_error(BackendErrorKind::Other))
         })
         .await;
     assert!(refused.is_err());
     assert_eq!(
         attempts.load(Ordering::SeqCst),
         1,
-        "a permanent error was retried"
+        "a failure of another kind was retried"
     );
 
     dbos.shutdown().await;
@@ -868,7 +868,7 @@ async fn a_postgres_handle_kept_past_shutdown_fails_at_once() {
         matches!(
             &retried,
             Err(dbos::sysdb::Error::Backend(BackendError {
-                kind: BackendErrorKind::Permanent,
+                kind: BackendErrorKind::Other,
                 ..
             }))
         ),

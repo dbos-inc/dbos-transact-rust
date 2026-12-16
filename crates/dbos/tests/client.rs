@@ -1425,7 +1425,7 @@ async fn connecting_to_a_sharded_system_schema_is_refused() {
     let Error::SystemDatabase(SysdbError::Backend(ref backend)) = error else {
         panic!("expected a backend error, got {error:?}");
     };
-    assert_eq!(backend.kind, dbos::sysdb::BackendErrorKind::Permanent);
+    assert_eq!(backend.kind, dbos::sysdb::BackendErrorKind::Other);
     assert!(error.to_string().contains("sharded"), "{error}");
     assert_eq!(
         dbos_test_support::sharded_schema_state(&pool).await,

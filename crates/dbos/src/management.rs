@@ -99,12 +99,12 @@
 //! call, which is what an operator's tool does; the free form, with no handle and no context to
 //! take a connection from, is [`Error::NotInWorkflow`] there. Inside a *step* it is also plain, by
 //! the leaf rule every other id-allocating call in this crate follows: the step's own checkpoint
-//! stands for everything its body did. And **every failure of the call's own work but a transient
-//! one is recorded**: "already exists", "no such workflow", a statement timeout or a constraint the
-//! write breaks is replayed as the same error, so the replay takes the branch the original run
-//! took, while a dropped connection or a conflict records nothing and the replay makes the call
-//! again. Nor is a signal about the calling workflow recorded (cancelled, no longer its
-//! execution's, replaying changed code), or an argument refused before anything runs.
+//! stands for everything its body did. And **a failure of the call is recorded**: "already exists",
+//! "no such workflow", a statement timeout or a constraint the write breaks is replayed as the same
+//! error, so the replay takes the branch the original run took. A dropped connection or a conflict
+//! is retried rather than recorded. Nor is recorded a signal about the calling workflow (cancelled,
+//! no longer its execution's, replaying changed code), an argument refused before anything runs, or
+//! a failure to check whether the call is recorded already, to record it, or to commit it.
 //!
 //! [`retrieve_workflow`](DBOS::retrieve_workflow) is the one member of the `DBOS` surface with no
 //! step, because it is the one that does no I/O: there is no call to replay.
@@ -268,11 +268,12 @@ pub struct Fork<'a> {
     /// `Some("")` is an [`Error::InvalidArgument`], and so is one id on two forks of a batch, or
     /// an id that is also an original id in the batch.
     ///
-    /// An id some existing workflow already has is refused by the database when the fork is
-    /// written, and the call fails with [`Error::SystemDatabase`]. The batch is one transaction,
-    /// so that usually means nothing was written — but a commit whose acknowledgement was lost is
-    /// retried, and the retry hits the forks the commit wrote. A caller that chose its ids can
-    /// look them up with [`WorkflowHandle::status`] to tell the two apart.
+    /// An id some existing workflow already has is refused when the fork is written, and the call
+    /// fails with [`sysdb::Error::WorkflowIdInUse`](crate::sysdb::Error::WorkflowIdInUse). The
+    /// batch is one transaction, so that usually means nothing was written — but outside a
+    /// workflow, and on a [`Client`](crate::Client), a commit whose acknowledgement was lost is
+    /// retried, and the retry hits the forks the commit wrote. A caller that chose its ids can look
+    /// them up with [`WorkflowHandle::status`] to tell the two apart.
     pub forked_id: Option<&'a str>,
 }
 

@@ -321,12 +321,12 @@ pub async fn record_select<E: DurableError>(recording: Recording, winner: usize)
 /// branch's slot, if that is what it holds.
 ///
 /// **A control signal is not the race's decision.** A step that ends in a cancellation, an
-/// interruption, a transient database failure or a failure of its own checkpoint records nothing
-/// — [`step`](crate::step()) hands it back with the row untouched, so the workflow stays pending
-/// and is recovered — and the race it won has to do the same. Recording that branch as the
-/// winner would pin every recovery to a branch that never ran its body and never race the others
-/// again; and a control signal tends to arrive *fast*, one failed round trip ahead of any branch
-/// doing real work, so it would win exactly when it matters.
+/// interruption or a transient database failure records nothing — [`step`](crate::step()) hands it
+/// back with the row untouched, so the workflow stays pending and is recovered — and the race it
+/// won has to do the same. Recording that branch as the winner would pin every recovery to a branch
+/// that never ran its body and never race the others again; and a control signal tends to arrive
+/// *fast*, one failed round trip ahead of any branch doing real work, so it would win exactly when
+/// it matters.
 ///
 /// **Nor is code that no longer matches the history.** A branch that meets an unexpected step
 /// recorded nothing either, and handing it to the arm would let a workflow that has diverged carry
@@ -334,8 +334,12 @@ pub async fn record_select<E: DurableError>(recording: Recording, winner: usize)
 /// workflow's own, though: an awaited child that diverged ended with that as its outcome, which the
 /// await recorded, so it is the branch's answer and goes to the arm like any other.
 ///
-/// An application error is different and is left where it is: the branch recorded it under its own
-/// id, so recording it as the winner is a faithful account and a replay reproduces it.
+/// Any other error is different and is left where it is, for the arm. Nearly always the branch
+/// recorded it under its own id, so recording that branch as the winner is a faithful account and a
+/// replay reproduces it. **The exception is a database failure the branch did not record**: one of
+/// its own checkpoint, or of a call that records none, such as a receive. The branch wins with it all
+/// the same, so a replay polls that branch alone, runs it again, and may hand the arm another answer.
+/// The same call outside a race is replayed the same way.
 ///
 /// Answers `None` where the slot holds anything else, leaving it in place for the arm.
 pub fn control_error<T, E>(slot: &mut Option<Result<T, E>>) -> Option<Error<E>> {
@@ -938,25 +942,22 @@ mod tests {
         dbos.shutdown().await;
     }
 
-    /// **A branch whose checkpoint fails is not the race's decision.** The quick branch's record
-    /// lands, but its acknowledgement is lost to a permanent failure, so the step hands back a
-    /// failure that nothing recorded while a replay would read the step's output. The race records
-    /// no winner and runs no arm: the failure leaves it as a control signal, for recovery to run
-    /// the race again.
+    /// **A branch whose record the database refuses decides the race with that failure**, as one
+    /// whose body failed does: the arm sees it, and the race records its winner.
     #[tokio::test]
-    async fn a_branch_whose_checkpoint_fails_records_no_winner() {
+    async fn a_branch_whose_record_fails_wins_with_the_failure() {
         use crate::sysdb::{BackendError, BackendErrorKind};
 
         // Unique, because hooks are process-wide and tests run side by side.
-        let id = format!("wf-unrecorded-branch-{}", uuid::Uuid::new_v4());
+        let id = format!("wf-failed-branch-{}", uuid::Uuid::new_v4());
         let (dbos, _db) = workflow(&id).await;
         let failing = crate::test_hooks::fail_once(
-            crate::test_hooks::points::STEP_COMMIT,
+            crate::test_hooks::points::STEP_RECORD,
             &id,
             crate::sysdb::Error::Backend(BackendError {
                 message: "injected: canceling statement due to statement timeout".to_owned(),
                 sqlstate: Some("57014".to_owned()),
-                kind: BackendErrorKind::Permanent,
+                kind: BackendErrorKind::Other,
             }),
         );
         let arm_ran = Arc::new(AtomicU32::new(0));
@@ -978,29 +979,22 @@ mod tests {
         })
         .await;
 
-        assert_eq!(failing.fired(), 1);
+        // The branch's record, which fails, and the winner's.
+        assert_eq!(failing.fired(), 2);
         let failed = answer.unwrap_err();
         assert!(
             matches!(
                 &failed,
-                Error::SystemDatabase(crate::sysdb::Error::Unrecorded(inner))
-                    if matches!(
-                        &**inner,
-                        crate::sysdb::Error::Backend(BackendError { sqlstate, .. })
-                            if sqlstate.as_deref() == Some("57014")
-                    )
+                Error::SystemDatabase(crate::sysdb::Error::Backend(BackendError { sqlstate, .. }))
+                    if sqlstate.as_deref() == Some("57014")
             ),
             "{failed:?}"
         );
-        assert!(
-            failed.control().is_some(),
-            "an unrecorded failure is a signal"
-        );
-        assert_eq!(arm_ran.load(Ordering::SeqCst), 0, "no arm ran");
+        assert_eq!(arm_ran.load(Ordering::SeqCst), 1);
         assert_eq!(
             steps(&dbos, &id).await,
-            [(0, "quick".to_owned())],
-            "the branch's own record, and no winner"
+            [(2, "DBOS.selectStep".to_owned())],
+            "the winner's record alone"
         );
 
         dbos.shutdown().await;

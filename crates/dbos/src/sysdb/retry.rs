@@ -16,7 +16,8 @@
 //! - [`BackendErrorKind::Conflict`] — replayed on a short schedule of its own, unless the call
 //!   opts out. The database rolled the transaction back so a peer could commit, which makes the
 //!   replay safe.
-//! - [`BackendErrorKind::Permanent`], and every non-backend error, are returned immediately.
+//! - [`BackendErrorKind::Other`], and every non-backend error, are returned immediately.
+//!   None is known to pass, so waiting on one could wait forever.
 //!
 //! [`Error::ConflictingWorkflow`] falls in the last group, and must: it is an answer, not a
 //! failure, and retrying it would loop forever.
@@ -85,8 +86,8 @@ impl RetryPlan {
 
     /// This, with conflict replay turned off and connection retries left as they are.
     ///
-    /// For a dequeue, which expects to lose races to its peers: a `NOWAIT` lock another worker
-    /// holds, or on CockroachDB a serialization failure. The poll loop's answer, to poll again
+    /// For a dequeue, which expects to lose races to its peers: on CockroachDB, a serialization
+    /// failure. (A `NOWAIT` lock another worker holds is no conflict, and is never replayed.) The poll loop's answer, to poll again
     /// later or skip the partition, is the right one, so the conflict has to reach it rather than
     /// be slept off underneath it.
     pub(super) fn without_conflict_replay(&self) -> Self {
@@ -134,7 +135,7 @@ where
         };
         // Whether this retry is worth a warning, alongside how long it waits.
         let (delay, loud) = match kind {
-            BackendErrorKind::Permanent => return Err(error),
+            BackendErrorKind::Other => return Err(error),
             BackendErrorKind::Connection => {
                 let delay = jitter(backoff);
                 backoff = (backoff * 2).min(settings.max_backoff);
@@ -237,12 +238,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_permanent_failure_is_returned_at_once() {
+    async fn any_other_failure_is_returned_at_once() {
         let calls = AtomicU32::new(0);
         let calls = &calls;
         let result: Result<(), _> = with_retry(&fast(), "test", move || async move {
             calls.fetch_add(1, Ordering::Relaxed);
-            Err(backend_error(BackendErrorKind::Permanent))
+            Err(backend_error(BackendErrorKind::Other))
         })
         .await;
         assert!(result.is_err());

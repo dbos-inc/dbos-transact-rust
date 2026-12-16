@@ -954,7 +954,7 @@ mod tests {
     /// lengthens the polling interval.
     #[test]
     fn only_a_serialization_failure_backs_off() {
-        let locked = contention(&backend("55P03", BackendErrorKind::Conflict));
+        let locked = contention(&backend("55P03", BackendErrorKind::Other));
         assert_eq!(locked, Some(Contention::LockNotAvailable));
         assert!(!locked.unwrap().backs_off());
 
@@ -971,10 +971,7 @@ mod tests {
             contention(&backend("40P01", BackendErrorKind::Conflict)),
             None
         );
-        assert_eq!(
-            contention(&backend("23505", BackendErrorKind::Permanent)),
-            None
-        );
+        assert_eq!(contention(&backend("23505", BackendErrorKind::Other)), None);
         assert_eq!(
             contention(&sysdb::Error::Malformed("bad row".to_owned())),
             None

@@ -1057,7 +1057,7 @@ async fn a_failed_write_inside_a_step_is_recorded_as_the_steps_error() {
         dbos::sysdb::Error::Backend(BackendError {
             message: "injected: canceling statement due to statement timeout".to_owned(),
             sqlstate: Some("57014".to_owned()),
-            kind: BackendErrorKind::Permanent,
+            kind: BackendErrorKind::Other,
         }),
     );
     let written = tokio::time::timeout(

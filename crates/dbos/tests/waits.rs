@@ -489,7 +489,7 @@ async fn an_empty_first_wait_records_its_refusal() {
     dbos.shutdown().await;
 }
 
-/// **A first-wait whose poll fails permanently records the failure as its answer**, so the
+/// **A first-wait whose poll fails for good records the failure as its answer**, so the
 /// workflow that returns it ends `ERROR`, and a fork that replays the wait gets the same failure
 /// rather than polling again — though the poll would succeed now, and find nothing.
 #[tokio::test]
@@ -529,7 +529,7 @@ async fn a_first_wait_whose_poll_fails_records_the_failure() {
         dbos::sysdb::Error::Backend(BackendError {
             message: "injected: canceling statement due to statement timeout".to_owned(),
             sqlstate: Some("57014".to_owned()),
-            kind: BackendErrorKind::Permanent,
+            kind: BackendErrorKind::Other,
         }),
     );
 
