@@ -5961,12 +5961,13 @@ impl SystemDatabase for PostgresSystemDatabase {
                     // frontier and matches it with `= ANY($1)`, so the round trips scale with the
                     // depth of the tree rather than its size.
                     //
-                    // Cancelling a level before reading its children is what makes the cascade
-                    // miss no child. A child start holds its parent's row `FOR NO KEY UPDATE` until
-                    // it commits, and `cancel_batch`'s `UPDATE` conflicts with that lock: a start
-                    // that locked first has committed by the time the next level is read, and one
-                    // that locks later finds its parent `CANCELLED` and is refused. See the trait
-                    // method.
+                    // Cancelling a level before reading its children is what lets the cascade
+                    // catch a child started during the walk. A child start through a `WorkflowRef`
+                    // or `DBOS` holds its parent's row `FOR NO KEY UPDATE` until it commits, and
+                    // `cancel_batch`'s `UPDATE` conflicts with that lock: a start that locked first
+                    // has committed by the time the next level is read, and one that locks later
+                    // finds its parent `CANCELLED` and is refused. A `Client` enqueue takes no
+                    // such lock and can be missed; see the trait method.
                     let mut cancelled = self.cancel_batch(&mut tx, workflow_ids).await?;
                     if !cancel_children {
                         return Ok((tx, cancelled));
@@ -6175,11 +6176,12 @@ impl SystemDatabase for PostgresSystemDatabase {
 
                     // **Each level is deleted before its children are read**, as the cancel
                     // cascade does, one statement per level. The status delete locks each row,
-                    // and a child start holds its parent's row `FOR NO KEY UPDATE` from its owner
-                    // check to its commit. So either the start got there first, the delete waited
-                    // for its commit, and the next level's read finds the child; or the delete got
-                    // there first, and the start finds no parent row and is refused. No child of
-                    // a deleted parent survives it.
+                    // and a child start through a `WorkflowRef` or `DBOS` holds its parent's row
+                    // `FOR NO KEY UPDATE` from its owner check to its commit. So either the start
+                    // got there first, the delete waited for its commit, and the next level's read
+                    // finds the child; or the delete got there first, and the start finds no
+                    // parent row and is refused. A `Client` enqueue from a workflow body takes no
+                    // such lock and can be missed; see the trait method.
                     let workflow_table = &tables.workflow_status;
                     let delete_level = |ids: Vec<&str>| {
                         sqlx::query(AssertSqlSafe(format!(

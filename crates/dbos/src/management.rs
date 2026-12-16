@@ -196,9 +196,12 @@ pub enum Children {
     /// The workflows named, and everything descended from them at any depth.
     ///
     /// The walk is the system database's, and both operations walk the same way: level by level,
-    /// in one transaction, each level cancelled or deleted before its children are read. That
-    /// order misses no child: one a parent starts during the walk is either found at the next
-    /// level, or refused because its parent is already cancelled or gone.
+    /// in one transaction, each level cancelled or deleted before its children are read. A child
+    /// the parent starts during the walk through a `WorkflowRef` or its `DBOS` instance is either
+    /// found at the next level, or refused because its parent is already cancelled or gone. A
+    /// [`Client`](crate::Client) enqueue from a workflow body does not lock the parent's row, so
+    /// a child enqueued that way during the walk can be missed; see
+    /// [`SystemDatabase::cancel_workflows`](crate::sysdb::SystemDatabase::cancel_workflows).
     Include,
 }
 
@@ -1462,9 +1465,11 @@ impl DBOS {
     /// Returns how many rows went, descendants included.
     ///
     /// Like [`cancel_all`](Self::cancel_all), the tree is walked level by level in one
-    /// transaction, each level deleted before its children are read, so a tree that is still
-    /// running loses no child to the walk: a child started during the delete is either deleted
-    /// with its parent or refused because its parent's row is gone.
+    /// transaction, each level deleted before its children are read, so a child started during
+    /// the delete is either deleted with its parent or refused because its parent's row is gone.
+    /// That holds for a child started through a `WorkflowRef` or the `DBOS` instance, not for one
+    /// a [`Client`](crate::Client) enqueues from a workflow body, as
+    /// [`Children::Include`] explains.
     ///
     /// **A workflow cannot delete itself, or an ancestor it would go down with.** From inside a
     /// workflow this call is a step, and the step's checkpoint is written in the same transaction

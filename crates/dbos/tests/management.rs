@@ -1619,16 +1619,19 @@ async fn deleting_a_tree_takes_a_child_started_during_the_delete() {
         )
         .await
         .expect("start failed");
-    let delete = loop {
-        if let Some(delete) = deleting.lock().unwrap().take() {
-            break delete;
+    let deleted = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let delete = deleting.lock().unwrap().take();
+            if let Some(delete) = delete {
+                break delete.await;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    };
-    let deleted = delete
-        .await
-        .expect("the delete panicked")
-        .expect("delete failed");
+    })
+    .await
+    .expect("the delete never started or never finished")
+    .expect("the delete panicked")
+    .expect("delete failed");
     assert_eq!(hook.fired(), 1, "the child start never reached the hook");
     assert_eq!(deleted, 2, "the parent and the child should both have gone");
 

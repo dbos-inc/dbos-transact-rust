@@ -606,14 +606,22 @@ pub trait SystemDatabase: Send + Sync {
     /// and is not checked: a client is outside every workflow, even one made inside a workflow's
     /// code.
     ///
-    /// **The cascade is one transaction, and the cascade misses no child.** A failure partway
-    /// through leaves the tree untouched rather than half-cancelled. And the row locks close the
-    /// window a parent could start a child in: a child start holds its parent's row
-    /// `FOR NO KEY UPDATE` from its owner check to its commit, and the cascade's `UPDATE` of the
-    /// parent conflicts with that lock and holds its own until the cascade commits. So either the
-    /// start locked first, the `UPDATE` waited for its commit, and the next level's read — a later
-    /// statement at READ COMMITTED — finds the child; or the cascade locked first, and the start
-    /// waits for it to commit, then reads `CANCELLED` and is refused.
+    /// **The cascade is one transaction, walked level by level.** A failure partway through
+    /// leaves the tree untouched rather than half-cancelled. And the row locks close the window a
+    /// parent could start a child in through a `WorkflowRef` or its `DBOS` instance: such a start
+    /// holds its parent's row `FOR NO KEY UPDATE` from its owner check to its commit, and the
+    /// cascade's `UPDATE` of the parent conflicts with that lock and holds its own until the
+    /// cascade commits. So either the start locked first, the `UPDATE` waited for its commit, and
+    /// the next level's read — a later statement at READ COMMITTED — finds the child; or the
+    /// cascade locked first, and the start waits for it to commit, then reads `CANCELLED` and is
+    /// refused.
+    ///
+    /// **This covers children the workflow starts through a `WorkflowRef` or its `DBOS`
+    /// instance.** A `Client` enqueue from a workflow body stores its parent's id
+    /// ([`InitWorkflowParent::Id`]) without locking the parent's row, so a child enqueued that way
+    /// during the walk can be missed and left `ENQUEUED` under a cancelled parent. The same holds
+    /// for [`delete_workflows`](Self::delete_workflows). The client may point at another
+    /// database, where there is no parent row to lock.
     ///
     /// Committing each level separately would catch no more children; wrapping the cascade to
     /// commit it with the step checkpoint, which is what this whole surface does, costs nothing
@@ -673,12 +681,13 @@ pub trait SystemDatabase: Send + Sync {
     /// its own would leave them behind.
     ///
     /// Like [`cancel_workflows`](Self::cancel_workflows), the cascade **deletes each level's
-    /// status rows before reading the next level**, in one transaction, so it misses no child: a
-    /// child start holds its parent's row `FOR NO KEY UPDATE` until it commits, and the delete of
-    /// that row conflicts with it. Either the start locked first, the delete waited for its
-    /// commit, and the next level's read finds the child; or the delete locked first, and the
-    /// start finds no parent row and is refused. The steps and payloads of the whole tree are
-    /// deleted after the status rows.
+    /// status rows before reading the next level**, in one transaction. A child start through a
+    /// `WorkflowRef` or `DBOS` holds its parent's row `FOR NO KEY UPDATE` until it commits, and
+    /// the delete of that row conflicts with it. Either the start locked first, the delete waited
+    /// for its commit, and the next level's read finds the child; or the delete locked first, and
+    /// the start finds no parent row and is refused. A `Client` enqueue from a workflow body takes
+    /// no such lock and can be missed, as [`cancel_workflows`](Self::cancel_workflows) explains.
+    /// The steps and payloads of the whole tree are deleted after the status rows.
     ///
     /// Without `delete_children`, only what is given is deleted.
     ///
