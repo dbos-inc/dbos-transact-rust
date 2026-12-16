@@ -1614,7 +1614,8 @@ pub trait SystemDatabase: Send + Sync {
     /// **A batch that fails having claimed nothing ends the sweep, which returns what earlier ones
     /// claimed**, so it is dispatched; the next poll retries the rest. One that committed and lost
     /// its answer did claim: its rows are found and the sweep goes on. A failure before anything was
-    /// claimed is returned.
+    /// claimed is returned, and so is one in the search for partitions to claim from, which runs
+    /// once too.
     ///
     /// `partition_worker_concurrency` is deliberately not among them: it is at least 1, and a
     /// partition already capped at one workflow across the whole fleet cannot exceed one in any

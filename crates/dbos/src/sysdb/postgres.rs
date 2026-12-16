@@ -8534,75 +8534,72 @@ impl SystemDatabase for PostgresSystemDatabase {
         // **The walk takes no lock and claims nothing.** It finds the partitions worth claiming
         // from — idle, with a head this executor may run — and each batch below picks their heads
         // again under its locks.
-        let (is_latest, partitions) = with_retry(
-            &self.backoff,
-            "start_queued_partitioned_workflows",
-            move || async move {
-                let mut tx = pool.begin().await?;
-                let is_latest = self
-                    .is_latest_application_version(&mut tx, application_version)
-                    .await?;
+        //
+        // **It runs once, as each batch does**, and the caller's next poll is its retry. Replaying a
+        // conflict here would hide it from the poll loop, which backs off on one. There is nothing
+        // to recover from a failure, since nothing was claimed.
+        let mut tx = pool.begin().await?;
+        test_hook!(crate::test_hooks::points::PARTITION_WALK, &queue.name)?;
+        let is_latest = self
+            .is_latest_application_version(&mut tx, application_version)
+            .await?;
 
-                // The same loose index scan `get_queue_partitions` uses, then each partition's
-                // head. $1 queue, $2 application, $3 version, $4 the sweep's limit.
-                //
-                // **Partitions are chosen before their heads are looked up.** The `LIMIT` sits in
-                // `chosen`, so a sweep the budget cuts short probes only the partitions it will
-                // actually claim from rather than probing every one and discarding the excess.
-                //
-                // **So the limit bounds partitions probed, not heads returned**, and the two stop
-                // agreeing when a chosen partition holds no row this executor may take: the
-                // version predicate is in the `LATERAL`, not in `chosen`, so such a partition
-                // spends a slot and produces nothing. During a rolling deploy a worker can
-                // therefore come back short of its budget and run below its worker concurrency.
-                // It is bounded and it heals — `sweep_order` is `random()` in exactly the case
-                // the budget binds, so no partition is masked twice running, and a short sweep
-                // reports no contention, so the poller scales *back* towards the queue's interval
-                // rather than backing off. Adding `application_version` to
-                // `idx_workflow_status_partition_dequeue_v3` would let `chosen` filter by version
-                // cheaply; that index is shared schema, so it needs a shared migration. The
-                // `NOT EXISTS` on `PENDING` is unscoped by design — a mutual-exclusion probe must
-                // block on any owner's row.
-                //
-                // **No `--` comments inside this string.** The `\` continuations strip the
-                // newlines that would end them, so a `--` comments out the whole rest of the
-                // statement — including the `) head ON TRUE` alias, which fails as a missing
-                // FROM-clause entry rather than as a syntax error.
-                let partitions: Vec<String> = sqlx::query_scalar(AssertSqlSafe(format!(
-                    "WITH RECURSIVE partitions AS ( \
-                       (SELECT MIN(queue_partition_key) AS pk FROM {workflow_table} \
-                         WHERE {eligible_predicate} AND queue_partition_key IS NOT NULL) \
-                       UNION ALL \
-                       (SELECT (SELECT MIN(queue_partition_key) FROM {workflow_table} \
-                                 WHERE {eligible_predicate} AND queue_partition_key > partitions.pk) \
-                        FROM partitions WHERE partitions.pk IS NOT NULL) \
-                     ) \
-                     , chosen AS ( \
-                       SELECT partitions.pk FROM partitions \
-                        WHERE partitions.pk IS NOT NULL \
-                          AND NOT EXISTS ( \
-                            SELECT 1 FROM {workflow_table} \
-                             WHERE queue_name = $1 AND status = 'PENDING' \
-                               AND queue_partition_key IS NOT NULL \
-                               AND queue_partition_key = partitions.pk \
-                          ) \
-                        ORDER BY {sweep_order} LIMIT $4 \
-                     ) \
-                     SELECT chosen.pk FROM chosen {} \
-                     ORDER BY chosen.pk ASC",
-                    head_of("chosen.pk", &version_predicate(is_latest, 3))
-                )))
-                .bind(&queue.name)
-                .bind(application_name)
-                .bind(application_version)
-                .bind(sweep_limit)
-                .fetch_all(&mut *tx)
-                .await?;
-                tx.commit().await?;
-                Ok((is_latest, partitions))
-            },
-        )
+        // The same loose index scan `get_queue_partitions` uses, then each partition's
+        // head. $1 queue, $2 application, $3 version, $4 the sweep's limit.
+        //
+        // **Partitions are chosen before their heads are looked up.** The `LIMIT` sits in
+        // `chosen`, so a sweep the budget cuts short probes only the partitions it will
+        // actually claim from rather than probing every one and discarding the excess.
+        //
+        // **So the limit bounds partitions probed, not heads returned**, and the two stop
+        // agreeing when a chosen partition holds no row this executor may take: the
+        // version predicate is in the `LATERAL`, not in `chosen`, so such a partition
+        // spends a slot and produces nothing. During a rolling deploy a worker can
+        // therefore come back short of its budget and run below its worker concurrency.
+        // It is bounded and it heals — `sweep_order` is `random()` in exactly the case
+        // the budget binds, so no partition is masked twice running, and a short sweep
+        // reports no contention, so the poller scales *back* towards the queue's interval
+        // rather than backing off. Adding `application_version` to
+        // `idx_workflow_status_partition_dequeue_v3` would let `chosen` filter by version
+        // cheaply; that index is shared schema, so it needs a shared migration. The
+        // `NOT EXISTS` on `PENDING` is unscoped by design — a mutual-exclusion probe must
+        // block on any owner's row.
+        //
+        // **No `--` comments inside this string.** The `\` continuations strip the
+        // newlines that would end them, so a `--` comments out the whole rest of the
+        // statement — including the `) head ON TRUE` alias, which fails as a missing
+        // FROM-clause entry rather than as a syntax error.
+        let partitions: Vec<String> = sqlx::query_scalar(AssertSqlSafe(format!(
+            "WITH RECURSIVE partitions AS ( \
+               (SELECT MIN(queue_partition_key) AS pk FROM {workflow_table} \
+                 WHERE {eligible_predicate} AND queue_partition_key IS NOT NULL) \
+               UNION ALL \
+               (SELECT (SELECT MIN(queue_partition_key) FROM {workflow_table} \
+                         WHERE {eligible_predicate} AND queue_partition_key > partitions.pk) \
+                FROM partitions WHERE partitions.pk IS NOT NULL) \
+             ) \
+             , chosen AS ( \
+               SELECT partitions.pk FROM partitions \
+                WHERE partitions.pk IS NOT NULL \
+                  AND NOT EXISTS ( \
+                    SELECT 1 FROM {workflow_table} \
+                     WHERE queue_name = $1 AND status = 'PENDING' \
+                       AND queue_partition_key IS NOT NULL \
+                       AND queue_partition_key = partitions.pk \
+                  ) \
+                ORDER BY {sweep_order} LIMIT $4 \
+             ) \
+             SELECT chosen.pk FROM chosen {} \
+             ORDER BY chosen.pk ASC",
+            head_of("chosen.pk", &version_predicate(is_latest, 3))
+        )))
+        .bind(&queue.name)
+        .bind(application_name)
+        .bind(application_version)
+        .bind(sweep_limit)
+        .fetch_all(&mut *tx)
         .await?;
+        tx.commit().await?;
         // Both statements of each batch place the version at `$3`.
         let version_predicate = version_predicate(is_latest, 3);
 

@@ -15063,6 +15063,39 @@ async fn a_batch_that_loses_its_connection_ends_the_sweep() {
     assert_eq!(last.status, WorkflowState::Enqueued);
 }
 
+/// **A sweep's search for partitions runs once**: a conflict or a lost connection there is returned,
+/// for the poll loop to answer, and nothing is claimed.
+#[tokio::test]
+async fn a_failed_search_for_partitions_fails_the_sweep() {
+    let (sys, _db) = sysdb().await;
+    for (case, sqlstate, kind) in [
+        ("conflict", Some("40001"), BackendErrorKind::Conflict),
+        ("connection", None, BackendErrorKind::Connection),
+    ] {
+        let name = unique_queue(&format!("sweep-search-{case}"));
+        let queue = partitioned_queue(&sys, name).await;
+        let ids = enqueue_across_partitions(&sys, name, 1).await;
+        let failure = Error::Backend(BackendError {
+            message: format!("injected: {case}"),
+            sqlstate: sqlstate.map(str::to_owned),
+            kind,
+        });
+        let hook = dbos::__test_hooks::fail_once(
+            dbos::__test_hooks::points::PARTITION_WALK,
+            name,
+            failure.clone(),
+        );
+        let failed = sys
+            .start_queued_partitioned_workflows(&queue, "exec-1", "v1", "claim", None)
+            .await
+            .expect_err("the search was made again");
+        assert_eq!(failed, failure);
+        assert_eq!(hook.fired(), 1, "{case}");
+        let row = sys.get_workflow(&ids[0]).await.unwrap().unwrap();
+        assert_eq!(row.status, WorkflowState::Enqueued, "{case}");
+    }
+}
+
 /// A batch that fails before any batch committed fails the sweep, which claimed nothing, and the
 /// next sweep claims every partition.
 #[tokio::test]

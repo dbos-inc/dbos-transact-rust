@@ -193,6 +193,14 @@ pub mod points {
     /// and the call must return the rows it took.
     pub const QUEUE_CLAIM_COMMIT: &str = "queue_claim_commit";
 
+    /// In the partitioned sweep, inside the transaction that finds the partitions to claim from and
+    /// **before** it reads any. Scope: the queue name.
+    ///
+    /// Failing here fails the sweep, which runs this once and has claimed nothing.
+    ///
+    /// The transaction is open and holds a pool connection, and nothing else.
+    pub const PARTITION_WALK: &str = "partition_walk";
+
     /// In the partitioned sweep, inside a batch's transaction and **before** it takes the batch's
     /// partition locks (on CockroachDB, which takes none, before it picks the heads). Scope: the
     /// queue name.

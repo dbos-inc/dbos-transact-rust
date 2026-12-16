@@ -1,8 +1,9 @@
 //! Retrying system database operations that failed for reasons that may pass.
 //!
-//! Every sysdb call is wrapped in this, except a queue claim, whose retry is the next poll. The
-//! bargain: if DBOS loses its database connection, everything pauses until the connection is
-//! recovered, trading availability for correctness.
+//! Every sysdb call is wrapped in this, except a queue claim and the search a partitioned sweep makes
+//! before its claims, whose retry is the next poll. The bargain: if DBOS loses its database
+//! connection, everything pauses until the connection is recovered, trading availability for
+//! correctness.
 //!
 //! That trade is the point. A workflow engine whose durable state is briefly unreachable has
 //! two choices: block, or report a failure that the caller will treat as a real outcome and act
