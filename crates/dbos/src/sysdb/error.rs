@@ -356,31 +356,15 @@ impl Error {
     /// [`SystemDatabase`](crate::sysdb::SystemDatabase) for which do. One that does not returns
     /// them all the same, and a workflow that passes one on ends with it.
     ///
-    /// Accepted:
-    ///
-    /// - **The typed refusals** — "already exists", "no such workflow", "nothing to fork from" —
-    ///   where asking again in the same state gets the same reply.
-    /// - **A [`Backend`](Error::Backend) failure of kind [`Other`](BackendErrorKind::Other)**: a
-    ///   constraint the write breaks, a statement or lock timeout, a missing grant, a schema behind
-    ///   the build, a value past one of the database's limits, a commit that may have landed.
-    /// - **A value this build cannot read**, [`Malformed`](Error::Malformed) or
-    ///   [`UnknownSerialization`](Error::UnknownSerialization).
-    ///
-    /// A step's record stands even where a later fix could change the answer: the workflow has
-    /// already acted on it, and a replay that answered differently would take a branch the original
-    /// run did not.
+    /// Accepted: a typed refusal, a [`Backend`](Error::Backend) failure of kind
+    /// [`Other`](BackendErrorKind::Other), and a value this build cannot read. The record stands
+    /// even where a later fix could change the answer, since the workflow has already acted on it;
     /// [`DBOS::fork`](crate::DBOS::fork) from an earlier step is how to run the call again.
     ///
-    /// Refused:
-    ///
-    /// - **A connection loss or a conflict.** Accidents of the moment: the work rolled back, and
-    ///   [`with_retry`](super::retry::with_retry) runs it again.
-    /// - **Signals about the calling execution** — cancelled, no longer the workflow's owner, or
-    ///   replaying code that has changed — which end the run rather than answer the call.
-    ///
-    /// A workflow that returns a failure this accepts ends with it as its outcome. One that returns
-    /// a connection loss, a conflict or a signal is left for recovery; one
-    /// that returns code that no longer matches its history ends `ERROR`. See
+    /// Refused: a connection loss or a conflict, which
+    /// [`with_retry`](super::retry::with_retry) runs again, and a signal about the calling
+    /// execution, which ends the run rather than answers the call. A workflow that returns one is
+    /// left for recovery, or ends `ERROR` if its code no longer matches its history. See
     /// `crate::Error::control`.
     ///
     /// Exhaustive, so a new variant has to be placed on one side or the other.

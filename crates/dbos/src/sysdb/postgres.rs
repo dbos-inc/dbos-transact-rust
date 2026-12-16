@@ -166,56 +166,28 @@ fn empty_to_none<S: AsRef<str>>(value: Option<S>) -> Option<S> {
 /// | `57P04` | database dropped | other |
 /// | anything else | the request reached the database and was rejected | other |
 ///
-/// `53` is grouped with connections: `53300 too_many_connections` is a failure to obtain a
-/// connection. So are class `28` and `3D000`: the server refused a new connection, for its password
-/// or its database, and the request never ran. Once a system database is in use, that is a password
-/// being rotated or a database being restored, and failing would end the workflows that met it. The
-/// cost is that a password that stays wrong is retried for as long as it does. Launch isn't, since
-/// it connects outside the retry.
+/// Why, where the code alone doesn't say:
 ///
-/// **Class `40` by exact code, every other class by prefix.** A prefix covers codes nobody has seen
-/// yet, which is right for a class whose every member means the same thing. Class `40` is not
-/// one: only `40001` and `40P01` say the database rolled the transaction back so a peer could
-/// commit, which is what makes a replay safe. `40002`, an integrity constraint violated at commit,
-/// is a rejection like any other; `40003`, statement completion unknown, is how CockroachDB reports
-/// an ambiguous result, where the transaction may have committed.
-///
-/// **`55P03`, lock not available, is `Other`.** A queue claim's `NOWAIT` expects to lose a lock to a
-/// peer, and reads the code itself; see `contention` in the dequeue. Anywhere else it is a
-/// `lock_timeout` someone set, and, like a `statement_timeout`, it ends the call it fires on.
-///
-/// **Two codes are carved out of the connection classes**, because asking again cannot help.
-/// `57014` is a statement cancelled while the connection stayed healthy, by `statement_timeout`
-/// or by someone cancelling the backend; a timeout fires again on every attempt, and a deliberate
-/// cancel is meant to stop the work, not delay it. `57P04` names a database that was dropped,
-/// which no wait brings back: a standby reports it when the primary drops the database. Only the
-/// call it interrupts fails with it; a later one meets `3D000` as it reconnects, and waits.
-///
-/// **CockroachDB's bare `query execution canceled` is the exception to `57014`.** A node that
-/// drains, as every rolling restart does, cuts off in-flight statements with it (or with `57P01`,
-/// depending on timing) and then closes the session; reconnecting reaches a live node. Its
-/// statement timeout says `query execution canceled due to statement timeout`, and Postgres's
-/// cancellations all start `canceling statement`, so the bare message is read as a connection
-/// failure and everything else under `57014` is not. The cost: a deliberate `CANCEL QUERY` on
-/// CockroachDB carries the same message and is retried.
-///
-/// **`08P01` is split by severity**, because two different failures share it. Postgres raises it
-/// at `ERROR` for a malformed request — a bind that supplies the wrong number of parameters, say
-/// — and leaves the session usable; the same request is malformed on every attempt, so it is
-/// `Other`. PgBouncer uses it as the code for the errors it raises itself, and sends the ones
-/// that close the client connection at `FATAL`: a pool wait that timed out, a server shutting
-/// down, a client limit reached. Those are what reconnecting is for, so a `FATAL` one is a
-/// connection error. The cost is that PgBouncer's lasting refusals, such as a failed login, are
-/// retried too.
-///
-/// `08007`, transaction resolution unknown, stays in its class. Nothing Postgres raises carries
-/// it, and it is no more ambiguous than a connection lost during a commit, which usually arrives
-/// with no SQLSTATE, or as `57P01` when the backend is terminated, and is retried like any other
-/// lost connection.
-///
-/// `XX`, the internal-error class, is the one prefix whose message is read as well as its code:
-/// CockroachDB reports a lost client connection as an internal error, so the code alone would
-/// call a transport failure `Other`. See [`is_transport_failure`].
+/// - **Class `28` and `3D000`** refuse a new connection, so the request never ran. With the system
+///   database in use, that is a password being rotated or a database being restored, and failing
+///   would end the workflows that met it. A password that stays wrong is retried for as long as it
+///   does, except at launch, which connects outside the retry.
+/// - **Class `40` goes by exact code.** Only `40001` and `40P01` say the transaction was rolled
+///   back, which is what makes a replay safe. `40002` broke a constraint, and after `40003` the
+///   transaction may have committed.
+/// - **`55P03`** is a `lock_timeout` someone set, which ends the call as a `statement_timeout`
+///   does. A queue claim, whose `NOWAIT` expects it, reads the code itself.
+/// - **`57014`** would time out again on every attempt, or was cancelled on purpose. The exception
+///   is the bare `query execution canceled` a CockroachDB node cuts statements off with as it
+///   shuts down, where reconnecting reaches a live node. A deliberate `CANCEL QUERY` there reads
+///   the same, and is retried.
+/// - **`57P04`** is a dropped database, which no wait brings back. Only the call it interrupts
+///   fails with it: a later one meets `3D000` as it reconnects, and waits.
+/// - **`08P01`** at `ERROR` is a malformed request, the same on every attempt. At `FATAL` it is
+///   PgBouncer closing the connection: a pool wait that timed out, a shutdown, a client limit.
+///   Its lasting refusals look the same, and are retried too.
+/// - **Class `XX`** is read by its message, since CockroachDB reports a lost client connection as
+///   an internal error. See [`is_transport_failure`].
 fn classify(error: &sqlx::Error, sqlstate: Option<&str>) -> BackendErrorKind {
     if let Some(code) = sqlstate {
         let database = error.as_database_error();
@@ -244,7 +216,8 @@ fn classify(error: &sqlx::Error, sqlstate: Option<&str>) -> BackendErrorKind {
 /// or cancelling the session, rather than by a statement timeout.
 const COCKROACH_SESSION_CANCELED: &str = "query execution canceled";
 
-/// [`classify`] for a failure the database answered, from its SQLSTATE, severity and message.
+/// [`classify`], which says why, for a failure the database answered: from its SQLSTATE, severity
+/// and message.
 ///
 /// `severity` is `None` only for an error sqlx did not decode from a server response.
 fn classify_sqlstate(
@@ -255,12 +228,9 @@ fn classify_sqlstate(
     if matches!(code, "40001" | "40P01") {
         return BackendErrorKind::Conflict;
     }
-    // Inside the connection classes, but nothing a reconnect cures; see [`classify`].
     if code == "57P04" {
         return BackendErrorKind::Other;
     }
-    // A cancelled statement, unless it is CockroachDB ending the session under it; see
-    // [`classify`].
     if code == "57014" {
         return match message {
             Some(message) if message.trim() == COCKROACH_SESSION_CANCELED => {
@@ -269,32 +239,17 @@ fn classify_sqlstate(
             _ => BackendErrorKind::Other,
         };
     }
-    // A session-ending `08P01` is a pooler closing the connection; any other is a malformed
-    // request. See [`classify`].
     if code == "08P01" {
         return match severity {
             Some(PgSeverity::Fatal | PgSeverity::Panic) => BackendErrorKind::Connection,
             _ => BackendErrorKind::Other,
         };
     }
-    // `idle_in_transaction_session_timeout`: the server ended a session that sat idle inside a
-    // transaction. The transaction rolled back with it, so asking again on a new connection is
-    // what a lost connection would ask for.
-    if code == "25P03" {
-        return BackendErrorKind::Connection;
-    }
-    // No database of that name, which a new connection is told; see [`classify`].
-    if code == "3D000" {
+    if matches!(code, "25P03" | "3D000") {
         return BackendErrorKind::Connection;
     }
     match &code[..2.min(code.len())] {
         "08" | "28" | "53" | "57" => BackendErrorKind::Connection,
-        // `XX` is the internal-error class, and CockroachDB's `XXUUU` is its catch-all: the
-        // code it attaches to a failure it has no better code for. That includes losing the
-        // connection to a client mid-read, which it reports as an internal error whose
-        // message is the transport failure verbatim. Reading the message is the only way to
-        // tell those apart, so the message is read alongside the code rather than letting a
-        // code outside the connection set end the decision.
         "XX" => match message {
             Some(message) if is_transport_failure(message) => BackendErrorKind::Connection,
             _ => BackendErrorKind::Other,
