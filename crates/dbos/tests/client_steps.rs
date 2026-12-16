@@ -1843,10 +1843,11 @@ async fn a_control_error_from_a_client_call_is_not_recorded() {
     .await;
 }
 
-/// **A client's await of a parked workflow is not recorded.** The await fails, and once the
-/// workflow is resumed and finishes, a rerun of the caller awaits again and gets its result.
+/// **An await of a parked workflow is recorded**, through a client's handle and the executor's own.
+/// The await fails, and a rerun of the caller fails the same way, though the parked workflow has
+/// been resumed and has finished since.
 #[tokio::test]
-async fn a_clients_await_of_a_parked_workflow_is_not_recorded() {
+async fn an_await_of_a_parked_workflow_is_recorded() {
     bounded(async {
         let db = test_database().await;
         let app = "client-steps-parked";
@@ -1856,13 +1857,15 @@ async fn a_clients_await_of_a_parked_workflow_is_not_recorded() {
         let caller = dbos
             .register_workflow("cs-awaits-parked", {
                 let client = client.clone();
-                move |awaited: String| {
+                move |(awaited, through_client): (String, bool)| {
                     let client = client.clone();
                     async move {
-                        client
-                            .retrieve_workflow::<String, EngineOnly>(&awaited)
-                            .result()
-                            .await
+                        let handle = if through_client {
+                            client.retrieve_workflow::<String, EngineOnly>(&awaited)
+                        } else {
+                            dbos::retrieve_workflow::<String, EngineOnly>(&awaited)?
+                        };
+                        handle.result().await
                     }
                 }
             })
@@ -1876,54 +1879,59 @@ async fn a_clients_await_of_a_parked_workflow_is_not_recorded() {
         .await
         .unwrap();
 
-        let awaited = "cs-parked";
-        target
-            .start_with(
-                (),
-                StartOptions {
-                    workflow_id: Some(awaited),
-                    queue: Some(QueueRequest::new(UNPOLLED)),
-                    ..StartOptions::default()
-                },
+        for (through_client, step) in [(true, "DBOSClient.getResult"), (false, "DBOS.getResult")] {
+            let awaited = format!("cs-parked-{through_client}");
+            target
+                .start_with(
+                    (),
+                    StartOptions {
+                        workflow_id: Some(&awaited),
+                        queue: Some(QueueRequest::new(UNPOLLED)),
+                        ..StartOptions::default()
+                    },
+                )
+                .await
+                .unwrap();
+            sqlx::query(
+                r#"UPDATE "dbos"."workflow_status" SET status = 'MAX_RECOVERY_ATTEMPTS_EXCEEDED'
+                   WHERE workflow_uuid = $1"#,
             )
+            .bind(&awaited)
+            .execute(&db.pool().await)
             .await
             .unwrap();
-        sqlx::query(
-            r#"UPDATE "dbos"."workflow_status" SET status = 'MAX_RECOVERY_ATTEMPTS_EXCEEDED'
-               WHERE workflow_uuid = $1"#,
-        )
-        .bind(awaited)
-        .execute(&db.pool().await)
-        .await
-        .unwrap();
 
-        let parent = "cs-awaits-parked-1";
-        let first = caller.run_with(awaited.to_owned(), run(parent)).await;
-        assert!(
-            matches!(first, Err(Error::MaxRecoveryAttemptsExceeded { .. })),
-            "the await did not report the parked workflow: {first:?}"
-        );
-        assert!(
-            steps_of(&db, parent).await.is_empty(),
-            "the await recorded the parked workflow"
-        );
+            let parent = format!("cs-awaits-parked-{through_client}");
+            let parked = |failed: &dbos::Result<String>| {
+                matches!(
+                    failed,
+                    Err(Error::MaxRecoveryAttemptsExceeded { workflow_id, .. })
+                        if *workflow_id == awaited
+                )
+            };
+            let first = caller
+                .run_with((awaited.clone(), through_client), run(&parent))
+                .await;
+            assert!(parked(&first), "{step}: {first:?}");
 
-        let resumed = dbos
-            .resume_with::<String, EngineOnly>(
-                awaited,
-                ResumeOptions {
-                    queue_name: Some("cs-resumed"),
-                    ..ResumeOptions::default()
-                },
-            )
-            .await
-            .unwrap();
-        assert_eq!(resumed.result().await.unwrap(), "done");
-        let again: String = replay(&dbos, parent, 0).await.unwrap();
-        assert_eq!(again, "done");
-        let steps = steps_of(&db, parent).await;
-        assert_eq!(names(&steps), [(0, "DBOSClient.getResult")]);
-        assert!(steps[0].error.is_none(), "the await recorded an error");
+            let resumed = dbos
+                .resume_with::<String, EngineOnly>(
+                    &awaited,
+                    ResumeOptions {
+                        queue_name: Some("cs-resumed"),
+                        ..ResumeOptions::default()
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(resumed.result().await.unwrap(), "done");
+            // From past the await, so it replays from its record.
+            let again = replay::<String>(&dbos, &parent, 1).await;
+            assert!(parked(&again), "{step}: {again:?}");
+            let steps = steps_of(&db, &parent).await;
+            assert_eq!(names(&steps), [(0, step)]);
+            assert!(steps[0].error.is_some(), "{step}: no error recorded");
+        }
 
         client.close().await;
         dbos.shutdown().await;

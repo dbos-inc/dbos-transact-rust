@@ -425,6 +425,10 @@ pub enum Error<E = EngineOnly> {
     },
 
     /// The workflow was recovered too many times and is parked.
+    ///
+    /// A workflow awaiting a parked one gets this too. Like any other outcome of the awaited
+    /// workflow it is recorded, so a replay is told the same even if the parked workflow has been
+    /// resumed since.
     #[error(
         "the workflow {workflow_id} was parked on attempt {recovery_attempts}, past its recovery limit"
     )]
