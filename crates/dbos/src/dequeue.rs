@@ -35,7 +35,7 @@ use crate::sysdb::types::{
     AppScope, DatabaseTime, Dequeued, QueueRecord, Timestamp, WorkflowFilter, WorkflowState,
     WorkflowStatus,
 };
-use crate::workflow::{MAX_RECOVERY_ATTEMPTS, Role, spawn_execution, spawn_tracked};
+use crate::workflow::{Role, spawn_execution, spawn_tracked};
 
 /// How often the supervisor rebuilds the queue set.
 ///
@@ -743,7 +743,7 @@ async fn dispatch(
         return Ok(());
     };
     let workflow_id = row.workflow_id;
-    if !executor.workflows().contains_key(&key) {
+    let Some(registered) = executor.workflows().get(&key) else {
         // Logged and skipped, never fatal: the code that knew this workflow was removed or
         // renamed, and the row waits for a launch that recognises it.
         //
@@ -751,18 +751,17 @@ async fn dispatch(
         // `start_queued_workflows` does `recovery_attempts + 1` — and the cap below is the only
         // place that reads that count and parks the row, so a row no launch recognises cycles:
         // claimed, counted, skipped, re-enqueued by recovery, and claimed again, never parked.
-        // The cap is `MAX_RECOVERY_ATTEMPTS`, a constant, so it could be checked first; it is
-        // not, because whether such a row should be parked is an open question shared with the
-        // other SDKs on the same database, and parking it here alone would decide it for them.
+        // The cap is the registration's, so there is none here to hold the row to.
         tracing::warn!(
             workflow_id,
             workflow = %key,
             "no workflow is registered under the row's name; it stays where it is"
         );
         return Ok(());
-    }
+    };
+    let max_recovery_attempts = registered.max_recovery_attempts;
 
-    match admission(&row.status, row.recovery_attempts) {
+    match admission(&row.status, row.recovery_attempts, max_recovery_attempts) {
         Admission::Run => {}
         Admission::NotPending => {
             tracing::warn!(
@@ -781,7 +780,7 @@ async fn dispatch(
                 Ok(parked) if !parked.is_empty() => tracing::warn!(
                     workflow_id,
                     attempts = row.recovery_attempts,
-                    limit = MAX_RECOVERY_ATTEMPTS,
+                    limit = max_recovery_attempts,
                     "the workflow exceeded its recovery attempts and is parked"
                 ),
                 Ok(_) => {}
@@ -889,15 +888,23 @@ enum Admission {
     /// attempt; a workflow that keeps being recovered without finishing is crashing its
     /// executors, and running it again would crash another. The park's guard on the count leaves
     /// a row alone that a resume reset meanwhile. A row another claim has taken since is parked
-    /// too, and rightly: that claim counted one more attempt, so its own dispatch would park it.
+    /// too: that claim counted one more attempt, so its own dispatch would park it as well, unless
+    /// its executor registered the workflow with a higher limit.
     Park,
 }
 
 /// The status first, so a row that is no longer `PENDING` is left as it is whatever its count.
-fn admission(status: &WorkflowState, recovery_attempts: i64) -> Admission {
+///
+/// `recovery_attempts` counts the first attempt too, and `max_recovery_attempts` only the recoveries
+/// after it, so the limit allows one more than it says.
+fn admission(
+    status: &WorkflowState,
+    recovery_attempts: i64,
+    max_recovery_attempts: Option<u32>,
+) -> Admission {
     if *status != WorkflowState::Pending {
         Admission::NotPending
-    } else if recovery_attempts > MAX_RECOVERY_ATTEMPTS + 1 {
+    } else if max_recovery_attempts.is_some_and(|max| recovery_attempts > i64::from(max) + 1) {
         Admission::Park
     } else {
         Admission::Run
@@ -1400,27 +1407,41 @@ mod tests {
     }
 
     /// A row that moved on since the claim is not started, and is not parked either, however many
-    /// attempts it carries; a `PENDING` one runs up to the limit and is parked past it.
+    /// attempts it carries; a `PENDING` one runs up to its workflow's limit and is parked past it,
+    /// and with no limit always runs.
     #[test]
     fn a_claimed_row_runs_only_while_pending_and_within_its_attempts() {
-        let limit = MAX_RECOVERY_ATTEMPTS + 1;
         for status in [
             WorkflowState::Cancelled,
             WorkflowState::Enqueued,
             WorkflowState::Success,
         ] {
-            assert_eq!(admission(&status, 1), Admission::NotPending, "{status}");
-            assert_eq!(
-                admission(&status, limit + 1),
-                Admission::NotPending,
-                "{status}"
-            );
+            for (attempts, max) in [(1, Some(2)), (4, Some(2)), (4, None)] {
+                assert_eq!(
+                    admission(&status, attempts, max),
+                    Admission::NotPending,
+                    "{status}"
+                );
+            }
         }
-        assert_eq!(admission(&WorkflowState::Pending, 1), Admission::Run);
-        assert_eq!(admission(&WorkflowState::Pending, limit), Admission::Run);
+        for max in [0, 2, 100, u32::MAX] {
+            // The first run, and then every recovery the limit allows.
+            let last = i64::from(max) + 1;
+            for (attempts, expected) in [
+                (1, Admission::Run),
+                (last, Admission::Run),
+                (last + 1, Admission::Park),
+            ] {
+                assert_eq!(
+                    admission(&WorkflowState::Pending, attempts, Some(max)),
+                    expected,
+                    "attempt {attempts} of a workflow recovered at most {max} times"
+                );
+            }
+        }
         assert_eq!(
-            admission(&WorkflowState::Pending, limit + 1),
-            Admission::Park
+            admission(&WorkflowState::Pending, i64::MAX, None),
+            Admission::Run
         );
     }
 
