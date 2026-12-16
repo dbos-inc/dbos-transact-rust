@@ -12,7 +12,7 @@ use dbos::{
 };
 
 use dbos_test_support::{
-    Backend, TestDatabase, owner_token, raw_database, skewed_database, test_database,
+    Backend, GetWorkflow, TestDatabase, owner_token, raw_database, skewed_database, test_database,
 };
 
 /// The version every instance in this file launches with: DBOS computes none, so a launch without

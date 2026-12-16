@@ -14,7 +14,7 @@ use dbos::sysdb::postgres::{PostgresSystemDatabase, Settings};
 use dbos::sysdb::types::WorkflowState;
 use dbos::{Client, ClientConfig, Config, DBOS, EngineOnly, Error, StartOptions, WorkflowHandle};
 
-use dbos_test_support::{TestDatabase, test_database};
+use dbos_test_support::{GetWorkflow, TestDatabase, test_database};
 
 /// Counts workflows that have reached their gate.
 ///

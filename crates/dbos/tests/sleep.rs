@@ -10,7 +10,7 @@ use dbos::sysdb::SystemDatabase;
 use dbos::sysdb::postgres::{PostgresSystemDatabase, Settings};
 use dbos::{Config, DBOS};
 
-use dbos_test_support::{TestDatabase, test_database};
+use dbos_test_support::{GetWorkflow, TestDatabase, test_database};
 
 /// The version every instance in this file launches with: DBOS computes none, so a launch without
 /// one fails — and sharing it is what lets a relaunch recover what the previous launch left.

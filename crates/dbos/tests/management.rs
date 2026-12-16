@@ -17,7 +17,7 @@ use dbos::{
     ListWorkflowStepsOptions, QueueRequest, ResumeOptions, StartOptions,
 };
 
-use dbos_test_support::{TestDatabase, test_database};
+use dbos_test_support::{GetWorkflow, TestDatabase, test_database};
 
 /// The version an instance in this file launches with: DBOS computes none, so a launch without
 /// one fails.

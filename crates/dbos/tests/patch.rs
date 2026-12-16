@@ -17,7 +17,7 @@ use dbos::sysdb::postgres::{PostgresSystemDatabase, Settings};
 use dbos::sysdb::types::{Outcome, WorkflowState};
 use dbos::sysdb::{Error as SysdbError, SystemDatabase};
 use dbos::{Config, DBOS, EngineOnly, Error, RunOptions, StartOptions, WorkflowRef};
-use dbos_test_support::{TestDatabase, owner_token, test_database};
+use dbos_test_support::{GetWorkflow, TestDatabase, owner_token, test_database};
 use tokio::sync::Notify;
 
 /// Nothing legitimate takes this long, so a hang fails fast instead of holding CI.
