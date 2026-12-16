@@ -909,7 +909,8 @@ impl PostgresSystemDatabase {
     }
 }
 
-/// Whether a queue claim failed because a peer won: a conflict, or a `NOWAIT` lock a peer holds.
+/// Whether a queue claim failed because a peer won: a conflict, a deadlock included, or a `NOWAIT`
+/// lock a peer holds. Either way it rolled back.
 fn lost_to_a_peer(error: &Error) -> bool {
     matches!(
         error,
@@ -8793,7 +8794,14 @@ impl SystemDatabase for PostgresSystemDatabase {
                 // the whole time. So a batch that a peer won, or that failed having claimed nothing,
                 // stops the sweep here and returns them; the next poll retries the rest.
                 Err(error) if !started.is_empty() => {
-                    if lost_to_a_peer(&error) {
+                    // By exact code, as the poll loop tells them apart: nothing here expects a
+                    // deadlock, so one is worth a warning.
+                    let raced = matches!(
+                        &error,
+                        Error::Backend(failed)
+                            if matches!(failed.sqlstate.as_deref(), Some("40001" | "55P03"))
+                    );
+                    if raced {
                         tracing::debug!(
                             queue = %queue.name, claimed = started.len(), error = %error,
                             "a peer won a batch of the partitioned sweep; keeping what it claimed"
@@ -12360,7 +12368,7 @@ mod tests {
             },
         );
 
-        for (code, warnings) in [("55P03", 0), ("42501", 1)] {
+        for (code, warnings) in [("55P03", 0), ("40001", 0), ("40P01", 1), ("42501", 1)] {
             // Unique, because hooks are process-wide and tests run side by side.
             let name = format!("sweep-{code}-{}", uuid::Uuid::new_v4());
             sys.upsert_queue(

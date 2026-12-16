@@ -1611,9 +1611,10 @@ pub trait SystemDatabase: Send + Sync {
     /// CockroachDB grants every advisory lock, so there a batch takes none and relies on the
     /// `SERIALIZABLE` it runs at.
     ///
-    /// **A batch that fails after earlier ones committed ends the sweep, which returns what they
-    /// claimed**, so it is dispatched; the next poll retries the rest. A failure before anything
-    /// committed is returned.
+    /// **A batch that fails having claimed nothing ends the sweep, which returns what earlier ones
+    /// claimed**, so it is dispatched; the next poll retries the rest. One that committed and lost
+    /// its answer did claim: its rows are found and the sweep goes on. A failure before anything was
+    /// claimed is returned.
     ///
     /// `partition_worker_concurrency` is deliberately not among them: it is at least 1, and a
     /// partition already capped at one workflow across the whole fleet cannot exceed one in any
