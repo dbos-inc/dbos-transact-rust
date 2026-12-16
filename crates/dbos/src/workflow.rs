@@ -2435,9 +2435,9 @@ async fn execute(
     .map_err(|error| {
         tracing::warn!(
             error = %error,
-            "could not record the workflow's outcome: the row stays PENDING"
+            "saving the workflow's outcome failed: unless it landed, the row stays PENDING"
         );
-        // Not this workflow's outcome, since none was written. A caller awaiting it in this
+        // Not this workflow's outcome, which may not have been written. A caller awaiting it in this
         // process gets the failure, and a parent records it as its await's answer.
         Failure::Unsaved(Error::from_sysdb(error))
     })?;
