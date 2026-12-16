@@ -18,7 +18,7 @@ use dbos::{
     QualifiedWorkflowName, QueueConflict, QueueOptions, QueueRequest, RunOptions,
     SerializationFormat, StartOptions, Timeout, WorkflowHandle,
 };
-use dbos_test_support::{Backend, TestDatabase, test_database};
+use dbos_test_support::{Backend, GetWorkflow, TestDatabase, test_database};
 use tokio::sync::Notify;
 
 /// How long a test waits for a workflow it expects to run.

@@ -21,7 +21,7 @@ use dbos::{
     Config, DBOS, EngineOnly, Error, QueueConflict, QueueOptions, QueueRequest, StartOptions,
 };
 
-use dbos_test_support::{TestDatabase, raw_database, test_database};
+use dbos_test_support::{GetWorkflow, TestDatabase, raw_database, test_database};
 
 /// Everything here waits on real databases and background tasks; nothing legitimate takes this
 /// long, so a hang fails fast instead of holding CI.

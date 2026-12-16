@@ -13,7 +13,7 @@ use dbos::sysdb::types::{
     NewWorkflow, Outcome, StepTiming, Timestamp, WorkflowIdReusePolicy, WorkflowState,
 };
 use dbos::sysdb::{BackendError, BackendErrorKind, Error, PORTABLE_JSON, SystemDatabase};
-use dbos_test_support::{TestDatabase, owner_token, test_database};
+use dbos_test_support::{GetWorkflow, TestDatabase, owner_token, test_database};
 
 fn workflow(id: &str) -> NewWorkflow<'_> {
     NewWorkflow {

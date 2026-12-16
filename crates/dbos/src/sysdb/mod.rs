@@ -210,9 +210,6 @@ pub trait SystemDatabase: Send + Sync {
     /// wait for a deadline the database set is measured from.
     async fn database_time(&self) -> Result<DatabaseTime, Error>;
 
-    /// Reads one workflow, or `None` if there is no such id.
-    async fn get_workflow(&self, workflow_id: &str) -> Result<Option<WorkflowStatus>, Error>;
-
     /// Reads one workflow without its payloads, or `None` if there is no such id: the status's
     /// `input`, `output` and `error` are `None` whatever the row holds.
     ///
@@ -1046,12 +1043,22 @@ pub trait SystemDatabase: Send + Sync {
         false
     }
 
+    /// Reads one workflow, payloads included, or `None` if there is no such id. For this crate's
+    /// unit tests; the integration tests have the same method from `dbos_test_support`.
+    #[cfg(test)]
+    async fn get_workflow(&self, workflow_id: &str) -> Result<Option<WorkflowStatus>, Error> {
+        let filter = WorkflowFilter {
+            workflow_ids: vec![workflow_id],
+            ..WorkflowFilter::default()
+        };
+        Ok(self.list_workflows(&filter, None).await?.pop())
+    }
+
     /// Reads a recorded step, or `None` if it has not run.
     ///
-    /// `check` rather than `get`, because this is a replay gate and not a lookup: unlike
-    /// [`get_workflow`](Self::get_workflow), it can reject the caller outright. A `get_` that
-    /// raises [`Error::WorkflowCancelled`] would be a surprise in exactly the place a caller can
-    /// least afford one.
+    /// `check` rather than `get`, because this is a replay gate and not a lookup: it can reject the
+    /// caller outright. A `get_` that raises [`Error::WorkflowCancelled`] would be a surprise in
+    /// exactly the place a caller can least afford one.
     ///
     /// This is the whole of durable execution in one call: on replay, a step that returns
     /// `Some` is skipped and its recorded result used instead of running it again.
@@ -1427,7 +1434,7 @@ pub trait SystemDatabase: Send + Sync {
     /// `None` rather than an error: an empty registry is what a database looks like before any
     /// application has launched. A caller that asks only where a version must already exist can
     /// raise its own error; that is a caller's invariant, not this layer's, and it matches
-    /// [`get_workflow`](Self::get_workflow) returning `None`.
+    /// [`get_workflow_status`](Self::get_workflow_status) returning `None`.
     ///
     /// `application_name` names whose latest to read; `None` means this handle's own. Naming a
     /// peer is what a schedule fire needs: a schedule carries its owner, and its runs are enqueued

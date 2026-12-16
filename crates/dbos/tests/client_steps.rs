@@ -13,7 +13,7 @@ use dbos::{
     SendOptions, Serializer, StartOptions, WorkflowDelay, WorkflowHandle, WorkflowIdReusePolicy,
     WorkflowRef,
 };
-use dbos_test_support::{Backend, TestDatabase, raw_database, test_database};
+use dbos_test_support::{Backend, GetWorkflow, TestDatabase, raw_database, test_database};
 
 const APP_VERSION: &str = "1.0.0";
 /// A queue no executor polls, so what is enqueued on it stays where it is.

@@ -5032,28 +5032,6 @@ impl SystemDatabase for PostgresSystemDatabase {
         .await
     }
 
-    async fn get_workflow(&self, workflow_id: &str) -> Result<Option<WorkflowStatus>, Error> {
-        refuse_nul("workflow_id", workflow_id)?;
-        let workflow_table = &self.tables.workflow_status;
-        let select = format!(
-            "SELECT {WORKFLOW_COLUMNS}, {} FROM {workflow_table} WHERE workflow_uuid = $1",
-            workflow_payloads(&self.tables, true, true)
-        );
-        // Shared references only, so each attempt's future borrows the method rather than the
-        // closure. See `with_retry`.
-        let (select, pool) = (select.as_str(), &self.pool);
-
-        with_retry(&self.retry_plan, "get_workflow", move || async move {
-            let row = sqlx::query(AssertSqlSafe(select))
-                .bind(workflow_id)
-                .fetch_optional(pool)
-                .await?;
-
-            row.as_ref().map(workflow_from_row).transpose()
-        })
-        .await
-    }
-
     async fn get_workflow_status(
         &self,
         workflow_id: &str,
@@ -5396,8 +5374,8 @@ impl SystemDatabase for PostgresSystemDatabase {
         let workflow_table = &self.tables.workflow_status;
         let (workflow_table, pool) = (workflow_table.as_str(), &self.pool);
         // Four columns and the attempt count, not the whole row: this runs once per interval for
-        // as long as the caller waits, where `get_workflow` reads thirty-odd columns to answer a
-        // question about one. The outcome is read the way `get_workflow` reads it — see
+        // as long as the caller waits, where `get_workflow_status` reads thirty-odd columns to
+        // answer a question about one. The outcome is read the way `list_workflows` reads it — see
         // `workflow_payloads`.
         let select = format!(
             "SELECT status, {}, {}, serialization, recovery_attempts \

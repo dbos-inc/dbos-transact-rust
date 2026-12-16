@@ -17,7 +17,7 @@ use dbos::sysdb::{
 };
 
 use dbos_test_support as support;
-use dbos_test_support::{Backend, owner_token, test_database};
+use dbos_test_support::{Backend, GetWorkflow, owner_token, test_database};
 
 fn workflow(id: &str) -> NewWorkflow<'_> {
     NewWorkflow {

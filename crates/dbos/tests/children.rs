@@ -12,7 +12,7 @@ use dbos::{
     RunOptions, StartOptions, Timeout, WorkflowIdReusePolicy,
 };
 
-use dbos_test_support::{Backend, TestDatabase, owner_token, test_database};
+use dbos_test_support::{Backend, GetWorkflow, TestDatabase, owner_token, test_database};
 
 /// The version each instance in this file launches with, derived from its application name.
 ///
