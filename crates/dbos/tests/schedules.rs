@@ -22,7 +22,7 @@ use dbos::{
     ScheduleChange, ScheduleSpec, ScheduledWorkflowInput, WorkflowRef,
 };
 
-use dbos_test_support::{TestDatabase, test_database};
+use dbos_test_support::{GetWorkflow, TestDatabase, test_database};
 
 /// Every second: the firing tests' expression.
 const EVERY_SECOND: &str = "* * * * * *";

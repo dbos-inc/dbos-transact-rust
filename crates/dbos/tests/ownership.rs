@@ -11,7 +11,7 @@ use dbos::sysdb::types::WorkflowState;
 use dbos::sysdb::{INTERNAL_QUEUE, SystemDatabase};
 use dbos::{Config, DBOS, Error, StartOptions};
 
-use dbos_test_support::{TestDatabase, test_database};
+use dbos_test_support::{GetWorkflow, TestDatabase, test_database};
 
 const APP_VERSION: &str = "1.0.0";
 

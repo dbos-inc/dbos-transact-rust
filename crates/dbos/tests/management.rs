@@ -17,7 +17,7 @@ use dbos::{
     ListWorkflowStepsOptions, QueueRequest, ResumeOptions, StartOptions,
 };
 
-use dbos_test_support::{TestDatabase, test_database};
+use dbos_test_support::{Backend, GetWorkflow, TestDatabase, test_database};
 
 /// The version an instance in this file launches with: DBOS computes none, so a launch without
 /// one fails.
@@ -1526,6 +1526,159 @@ async fn deleting_a_workflow_removes_its_row_and_its_steps() {
     );
 
     dbos.shutdown().await;
+}
+
+/// **Deleting a tree takes a child its parent starts during the delete.**
+///
+/// The child start holds the parent's row from its owner check to its commit, and a hook at that
+/// point starts the delete and returns only once the delete is waiting on that row. So the child
+/// commits after the delete has begun, and before it has deleted the parent. Collecting the tree
+/// first would miss the child; deleting a level before reading its children finds it.
+///
+/// PostgreSQL only: the staging finds the waiting delete through `pg_stat_activity`, which
+/// CockroachDB doesn't report lock waits in.
+#[tokio::test]
+async fn deleting_a_tree_takes_a_child_started_during_the_delete() {
+    let db = test_database().await;
+    if matches!(db.backend(), Backend::Cockroach) {
+        eprintln!("skipped on CockroachDB: it doesn't report lock waits in pg_stat_activity");
+        return;
+    }
+    let dbos = DBOS::new(config("delete-racing-child-app", &db));
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let child = dbos
+        .register_workflow("racing-child", {
+            let gate = Arc::clone(&gate);
+            move |()| {
+                let gate = Arc::clone(&gate);
+                async move {
+                    gate.notified().await;
+                    Ok::<u32, Error>(1)
+                }
+            }
+        })
+        .unwrap();
+    let parent = dbos
+        .register_workflow("racing-parent", {
+            let gate = Arc::clone(&gate);
+            move |()| {
+                let child = child.clone();
+                let gate = Arc::clone(&gate);
+                async move {
+                    child.start(()).await?;
+                    gate.notified().await;
+                    Ok::<u32, Error>(0)
+                }
+            }
+        })
+        .unwrap();
+    dbos.launch().await.expect("launch failed");
+
+    // Hooks are keyed by id across the whole binary, so this tree's ids are not shared.
+    let id = format!("racing-root-{}", uuid::Uuid::new_v4());
+    // `{parent}-{step_id}`, and the launch is the parent's step zero.
+    let child_id = format!("{id}-0");
+    let pool = db.pool().await;
+    let deleting = Arc::new(Mutex::new(None));
+    let hook = dbos::__test_hooks::on(dbos::__test_hooks::points::INIT_WORKFLOW, &child_id, {
+        let (dbos, id, pool, deleting) = (
+            dbos.clone(),
+            id.clone(),
+            pool.clone(),
+            Arc::clone(&deleting),
+        );
+        move || {
+            let (dbos, id, pool, deleting) = (
+                dbos.clone(),
+                id.clone(),
+                pool.clone(),
+                Arc::clone(&deleting),
+            );
+            async move {
+                // Once: a retried start reaches the point again, and the delete is running by then.
+                if deleting.lock().unwrap().is_some() {
+                    return Ok(());
+                }
+                let delete = tokio::spawn(async move {
+                    dbos.delete_all(&[id.as_str()], Children::Include).await
+                });
+                *deleting.lock().unwrap() = Some(delete);
+                until_a_delete_waits_on_a_lock(&pool).await;
+                Ok(())
+            }
+        }
+    });
+
+    let _running = parent
+        .start_with(
+            (),
+            StartOptions {
+                workflow_id: Some(&id),
+                ..StartOptions::default()
+            },
+        )
+        .await
+        .expect("start failed");
+    let deleted = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let delete = deleting.lock().unwrap().take();
+            if let Some(delete) = delete {
+                break delete.await;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the delete never started or never finished")
+    .expect("the delete panicked")
+    .expect("delete failed");
+    assert_eq!(hook.fired(), 1, "the child start never reached the hook");
+    assert_eq!(deleted, 2, "the parent and the child should both have gone");
+
+    let reader = reader(&db).await;
+    for workflow_id in [id.as_str(), child_id.as_str()] {
+        assert!(
+            reader
+                .get_workflow(workflow_id)
+                .await
+                .expect("read failed")
+                .is_none(),
+            "{workflow_id} survived the delete of its tree",
+        );
+    }
+    // The start recorded itself at the parent's step zero in the transaction the delete waited
+    // on, so that step has to go too.
+    assert!(
+        reader
+            .list_workflow_steps(&id, false, None, None, None)
+            .await
+            .expect("listing failed")
+            .is_empty(),
+        "the parent's steps outlived it"
+    );
+
+    dbos.shutdown().await;
+}
+
+/// Returns once a `DELETE` in this test's database is waiting on a lock.
+///
+/// Filtered to the current database because tests share a server.
+async fn until_a_delete_waits_on_a_lock(pool: &sqlx::PgPool) {
+    for _ in 0..200 {
+        let waiting: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_stat_activity \
+             WHERE datname = current_database() AND wait_event_type = 'Lock' \
+               AND query LIKE 'DELETE FROM%'",
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        if waiting > 0 {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("the delete never waited on the child start's lock");
 }
 
 /// A step listing is in execution order, and names each step.

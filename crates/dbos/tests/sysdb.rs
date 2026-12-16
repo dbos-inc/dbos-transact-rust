@@ -17,7 +17,7 @@ use dbos::sysdb::{
 };
 
 use dbos_test_support as support;
-use dbos_test_support::{Backend, owner_token, test_database};
+use dbos_test_support::{Backend, GetWorkflow, owner_token, test_database};
 
 fn workflow(id: &str) -> NewWorkflow<'_> {
     NewWorkflow {
@@ -11046,7 +11046,6 @@ async fn awaiting_a_running_producer_times_out_at_the_deadline() {
     .await
     .unwrap();
 
-    let started = std::time::Instant::now();
     let wait = std::time::Duration::from_millis(300);
     let deadline = Timestamp::now().checked_add(wait).unwrap();
     let awaited = sys
@@ -11061,7 +11060,9 @@ async fn awaiting_a_running_producer_times_out_at_the_deadline() {
         .await
         .unwrap();
     assert_eq!(awaited, AwaitedStream::TimedOut);
-    assert!(started.elapsed() >= wait, "timed out early");
+    // On the clock the deadline was set on. It counts whole milliseconds, so an `Instant` started
+    // beside it can measure slightly less than the wait.
+    assert!(Timestamp::now() >= deadline, "timed out early");
 }
 
 /// A value written while a reader waits wakes it, well inside its polling interval.
@@ -18736,7 +18737,6 @@ async fn awaiting_a_suspended_producer_times_out_at_the_deadline() {
     let (sys, db) = sysdb().await;
     start_and_set_status(&sys, &db, "wf-suspended", "SUSPENDED", i64::MAX).await;
 
-    let started = std::time::Instant::now();
     let wait = std::time::Duration::from_millis(300);
     let deadline = Timestamp::now().checked_add(wait).unwrap();
     let awaited = sys
@@ -18751,7 +18751,9 @@ async fn awaiting_a_suspended_producer_times_out_at_the_deadline() {
         .await
         .unwrap();
     assert_eq!(awaited, AwaitedStream::TimedOut);
-    assert!(started.elapsed() >= wait, "timed out early");
+    // On the clock the deadline was set on. It counts whole milliseconds, so an `Instant` started
+    // beside it can measure slightly less than the wait.
+    assert!(Timestamp::now() >= deadline, "timed out early");
 }
 
 /// **A suspended workflow times out at its deadline**, and the sweep clears its `suspend_key`.
