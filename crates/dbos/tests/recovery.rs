@@ -19,6 +19,7 @@ use dbos::sysdb::types::{WorkflowState, WorkflowStatus};
 use dbos::sysdb::{INTERNAL_QUEUE, SystemDatabase};
 use dbos::{
     Config, DBOS, EngineOnly, Error, QueueConflict, QueueOptions, QueueRequest, StartOptions,
+    WorkflowOptions,
 };
 
 use dbos_test_support::{GetWorkflow, TestDatabase, raw_database, test_database};
@@ -903,6 +904,184 @@ async fn mark_pending(db: &TestDatabase, workflow_id: &str, executor_id: &str) {
     .await
     .expect("update failed");
     assert_eq!(updated.rows_affected(), 1, "no workflow {workflow_id}");
+}
+
+/// **A workflow is recovered as often as its registration allows, and then parked without running.**
+/// One registered with no limit is never parked, and one that says nothing keeps the default.
+#[dbos_test_support::test]
+async fn a_workflow_is_recovered_as_often_as_its_registration_allows() {
+    let db = test_database().await;
+    let reader = reader(&db).await;
+    let dbos = DBOS::new(config("recovery-limit-app", &db));
+    let default = WorkflowOptions::default();
+    let limited = |max_recovery_attempts| WorkflowOptions {
+        max_recovery_attempts,
+        ..WorkflowOptions::default()
+    };
+
+    let mut workflows = Vec::new();
+    // Each with the recoveries to make, how many of them run it, and the count it starts from.
+    for (name, options, recoveries, allowed, already) in [
+        ("twice", limited(Some(2)), 3, 2, 0),
+        ("never", limited(Some(0)), 1, 0, 0),
+        ("unlimited", limited(None), 3, 3, 1_000),
+        ("default", default, 3, 3, 0),
+        ("default-spent", default, 1, 0, 100),
+    ] {
+        let runs = Arc::new(AtomicU32::new(0));
+        let workflow = dbos
+            .register_workflow_with(name, options, {
+                let runs = Arc::clone(&runs);
+                move |()| {
+                    let runs = Arc::clone(&runs);
+                    async move {
+                        runs.fetch_add(1, Ordering::SeqCst);
+                        Ok::<_, Error>(())
+                    }
+                }
+            })
+            .unwrap();
+        workflows.push((name, workflow, runs, recoveries, allowed, already));
+    }
+    dbos.launch().await.expect("launch failed");
+
+    for (name, workflow, runs, recoveries, allowed, already) in &workflows {
+        let handle = workflow
+            .start_with(
+                (),
+                StartOptions {
+                    workflow_id: Some(name),
+                    ..StartOptions::default()
+                },
+            )
+            .await
+            .expect("start failed");
+        handle.result().await.expect("the workflow failed");
+        sqlx::query(
+            "UPDATE dbos.workflow_status SET recovery_attempts = recovery_attempts + $2 \
+             WHERE workflow_uuid = $1",
+        )
+        .bind(name)
+        .bind(i64::from(*already))
+        .execute(&mut db.admin_connection().await)
+        .await
+        .expect("update failed");
+
+        for recovery in 1..=*recoveries {
+            mark_pending(&db, name, "dead-executor").await;
+            let recovered = dbos
+                .recover_workflows(&["dead-executor"])
+                .await
+                .expect("recovery failed");
+            assert_eq!(recovered, [*name]);
+            let expected = if recovery <= *allowed {
+                WorkflowState::Success
+            } else {
+                WorkflowState::MaxRecoveryAttemptsExceeded
+            };
+            await_status(&reader, name, expected).await;
+            assert_eq!(
+                runs.load(Ordering::SeqCst),
+                1 + recovery.min(*allowed),
+                "{name} after recovery {recovery}"
+            );
+        }
+    }
+
+    // Awaiting a parked workflow says which attempt it was parked on.
+    let parked = dbos
+        .retrieve_workflow::<(), EngineOnly>("twice")
+        .expect("retrieve failed")
+        .result()
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            &parked,
+            Error::MaxRecoveryAttemptsExceeded { workflow_id, recovery_attempts: 4 }
+                if workflow_id == "twice"
+        ),
+        "{parked:?}"
+    );
+    assert_eq!(
+        parked.to_string(),
+        "the workflow twice was parked on attempt 4, past its recovery limit"
+    );
+
+    // Resuming a parked workflow clears its count, so it has its recoveries again.
+    dbos.resume::<(), EngineOnly>("twice")
+        .await
+        .expect("resume failed");
+    let resumed = await_status(&reader, "twice", WorkflowState::Success).await;
+    assert_eq!(resumed.recovery_attempts, 1);
+
+    dbos.shutdown().await;
+}
+
+/// The limit is the one the executor that picks a workflow up registered, not the one it was
+/// started under, so a raised limit applies to a workflow already started.
+#[dbos_test_support::test]
+async fn a_raised_recovery_limit_applies_to_a_workflow_already_started() {
+    let db = test_database().await;
+    let reader = reader(&db).await;
+    let runs = Arc::new(AtomicU32::new(0));
+    let register = |max_recovery_attempts| {
+        let dbos = DBOS::new(config("raised-limit-app", &db));
+        let runs = Arc::clone(&runs);
+        let workflow = dbos
+            .register_workflow_with(
+                "raised",
+                WorkflowOptions {
+                    max_recovery_attempts,
+                    ..WorkflowOptions::default()
+                },
+                move |()| {
+                    let runs = Arc::clone(&runs);
+                    async move {
+                        runs.fetch_add(1, Ordering::SeqCst);
+                        Ok::<_, Error>(())
+                    }
+                },
+            )
+            .unwrap();
+        (dbos, workflow)
+    };
+
+    let (before, workflow) = register(Some(0));
+    before.launch().await.expect("launch failed");
+    let id = "raised-limit";
+    workflow
+        .start_with(
+            (),
+            StartOptions {
+                workflow_id: Some(id),
+                ..StartOptions::default()
+            },
+        )
+        .await
+        .expect("start failed")
+        .result()
+        .await
+        .expect("the workflow failed");
+    before.shutdown().await;
+
+    let (after, _) = register(Some(1));
+    after.launch().await.expect("launch failed");
+    for (status, ran) in [
+        (WorkflowState::Success, 2),
+        (WorkflowState::MaxRecoveryAttemptsExceeded, 2),
+    ] {
+        mark_pending(&db, id, "dead-executor").await;
+        let recovered = after
+            .recover_workflows(&["dead-executor"])
+            .await
+            .expect("recovery failed");
+        assert_eq!(recovered, [id]);
+        await_status(&reader, id, status).await;
+        assert_eq!(runs.load(Ordering::SeqCst), ran);
+    }
+
+    after.shutdown().await;
 }
 
 /// `recover_workflows` re-enqueues the named executors' `PENDING` workflows and returns their ids,

@@ -425,11 +425,14 @@ pub enum Error<E = EngineOnly> {
     },
 
     /// The workflow was recovered too many times and is parked.
-    #[error("the workflow {workflow_id} exceeded {recovery_attempts} recovery attempts")]
+    #[error(
+        "the workflow {workflow_id} was parked on attempt {recovery_attempts}, past its recovery limit"
+    )]
     MaxRecoveryAttemptsExceeded {
         /// The workflow that was parked.
         workflow_id: String,
-        /// How many attempts it took.
+        /// The attempt it was parked on, which didn't run. The workflow's first run counts as an
+        /// attempt too.
         recovery_attempts: i64,
     },
 

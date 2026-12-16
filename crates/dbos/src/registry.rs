@@ -56,7 +56,12 @@ pub(crate) struct RegisteredWorkflow {
     pub(crate) serialization: SerializationFormat,
     /// As [`WorkflowOptions::auto_upgrade`] said.
     pub(crate) auto_upgrade: Option<bool>,
+    /// As [`WorkflowOptions::max_recovery_attempts`] said.
+    pub(crate) max_recovery_attempts: Option<u32>,
 }
+
+/// How many times a workflow is recovered unless its registration says otherwise.
+const DEFAULT_MAX_RECOVERY_ATTEMPTS: u32 = 100;
 
 /// How a workflow is registered, beyond its name and its body.
 ///
@@ -69,7 +74,7 @@ pub(crate) struct RegisteredWorkflow {
 ///     ..Default::default()
 /// };
 /// ```
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WorkflowOptions {
     /// How a start of this workflow encodes its input, output and error, unless the start
     /// chooses otherwise.
@@ -84,6 +89,41 @@ pub struct WorkflowOptions {
     /// Whether this registration is auto-upgraded: `Some(true)` enrolls it, `Some(false)` keeps
     /// it out, and `None` follows [`Config::auto_upgrade`](crate::Config::auto_upgrade).
     pub auto_upgrade: Option<bool>,
+
+    /// How many times an interrupted workflow is recovered before it is given up on. 100 by
+    /// default; `None` is no limit.
+    ///
+    /// `Some(10)` allows the first run and 10 recoveries. `Some(0)` never recovers the workflow:
+    /// its first recovery gives up on it.
+    ///
+    /// A workflow that keeps being interrupted may be what is crashing its executors. The recovery
+    /// past this limit doesn't run it, and leaves it
+    /// [`MaxRecoveryAttemptsExceeded`](crate::WorkflowState::MaxRecoveryAttemptsExceeded) instead.
+    /// [`DBOS::resume`](crate::DBOS::resume) starts it again.
+    ///
+    /// **Every interruption counts, not only a crash.** A shutdown or restart that stops the
+    /// workflow before it finishes uses up a recovery, and so does moving it to a new version by
+    /// [auto upgrade](Self::auto_upgrade). Leave room for the restarts a long workflow is expected
+    /// to live through. An executor that picks the workflow up without running it, because it
+    /// doesn't have the workflow registered, uses one up too.
+    ///
+    /// **This isn't a cap on how often the body runs.** The count starts again when the workflow is
+    /// resumed or rewound, and each time it wakes from a suspend, which runs the body again from
+    /// its checkpoints even under `Some(0)`.
+    ///
+    /// The limit is the one registered by the executor that picks the workflow up, so a changed
+    /// limit applies to workflows already started, once an executor that has it picks them up.
+    pub max_recovery_attempts: Option<u32>,
+}
+
+impl Default for WorkflowOptions {
+    fn default() -> Self {
+        Self {
+            serialization: SerializationFormat::default(),
+            auto_upgrade: None,
+            max_recovery_attempts: Some(DEFAULT_MAX_RECOVERY_ATTEMPTS),
+        }
+    }
 }
 
 /// Every workflow this instance knows about, and its alert handler.
@@ -436,6 +476,7 @@ impl DBOS {
                 body: erased,
                 serialization: options.serialization,
                 auto_upgrade: options.auto_upgrade,
+                max_recovery_attempts: options.max_recovery_attempts,
             },
         )?;
         tracing::debug!(workflow = %name, "registered a workflow");
