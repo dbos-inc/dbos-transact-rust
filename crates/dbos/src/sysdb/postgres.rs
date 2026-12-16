@@ -3427,8 +3427,7 @@ impl PostgresSystemDatabase {
     }
 
     /// Every descendant of `workflow_id`, level by level, on `conn`: the walk behind
-    /// [`get_workflow_children`](SystemDatabase::get_workflow_children), and the one
-    /// `delete_workflows` takes inside its step.
+    /// [`get_workflow_children`](SystemDatabase::get_workflow_children).
     async fn descendants_on(
         &self,
         conn: &mut sqlx::PgConnection,
@@ -5940,12 +5939,13 @@ impl SystemDatabase for PostgresSystemDatabase {
                     // frontier and matches it with `= ANY($1)`, so the round trips scale with the
                     // depth of the tree rather than its size.
                     //
-                    // Cancelling a level before reading its children narrows the window a child
-                    // can be spawned in; it does not close it. Inside this transaction the writes
-                    // are invisible to the workflows being cancelled until it commits, so a parent
-                    // still running can commit a child after `direct_children` has passed its
-                    // level. Each level's read simply takes a later snapshot than the last. See
-                    // the trait method.
+                    // Cancelling a level before reading its children is what lets the cascade
+                    // catch a child started during the walk. A child start through a `WorkflowRef`
+                    // or `DBOS` holds its parent's row `FOR NO KEY UPDATE` until it commits, and
+                    // `cancel_batch`'s `UPDATE` conflicts with that lock: a start that locked first
+                    // has committed by the time the next level is read, and one that locks later
+                    // finds its parent `CANCELLED` and is refused. A `Client` enqueue takes no
+                    // such lock and can be missed; see the trait method.
                     let mut cancelled = self.cancel_batch(&mut tx, workflow_ids).await?;
                     if !cancel_children {
                         return Ok((tx, cancelled));
@@ -6124,56 +6124,92 @@ impl SystemDatabase for PostgresSystemDatabase {
                     // the runner records a failure of either as the delete's answer and a replay
                     // reads that back rather than walking a tree that may have changed since.
                     //
-                    // Descendants arrive owned from the database and are kept alive here; the
-                    // roots stay borrowed, so `targets` copies pointers rather than strings. A
-                    // child born between the walk and the delete outlives its parent —
-                    // `parent_workflow_id` has no constraint on it — which is what cancelling
-                    // first avoids.
-                    let mut children: Vec<String> = Vec::new();
-                    if delete_children {
-                        for id in workflow_ids {
-                            children.extend(self.descendants_on(&mut tx, id).await?);
-                        }
-                    }
-                    let mut targets: Vec<&str> = workflow_ids.to_vec();
-                    targets.extend(children.iter().map(String::as_str));
-                    targets.sort_unstable();
-                    targets.dedup();
-                    let targets = targets.as_slice();
-
                     // A workflow cannot delete itself, and cannot delete an ancestor whose tree it
                     // is inside. The checkpoint for this step is written to `operation_outputs` in
                     // the same transaction as the delete, so it would land as an orphan of the
                     // status row the delete just removed, and the workflow would go on running
                     // with no row to record its outcome on. (Before migration 112 dropped the
                     // foreign key, the same insert failed outright and took the delete down with
-                    // it.) Refused before anything is deleted, so the caller hears why.
+                    // it.) Refused with the caller told why, and the transaction rolls back
+                    // whatever levels were deleted before the walk reached the caller.
                     //
                     // Only the caller's own id is checked, not its ancestry: an ancestor is a
                     // target only when it was named with `delete_children`, and then the walk
-                    // above has already put the caller in `targets`. A parent deleted on its own
-                    // leaves this workflow's row alone.
-                    if let Some(StepCaller {
-                        workflow_id: caller_id,
-                        ..
-                    }) = caller
-                        && targets.contains(&caller_id)
+                    // below reaches the caller. A parent deleted on its own leaves this
+                    // workflow's row alone.
+                    let caller_id = caller.map(|c| c.workflow_id);
+                    let refuse = |caller_id: &str| Error::InvalidInput {
+                        field: "workflow_ids".into(),
+                        detail: format!(
+                            "workflow {caller_id} cannot delete itself: the step checkpoint for \
+                             the delete is written in the same transaction and would outlive the \
+                             row it references"
+                        ),
+                    };
+                    if let Some(caller_id) = caller_id
+                        && workflow_ids.contains(&caller_id)
                     {
-                        return Err(Error::InvalidInput {
-                            field: "workflow_ids".into(),
-                            detail: format!(
-                                "workflow {caller_id} cannot delete itself: the step checkpoint \
-                                 for the delete is written in the same transaction and would \
-                                 outlive the row it references"
-                            ),
-                        });
+                        return Err(refuse(caller_id));
                     }
+
+                    // **Each level is deleted before its children are read**, as the cancel
+                    // cascade does, one statement per level. The status delete locks each row,
+                    // and a child start through a `WorkflowRef` or `DBOS` holds its parent's row
+                    // `FOR NO KEY UPDATE` from its owner check to its commit. So either the start
+                    // got there first, the delete waited for its commit, and the next level's read
+                    // finds the child; or the delete got there first, and the start finds no
+                    // parent row and is refused. A `Client` enqueue from a workflow body takes no
+                    // such lock and can be missed; see the trait method.
+                    let workflow_table = &tables.workflow_status;
+                    let delete_level = |ids: Vec<&str>| {
+                        sqlx::query(AssertSqlSafe(format!(
+                            "DELETE FROM {workflow_table} WHERE workflow_uuid = ANY($1)"
+                        )))
+                        .bind(ids)
+                    };
+                    let mut deleted = delete_level(workflow_ids.to_vec())
+                        .execute(&mut *tx)
+                        .await?
+                        .rows_affected();
+                    // Descendants arrive owned from the database and are kept alive here; the
+                    // roots stay borrowed.
+                    let mut descendants: Vec<String> = Vec::new();
+                    if delete_children {
+                        let mut seen: std::collections::HashSet<String> =
+                            workflow_ids.iter().map(|id| (*id).to_owned()).collect();
+                        let mut frontier = self.direct_children(&mut tx, workflow_ids).await?;
+                        frontier.retain(|c| seen.insert(c.clone()));
+                        // Terminates because `seen` only grows and a workflow enters a frontier
+                        // at most once.
+                        while !frontier.is_empty() {
+                            if let Some(caller_id) = caller_id
+                                && frontier.iter().any(|id| id == caller_id)
+                            {
+                                return Err(refuse(caller_id));
+                            }
+                            deleted += delete_level(frontier.iter().map(String::as_str).collect())
+                                .execute(&mut *tx)
+                                .await?
+                                .rows_affected();
+                            let children = self.direct_children(&mut tx, &frontier).await?;
+                            descendants.append(&mut frontier);
+                            frontier = children
+                                .into_iter()
+                                .filter(|c| seen.insert(c.clone()))
+                                .collect();
+                        }
+                    }
+                    let mut targets: Vec<&str> = workflow_ids.to_vec();
+                    targets.extend(descendants.iter().map(String::as_str));
+                    let targets = targets.as_slice();
 
                     // Steps and the two payload tables are deleted by id. None of the three has a
                     // foreign key to `workflow_status` any more — the payload tables never had one,
                     // and migration 112 dropped the steps' — so the status delete no longer takes
                     // them with it. Notifications, events, their history and streams still
-                    // declare `ON DELETE CASCADE`, and go with the row.
+                    // declare `ON DELETE CASCADE`, and go with the row. After the status rows, so
+                    // a write that held a row's lock while the delete waited on it has committed
+                    // by now and goes too.
                     for table in [
                         &tables.workflow_input,
                         &tables.workflow_output,
@@ -6186,14 +6222,6 @@ impl SystemDatabase for PostgresSystemDatabase {
                         .execute(&mut *tx)
                         .await?;
                     }
-                    let workflow_table = &tables.workflow_status;
-                    let deleted = sqlx::query(AssertSqlSafe(format!(
-                        "DELETE FROM {workflow_table} WHERE workflow_uuid = ANY($1)"
-                    )))
-                    .bind(targets)
-                    .execute(&mut *tx)
-                    .await?
-                    .rows_affected();
                     tracing::debug!(deleted, targets = targets.len(), "deleted workflows");
                     Ok((tx, deleted))
                 },

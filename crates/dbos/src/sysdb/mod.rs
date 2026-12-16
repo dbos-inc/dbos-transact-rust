@@ -603,23 +603,26 @@ pub trait SystemDatabase: Send + Sync {
     /// and is not checked: a client is outside every workflow, even one made inside a workflow's
     /// code.
     ///
-    /// **The cascade is one transaction, which buys atomicity and not exclusion.** A failure
-    /// partway through leaves the tree untouched rather than half-cancelled — that is the part it
-    /// buys. It does not stop a child being spawned behind the walk: at READ COMMITTED these
-    /// writes are invisible to the workflows they cancel until the commit, and nothing constrains
-    /// `parent_workflow_id`, so a parent that has not yet learned it is cancelled can commit a new
-    /// child after the walk has read its level. That child keeps running.
+    /// **The cascade is one transaction, walked level by level.** A failure partway through
+    /// leaves the tree untouched rather than half-cancelled. And the row locks close the window a
+    /// parent could start a child in through a `WorkflowRef` or its `DBOS` instance: such a start
+    /// holds its parent's row `FOR NO KEY UPDATE` from its owner check to its commit, and the
+    /// cascade's `UPDATE` of the parent conflicts with that lock and holds its own until the
+    /// cascade commits. So either the start locked first, the `UPDATE` waited for its commit, and
+    /// the next level's read — a later statement at READ COMMITTED — finds the child; or the
+    /// cascade locked first, and the start waits for it to commit, then reads `CANCELLED` and is
+    /// refused.
     ///
-    /// What bounds the window is the interleaving: each level is read after the level above it is
-    /// written, so the deeper the tree the later the last read, and a child committed before that
-    /// read is caught. Only the commit actually stops a parent, at its next step boundary.
+    /// **This covers children the workflow starts through a `WorkflowRef` or its `DBOS`
+    /// instance.** A `Client` enqueue from a workflow body stores its parent's id
+    /// ([`InitWorkflowParent::Id`]) without locking the parent's row, so a child enqueued that way
+    /// during the walk can be missed and left `ENQUEUED` under a cancelled parent. The same holds
+    /// for [`delete_workflows`](Self::delete_workflows). The client may point at another
+    /// database, where there is no parent row to lock.
     ///
-    /// **Committing each level separately would get more from the same order**, and the difference
-    /// is the transaction. With a commit per level, and the child reads outside any transaction, a
-    /// parent reading its own status between levels would find `CANCELLED` and stop spawning
-    /// mid-walk. Wrapping the cascade to commit it with the step checkpoint — which is what this
-    /// whole surface does — trades that visibility for atomicity. Worth knowing before treating
-    /// either half as free.
+    /// Committing each level separately would catch no more children; wrapping the cascade to
+    /// commit it with the step checkpoint, which is what this whole surface does, costs nothing
+    /// in what it reaches.
     async fn cancel_workflows(
         &self,
         workflow_ids: &[&str],
@@ -674,11 +677,14 @@ pub trait SystemDatabase: Send + Sync {
     /// their cascade in migration 112 and the payload tables never had one, so a status delete on
     /// its own would leave them behind.
     ///
-    /// Unlike [`cancel_workflows`](Self::cancel_workflows), the descendants are collected first
-    /// and deleted together rather than level by level: one set of statements over the whole
-    /// tree does the work that cancelling needs a statement per level for. Interleaving would buy
-    /// nothing here, because what stops a parent spawning is the delete itself, and that is one
-    /// transaction whichever order the tree was read in.
+    /// Like [`cancel_workflows`](Self::cancel_workflows), the cascade **deletes each level's
+    /// status rows before reading the next level**, in one transaction. A child start through a
+    /// `WorkflowRef` or `DBOS` holds its parent's row `FOR NO KEY UPDATE` until it commits, and
+    /// the delete of that row conflicts with it. Either the start locked first, the delete waited
+    /// for its commit, and the next level's read finds the child; or the delete locked first, and
+    /// the start finds no parent row and is refused. A `Client` enqueue from a workflow body takes
+    /// no such lock and can be missed, as [`cancel_workflows`](Self::cancel_workflows) explains.
+    /// The steps and payloads of the whole tree are deleted after the status rows.
     ///
     /// Without `delete_children`, only what is given is deleted.
     ///
@@ -703,15 +709,11 @@ pub trait SystemDatabase: Send + Sync {
     /// [`fork_workflows`](Self::fork_workflows), which explains what that buys and why this whole
     /// surface takes it.
     ///
-    /// **The descendants are collected inside the step**, after its replay check, as is the
+    /// **The descendants are walked inside the step**, after its replay check, as is the
     /// refusal of a workflow deleting itself or a tree it is inside: a failure of either is the
     /// delete's recorded answer, and a replay reads it back rather than walking the tree again.
-    /// The walk closes no race by being in the transaction: a parent stops spawning when its row
-    /// goes, and at READ COMMITTED each read sees what has committed by then. A child committed
-    /// between the walk and the delete survives its parent, with `parent_workflow_id` naming a row
-    /// that is gone — nothing constrains that column. Deleting a tree that is still running is
-    /// inherently that: [`cancel_workflows`](Self::cancel_workflows) first is what makes it a tree
-    /// that has stopped.
+    /// The refusal is found by the walk, as in the cancel cascade, and rolls back the levels
+    /// already deleted.
     async fn delete_workflows(
         &self,
         workflow_ids: &[&str],
