@@ -2140,8 +2140,8 @@ pub enum AwaitedOutcome {
     Cancelled,
     /// It was recovered too many times and parked, so it has neither.
     ///
-    /// The limit it exceeded is not stored — it is the engine's, applied when a dequeue dispatches
-    /// the workflow, rather than a column — so the count is what can be reported.
+    /// The limit it exceeded is not stored — it is the registration's, applied when a dequeue
+    /// dispatches the workflow, rather than a column — so the count is what can be reported.
     Parked {
         /// Recovery attempts recorded against the workflow.
         recovery_attempts: i64,
