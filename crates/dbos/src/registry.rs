@@ -92,18 +92,27 @@ pub struct WorkflowOptions {
 
     /// How many times an interrupted workflow is recovered before it is given up on. 100 by
     /// default; `None` is no limit.
-    /// `Some(10)` allows at most 11 runs: the first, and 10 recoveries.
+    ///
+    /// `Some(10)` allows the first run and 10 recoveries. `Some(0)` never recovers the workflow:
+    /// its first recovery gives up on it.
     ///
     /// A workflow that keeps being interrupted may be what is crashing its executors. The recovery
     /// past this limit doesn't run it, and leaves it
     /// [`MaxRecoveryAttemptsExceeded`](crate::WorkflowState::MaxRecoveryAttemptsExceeded) instead.
-    /// [`DBOS::resume`](crate::DBOS::resume) starts it again with its count cleared. `Some(0)`
-    /// never recovers it: it runs at most once, and its first recovery gives up on it.
+    /// [`DBOS::resume`](crate::DBOS::resume) starts it again.
+    ///
+    /// **Every interruption counts, not only a crash.** A shutdown or restart that stops the
+    /// workflow before it finishes uses up a recovery, and so does moving it to a new version by
+    /// [auto upgrade](Self::auto_upgrade). Leave room for the restarts a long workflow is expected
+    /// to live through. An executor that picks the workflow up without running it, because it
+    /// doesn't have the workflow registered, uses one up too.
+    ///
+    /// **This isn't a cap on how often the body runs.** The count starts again when the workflow is
+    /// resumed or rewound, and each time it wakes from a suspend, which runs the body again from
+    /// its checkpoints even under `Some(0)`.
     ///
     /// The limit is the one registered by the executor that picks the workflow up, so a changed
     /// limit applies to workflows already started, once an executor that has it picks them up.
-    /// Moving an unfinished workflow to a new version by [auto upgrade](Self::auto_upgrade) counts
-    /// as a recovery too.
     pub max_recovery_attempts: Option<u32>,
 }
 
