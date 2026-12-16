@@ -186,6 +186,14 @@ pub mod points {
     /// claim lock when it took one, so a hook must not manage the rows it selected.
     pub const QUEUE_CLAIM: &str = "queue_claim";
 
+    /// In `start_queued_workflows` and in each batch of the partitioned sweep, **after** the claim
+    /// that marked its rows `PENDING` has committed. Scope: the queue name.
+    ///
+    /// Failing here with a connection failure loses the acknowledgement of a claim that landed: the
+    /// retry must return the rows it took rather than claim more. Failing with any other, short of
+    /// a conflict, is a commit whose result the server doesn't know.
+    pub const QUEUE_CLAIM_COMMIT: &str = "queue_claim_commit";
+
     /// In the partitioned sweep, inside a batch's transaction and **before** it takes the batch's
     /// partition locks (on CockroachDB, which takes none, before it picks the heads). Scope: the
     /// queue name.

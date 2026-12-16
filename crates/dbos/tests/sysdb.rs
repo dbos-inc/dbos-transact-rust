@@ -14385,6 +14385,156 @@ fn unique_queue(prefix: &str) -> &'static str {
     Box::leak(format!("{prefix}-{}", uuid::Uuid::new_v4()).into_boxed_str())
 }
 
+/// What a claim can fail with after its commit landed: the connection dropped before the answer, or
+/// the server answered that it doesn't know the result.
+fn answers_lost_at_commit() -> [Error; 2] {
+    [
+        (None, BackendErrorKind::Connection),
+        (Some("40003"), BackendErrorKind::Other),
+    ]
+    .map(|(sqlstate, kind)| {
+        Error::Backend(BackendError {
+            message: "injected after the claim committed".to_owned(),
+            sqlstate: sqlstate.map(str::to_owned),
+            kind,
+        })
+    })
+}
+
+/// **A claim that committed returns its rows even when the answer to the commit was lost.** They
+/// are `PENDING` by then, so claiming again passes them by, and this queue, which runs one at a
+/// time, would start nothing more until the executor restarts.
+#[tokio::test]
+async fn a_claim_whose_answer_was_lost_returns_the_rows_it_took() {
+    let (sys, _db) = sysdb_with(&two_per_batch_retried_soon()).await;
+    for lost in answers_lost_at_commit() {
+        let name = unique_queue("lost-claim");
+        sys.upsert_queue(
+            &NewQueue {
+                concurrency: Some(1),
+                ..NewQueue::new(name)
+            },
+            OnExistingQueue::Update,
+        )
+        .await
+        .unwrap();
+        let queue = sys.get_queue(name).await.unwrap().unwrap();
+        let (first, second) = (format!("{name}-1"), format!("{name}-2"));
+        enqueue_row(&sys, &first, name, None, 1, "v1").await;
+        enqueue_row(&sys, &second, name, None, 2, "v1").await;
+
+        let case = format!("{lost:?}");
+        let hook = dbos::__test_hooks::fail_once(
+            dbos::__test_hooks::points::QUEUE_CLAIM_COMMIT,
+            name,
+            lost,
+        );
+        let claimed = sys
+            .start_queued_workflows(&queue, "exec-1", "v1", "claim-1", None, 0, 0)
+            .await
+            .unwrap();
+        assert_eq!(claimed, Dequeued::Started(vec![first.clone()]), "{case}");
+        assert_eq!(hook.fired(), 1, "{case}: it claimed again");
+        let row = sys.get_workflow(&first).await.unwrap().unwrap();
+        assert_eq!(row.recovery_attempts, 1, "{case}");
+
+        // Another claim's rows are not this one's.
+        assert_eq!(
+            sys.start_queued_workflows(&queue, "exec-1", "v1", "claim-2", None, 0, 0)
+                .await
+                .unwrap(),
+            Dequeued::Stopped(DequeueStop::Concurrency),
+            "{case}"
+        );
+    }
+}
+
+/// The same for a partitioned sweep, whose batches share one token: a batch whose answer was lost
+/// returns its own rows, and none an earlier batch already returned.
+#[tokio::test]
+async fn a_sweep_whose_answer_was_lost_returns_each_row_once() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    let (sys, _db) = sysdb_with(&two_per_batch_retried_soon()).await;
+    for lost in answers_lost_at_commit() {
+        let name = unique_queue("lost-sweep");
+        let queue = partitioned_queue(&sys, name).await;
+        // Batches of two, so the second of three is the one that fails.
+        let ids: Vec<String> = (0..5).map(|i| format!("{name}-{i}")).collect();
+        for (i, id) in ids.iter().enumerate() {
+            enqueue_row(&sys, id, name, Some(&format!("p{i}")), 0, "v1").await;
+        }
+
+        let case = format!("{lost:?}");
+        let (hits, lost) = (
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(Mutex::new(Some(lost))),
+        );
+        let hook = dbos::__test_hooks::on(
+            dbos::__test_hooks::points::QUEUE_CLAIM_COMMIT,
+            name,
+            move || {
+                let failure = match hits.fetch_add(1, Ordering::SeqCst) {
+                    1 => lost.lock().unwrap().take(),
+                    _ => None,
+                };
+                async move { failure.map_or(Ok(()), Err) }
+            },
+        );
+        let started = sys
+            .start_queued_partitioned_workflows(&queue, "exec-1", "v1", "claim", None)
+            .await
+            .unwrap();
+        assert_eq!(started, ids, "{case}");
+        assert_eq!(hook.fired(), 3, "{case}: a batch claimed again");
+    }
+}
+
+/// A claim that failed without committing anything reports its own failure.
+#[tokio::test]
+async fn a_failed_claim_that_took_nothing_is_still_an_error() {
+    let (sys, _db) = sysdb().await;
+    let name = unique_queue("failed-claim");
+    sys.upsert_queue(&NewQueue::new(name), OnExistingQueue::Update)
+        .await
+        .unwrap();
+    let queue = sys.get_queue(name).await.unwrap().unwrap();
+    enqueue_row(&sys, name, name, None, 0, "v1").await;
+
+    let _hook = dbos::__test_hooks::fail_once(
+        dbos::__test_hooks::points::QUEUE_CLAIM,
+        name,
+        Error::Backend(BackendError {
+            message: "injected before the claim".to_owned(),
+            sqlstate: Some("42501".to_owned()),
+            kind: BackendErrorKind::Other,
+        }),
+    );
+    let failed = sys
+        .start_queued_workflows(&queue, "exec-1", "v1", "claim", None, 0, 0)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&failed, Error::Backend(e) if e.sqlstate.as_deref() == Some("42501")),
+        "{failed:?}"
+    );
+    let row = sys.get_workflow(name).await.unwrap().unwrap();
+    assert_eq!(row.status, WorkflowState::Enqueued);
+}
+
+/// [`two_per_batch`], asking again moments rather than a second after a lost connection.
+fn two_per_batch_retried_soon() -> Settings<'static> {
+    Settings {
+        backoff: BackoffSettings {
+            initial_backoff: std::time::Duration::from_millis(20),
+            max_backoff: std::time::Duration::from_millis(100),
+            ..BackoffSettings::default()
+        },
+        ..two_per_batch()
+    }
+}
+
 /// Enqueues one workflow with the priority, version and partition key given.
 async fn enqueue_row(
     sys: &PostgresSystemDatabase,

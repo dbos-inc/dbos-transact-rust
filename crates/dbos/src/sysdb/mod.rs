@@ -1543,7 +1543,9 @@ pub trait SystemDatabase: Send + Sync {
     /// does not hand unversioned work to the code being replaced.
     ///
     /// `owner_xid` is this claim's token, one per call: every row it claims is owned by it, and
-    /// the executions dispatched from them present it on every write they make.
+    /// the executions dispatched from them present it on every write they make. It is also how a
+    /// claim that committed, but whose answer was lost, finds the rows it took and returns them, so
+    /// two claims must not share one.
     ///
     /// **A limit with no room left is reported, not just obeyed.** The claim then returns before
     /// selecting anything, naming the limit in [`Dequeued::Stopped`]. A caller walking
