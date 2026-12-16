@@ -1381,7 +1381,7 @@ impl PostgresSystemDatabase {
     ///   without the other.
     /// - **Fails** — the transaction rolls back, and the failure is recorded afterwards on a
     ///   connection of its own when [`Error::should_record`] says to. A result the codec refuses is
-    ///   such a failure too. See [`answer_failure`](Self::answer_failure).
+    ///   such a failure too. See [`record_failure`](Self::record_failure).
     /// - **Cannot be checked, recorded or committed** — that failure is returned and nothing is
     ///   recorded, so a replay runs the work again unless the commit landed.
     ///
@@ -1449,7 +1449,7 @@ impl PostgresSystemDatabase {
             // The transaction has been dropped, which rolls it back.
             Err(failed) => {
                 return Err(self
-                    .answer_failure(caller, step_name, failed, ErrorRecord::Plain, started_at)
+                    .record_failure(caller, step_name, failed, ErrorRecord::Plain, started_at)
                     .await);
             }
         };
@@ -1624,7 +1624,7 @@ impl PostgresSystemDatabase {
             // The transaction has been dropped, which rolls it back.
             Err(failed) => {
                 return Err(self
-                    .answer_failure(caller, step_name, failed, ErrorRecord::Plain, started_at)
+                    .record_failure(caller, step_name, failed, ErrorRecord::Plain, started_at)
                     .await);
             }
         };
@@ -4018,6 +4018,9 @@ impl PostgresSystemDatabase {
     /// Records `error` as the outcome of `caller`'s step, encoded by its codec and keyed as
     /// `record` says. In a write of its own, since the failed work left nothing behind.
     ///
+    /// The write alone, whatever `error` is: [`record_failure`](Self::record_failure) decides
+    /// whether a failure is recorded, and is what a durable call uses.
+    ///
     /// Through [`record_step`](SystemDatabase::record_step), so the write is retried, holds the
     /// owner check, and recognises its own earlier attempt by `timing`'s completion.
     ///
@@ -4052,20 +4055,22 @@ impl PostgresSystemDatabase {
         Ok(stand_in)
     }
 
-    /// What a durable call returns for `failed`, a failure of its own work.
+    /// Records `failed`, a failure of a durable call's own work, if it is one to record, and
+    /// returns the error the call fails with.
     ///
     /// - **One [`should_record`](Error::should_record) accepts is the call's answer**: it is
     ///   recorded at `caller`'s step, keyed as `record` says, so a replay returns it too. What
     ///   comes back is `failed`, or the stand-in recorded in its place.
     /// - **Any other** comes back as it is.
-    /// - **A failure to record it** comes back instead, and nothing is recorded.
+    /// - **A failure to record it**, by [`record_step_error`](Self::record_step_error), comes back
+    ///   instead, and nothing is recorded.
     ///
     /// For the calls that record a failure: the step runners, for any their work meets, and a send
     /// and a child start, for a refusal that depends on another workflow's row. Every other durable
     /// call returns its failure with nothing recorded, so a replay makes the call again.
     ///
     /// `started_at` is when the call began.
-    async fn answer_failure(
+    async fn record_failure(
         &self,
         caller: StepCaller<'_>,
         step_name: &str,
@@ -4537,7 +4542,7 @@ impl PostgresSystemDatabase {
         .await;
         match (started, caller) {
             (Err(failed), Some(caller)) if caller.records(&failed) => Err(self
-                .answer_failure(
+                .record_failure(
                     caller.step_caller(),
                     caller.step_name,
                     failed,
@@ -10044,7 +10049,7 @@ impl PostgresSystemDatabase {
             // then send the message and take the other branch. Any other failure is returned with
             // nothing recorded.
             (Err(missing @ Error::NonExistentWorkflow { .. }), Some(caller)) => Err(self
-                .answer_failure(
+                .record_failure(
                     caller,
                     step_name,
                     missing,
