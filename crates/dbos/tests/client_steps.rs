@@ -2002,11 +2002,7 @@ async fn a_fork_under_a_named_id_is_not_forked_twice() {
         // Every step runs again, as after a crash between the fork and its record: the fork's id
         // is taken.
         match replay::<(String, String)>(&dbos, parent, 0).await {
-            Err(Error::SystemDatabase(dbos::sysdb::Error::WorkflowIdInUse {
-                workflow_id, ..
-            })) => {
-                assert_eq!(workflow_id, "cs-named-fork");
-            }
+            Err(error) => assert_eq!(failed(error), "23505"),
             other => panic!("the rerun did not fail on the fork's id: {other:?}"),
         }
 

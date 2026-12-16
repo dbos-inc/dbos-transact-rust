@@ -268,12 +268,11 @@ pub struct Fork<'a> {
     /// `Some("")` is an [`Error::InvalidArgument`], and so is one id on two forks of a batch, or
     /// an id that is also an original id in the batch.
     ///
-    /// An id some existing workflow already has is refused when the fork is written, and the call
-    /// fails with [`sysdb::Error::WorkflowIdInUse`](crate::sysdb::Error::WorkflowIdInUse). The
-    /// batch is one transaction, so that usually means nothing was written — but outside a
-    /// workflow, and on a [`Client`](crate::Client), a commit whose acknowledgement was lost is
-    /// retried, and the retry hits the forks the commit wrote. A caller that chose its ids can look
-    /// them up with [`WorkflowHandle::status`] to tell the two apart.
+    /// An id some existing workflow already has is refused by the database when the fork is
+    /// written, and the call fails with [`Error::SystemDatabase`]. The batch is one transaction,
+    /// so that usually means nothing was written — but a commit whose acknowledgement was lost is
+    /// retried, and the retry hits the forks the commit wrote. A caller that chose its ids can
+    /// look them up with [`WorkflowHandle::status`] to tell the two apart.
     pub forked_id: Option<&'a str>,
 }
 

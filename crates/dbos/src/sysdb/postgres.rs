@@ -1715,24 +1715,6 @@ impl PostgresSystemDatabase {
             });
         }
 
-        // An id some other workflow has, which the insert below would refuse anyway, without saying
-        // what it refused.
-        let taken = sqlx::query(AssertSqlSafe(format!(
-            "SELECT workflow_uuid, status, name FROM {workflow_table} \
-             WHERE workflow_uuid = ANY($1) LIMIT 1"
-        )))
-        .bind(forked_ids)
-        .fetch_optional(&mut *tx)
-        .await?;
-        if let Some(row) = taken {
-            let name: Option<String> = row.try_get("name")?;
-            return Err(Error::WorkflowIdInUse {
-                workflow_id: row.try_get("workflow_uuid")?,
-                status: WorkflowState::from(row.try_get::<String, _>("status")?),
-                name: name.filter(|name| !name.is_empty()),
-            });
-        }
-
         // The fork inherits its source's identity and starts enqueued. `application_version`
         // falls back to the source's: a fork stamped with no version would be invisible to the
         // recovery that scopes by it.
