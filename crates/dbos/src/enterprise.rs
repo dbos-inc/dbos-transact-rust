@@ -623,7 +623,7 @@ pub struct EncodedEnqueue<'a> {
 pub struct PostgresAccess {
     pool: sqlx::PgPool,
     schema: String,
-    retry_plan: BackoffSettings,
+    backoff: BackoffSettings,
     /// The system database handle's own cell, so that what it learned at launch is read here
     /// without asking, and an answer either side learns first serves both.
     dialect: Arc<tokio::sync::OnceCell<Dialect>>,
@@ -634,7 +634,7 @@ impl PostgresAccess {
         Self {
             pool: sysdb.pool().clone(),
             schema: sysdb.schema().to_owned(),
-            retry_plan: *sysdb.retry_plan(),
+            backoff: *sysdb.backoff(),
             dialect: Arc::clone(sysdb.dialect_cell()),
         }
     }
@@ -650,7 +650,7 @@ impl PostgresAccess {
     /// [`with_retry`](Self::with_retry) retries, and the answer is kept; a failed ask is not, so
     /// the next call asks again.
     pub async fn dialect(&self) -> std::result::Result<Dialect, crate::sysdb::Error> {
-        crate::sysdb::postgres::cached_dialect(&self.dialect, &self.pool, &self.retry_plan).await
+        crate::sysdb::postgres::cached_dialect(&self.dialect, &self.pool, &self.backoff).await
     }
 
     /// The executor's pool.
@@ -737,7 +737,7 @@ impl PostgresAccess {
         F: FnMut() -> Fut,
         Fut: std::future::Future<Output = std::result::Result<T, crate::sysdb::Error>> + Send,
     {
-        crate::sysdb::retry::with_retry(&self.retry_plan, operation, work).await
+        crate::sysdb::retry::with_retry(&self.backoff, operation, work).await
     }
 }
 

@@ -695,7 +695,7 @@ fn backend_error(kind: BackendErrorKind) -> dbos::sysdb::Error {
 }
 
 /// The SQL the enterprise crate owns goes through the executor's pool, on tables qualified by its
-/// schema, under the system database's retry plan.
+/// schema, retried as the system database's own are.
 ///
 /// On a schema of its own whose name has to be quoted, so a handle that assumed the default, or
 /// left the name as it is, would show.
