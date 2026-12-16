@@ -46,8 +46,8 @@ pub mod points {
     /// In `init_workflow`, inside its transaction, after the parent's owner check and **before**
     /// the insert. Scope: the workflow id.
     ///
-    /// Failing here fails the start, which a child start records at its parent's step unless the
-    /// failure is one that is retried.
+    /// Failing here fails the start. A child start records only a refusal for its id or its
+    /// deduplication key at its parent's step.
     pub const INIT_WORKFLOW: &str = "init_workflow";
 
     /// In `init_workflow`, **after** the transaction that inserts the workflow has committed, and

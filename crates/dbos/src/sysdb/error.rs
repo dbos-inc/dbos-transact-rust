@@ -366,8 +366,9 @@ impl Error {
     /// - **A value this build cannot read**, [`Malformed`](Error::Malformed) or
     ///   [`UnknownSerialization`](Error::UnknownSerialization).
     ///
-    /// A step's record stands even where a later fix could change the answer: the workflow has already acted on
-    /// it, and a replay that answered differently would take a branch the original run did not.
+    /// A step's record stands even where a later fix could change the answer: the workflow has
+    /// already acted on it, and a replay that answered differently would take a branch the original
+    /// run did not.
     /// [`DBOS::fork`](crate::DBOS::fork) from an earlier step is how to run the call again.
     ///
     /// Refused:
@@ -448,8 +449,9 @@ pub enum BackendErrorKind {
     ///
     /// A constraint violation, a missing table or grant, a statement or lock timeout, a value too
     /// long to index, a commit whose result is unknown, a connection pool that was closed and never
-    /// reopens. Not retried: the call fails with it. Some could still pass on another try, once a grant is added or the
-    /// database is less busy, so this says what DBOS does about the failure, not that it will last.
+    /// reopens. Not retried: the call fails with it. Some could still pass on another try, once a
+    /// grant is added or the database is less busy, so this says what DBOS does about the failure,
+    /// not that it will last.
     Other,
 }
 

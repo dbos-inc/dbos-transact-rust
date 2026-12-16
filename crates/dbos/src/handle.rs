@@ -666,8 +666,9 @@ impl ChildResultPlacement {
     /// - **a signal from a child that ran in this process**: the task hands back what stopped it
     ///   here, which is the child's trouble and not an answer about it. A failure to save the
     ///   child's outcome is an answer, and is recorded: the child ran and the parent learned it
-    ///   could not be saved, though a recovery may yet finish the child. Any other failure the task hands back is replaced by a read of the
-    ///   child's row before it gets here, and `polled` is then set;
+    ///   could not be saved, though a recovery may yet finish the child. Any other failure the task
+    ///   hands back is replaced by a read of the child's row before it gets here, and `polled` is
+    ///   then set;
     /// - **the child being parked** at `MAX_RECOVERY_ATTEMPTS_EXCEEDED`, which is the one that
     ///   needs an argument, below.
     ///

@@ -87,9 +87,9 @@ impl RetryPlan {
     /// This, with conflict replay turned off and connection retries left as they are.
     ///
     /// For a dequeue, which expects to lose races to its peers: on CockroachDB, a serialization
-    /// failure. (A `NOWAIT` lock another worker holds is no conflict, and is never replayed.) The poll loop's answer, to poll again
-    /// later or skip the partition, is the right one, so the conflict has to reach it rather than
-    /// be slept off underneath it.
+    /// failure. (A `NOWAIT` lock another worker holds is no conflict, and is never replayed.) The
+    /// poll loop's answer, to poll again later or skip the partition, is the right one, so the
+    /// conflict has to reach it rather than be slept off underneath it.
     pub(super) fn without_conflict_replay(&self) -> Self {
         Self {
             retry_conflicts: false,
