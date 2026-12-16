@@ -719,10 +719,9 @@ impl PostgresAccess {
         .map(drop)
     }
 
-    /// Runs `work` until it succeeds or fails for a reason that will not pass, under the system
-    /// database's retry plan, the one the [`SystemDatabase`] methods use unless they turn
-    /// conflict replay off: a lost connection or a transaction conflict is tried again, anything
-    /// else is returned. `operation` names the call in the log.
+    /// Runs `work` until it succeeds or fails for a reason not known to pass, as the
+    /// [`SystemDatabase`] methods run their own statements: a lost connection or a transaction
+    /// conflict is tried again, anything else is returned. `operation` names the call in the log.
     ///
     /// A `sqlx` error converts into the error this returns with `?` or `Into::into`, classified
     /// as the trait's own statements are.

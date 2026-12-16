@@ -817,9 +817,9 @@ async fn dispatch(
 
 /// How a dequeue lost a race to a peer, as opposed to failing.
 ///
-/// Both kinds reach the poll loop as they happened, on the first attempt: the dequeue turns conflict
-/// replay off, and the retry layer never replays a lock not available. Asking again later is exactly
-/// what this caller does, and it is the caller that knows how much later.
+/// Both kinds reach the poll loop as they happened, because a claim runs once and is never retried
+/// underneath it. Asking again later is exactly what this caller does, and it is the caller that
+/// knows how much later.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Contention {
     /// `55P03` `lock_not_available`: the `NOWAIT` lock a rate-limited dequeue takes found a peer
