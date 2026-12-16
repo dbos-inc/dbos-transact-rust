@@ -596,37 +596,200 @@ async fn a_step_error_type_round_trips_as_itself() {
     dbos.shutdown().await;
 }
 
-/// A panic is not an outcome: nothing is recorded, and an awaiting caller gets the panic back.
-///
-/// The row staying PENDING is the point — a panic is treated as a crash, not a failure, so a
-/// later executor recovers the workflow instead of it being permanently failed by a bug.
-#[dbos_test_support::test]
-async fn a_panicking_workflow_leaves_its_row_pending() {
-    async fn explodes(_: ()) -> dbos::Result<()> {
-        panic!("a bug, not an outcome")
-    }
+/// Asserts `result` is the panic of workflow `id`, saying `said`.
+fn assert_panicked<T: std::fmt::Debug>(result: &dbos::Result<T>, id: &str, said: &str) {
+    assert!(
+        matches!(
+            result,
+            Err(Error::WorkflowPanic { workflow_id, message })
+                if workflow_id == id && message == said
+        ),
+        "{result:?}"
+    );
+}
 
+/// **A panic is the workflow's outcome**, from its body or from a step it runs: the row ends
+/// `ERROR`, every caller gets the panic as an error, and recovery does not run it again.
+///
+/// The step records nothing, so a fork from it runs it again.
+#[dbos_test_support::test]
+async fn a_panicking_workflow_is_recorded_as_failed() {
     let db = test_database().await;
     let dbos = DBOS::new(config("panic-app", &db));
-    let explodes = dbos.register_workflow("explodes", explodes).unwrap();
+    let runs = Arc::new(AtomicU32::new(0));
+    let in_body = dbos
+        .register_workflow("in-body", {
+            let runs = Arc::clone(&runs);
+            move |n: u32| {
+                runs.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    dbos::step("before", || async { Ok::<_, Error>(()) }).await?;
+                    if n > 0 {
+                        panic!("a bug with {n}");
+                    }
+                    Ok::<(), Error>(())
+                }
+            }
+        })
+        .unwrap();
+    let in_step = dbos
+        .register_workflow("in-step", |_: ()| async {
+            dbos::step("explodes", || async {
+                if dbos::step_id().is_some() {
+                    panic!("a bug in a step");
+                }
+                Ok::<_, Error>(())
+            })
+            .await
+        })
+        .unwrap();
+    dbos.launch().await.expect("launch failed");
+    let reader = reader(&db).await;
+
+    let options = |id| RunOptions {
+        workflow_id: Some(id),
+        ..RunOptions::default()
+    };
+    let result = in_body.run_with(7, options("body-panic")).await;
+    assert_panicked(&result, "body-panic", "a bug with 7");
+    let result = in_step.run_with((), options("step-panic")).await;
+    assert_panicked(&result, "step-panic", "a bug in a step");
+
+    for (id, said, steps) in [
+        ("body-panic", "a bug with 7", vec!["before"]),
+        ("step-panic", "a bug in a step", vec![]),
+    ] {
+        let row = reader.get_workflow(id).await.unwrap().expect("no row");
+        assert_eq!(row.status, WorkflowState::Error, "{id}");
+        // Read back from the row, as any other process reads it.
+        let read = dbos
+            .retrieve_workflow::<(), dbos::EngineOnly>(id)
+            .unwrap()
+            .result()
+            .await;
+        assert_panicked(&read, id, said);
+        let recorded = reader
+            .list_workflow_steps(id, false, None, None, None)
+            .await
+            .expect("read failed");
+        let names: Vec<_> = recorded.iter().map(|s| s.step_name.as_str()).collect();
+        assert_eq!(names, steps, "{id}");
+    }
+
+    let executor = dbos.executor_id().unwrap();
+    let recovered = dbos.recover_workflows(&[executor.as_str()]).await.unwrap();
+    assert!(recovered.is_empty(), "{recovered:?}");
+    assert_eq!(runs.load(Ordering::SeqCst), 1);
+
+    dbos.shutdown().await;
+}
+
+/// **A panic gives its queue slot back**: on a queue that runs one workflow at a time, the one
+/// behind a panicking workflow runs.
+#[dbos_test_support::test]
+async fn a_panicking_workflow_frees_its_queue_slot() {
+    let db = test_database().await;
+    let dbos = DBOS::new(config("panic-queue-app", &db));
+    let wf = dbos
+        .register_workflow("maybe-explodes", |explode: bool| async move {
+            assert!(!explode, "told to");
+            Ok::<_, Error>(())
+        })
+        .unwrap();
+    dbos.launch().await.expect("launch failed");
+    dbos.register_queue(
+        "one-at-a-time",
+        dbos::QueueOptions {
+            concurrency: Some(1),
+            ..Default::default()
+        },
+        dbos::QueueConflict::UpdateIfLatestVersion,
+    )
+    .await
+    .expect("register failed");
+
+    let queued = |id| StartOptions {
+        workflow_id: Some(id),
+        queue: Some(QueueRequest::new("one-at-a-time")),
+        ..StartOptions::default()
+    };
+    let first = wf.start_with(true, queued("queued-panic")).await.unwrap();
+    let second = wf.start_with(false, queued("queued-after")).await.unwrap();
+    let panicked = dbos::__rt::timeout(Duration::from_secs(30), first.result())
+        .await
+        .expect("the panic was never recorded");
+    assert_panicked(&panicked, "queued-panic", "told to");
+    dbos::__rt::timeout(Duration::from_secs(30), second.result())
+        .await
+        .expect("the panicking workflow kept its slot")
+        .expect("the second workflow failed");
+
+    dbos.shutdown().await;
+}
+
+/// A body that panics on its own cancellation, by unwrapping it, is still cancelled rather than
+/// failed.
+#[dbos_test_support::test]
+async fn a_panic_on_a_cancellation_leaves_the_workflow_cancelled() {
+    let db = test_database().await;
+    let dbos = DBOS::new(config("panic-cancel-app", &db));
+    let reached = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let panicking = Arc::new(AtomicU32::new(0));
+    let wf = dbos
+        .register_workflow("unwraps", {
+            let (reached, release, panicking) = (
+                Arc::clone(&reached),
+                Arc::clone(&release),
+                Arc::clone(&panicking),
+            );
+            move |_: ()| {
+                let (reached, release, panicking) = (
+                    Arc::clone(&reached),
+                    Arc::clone(&release),
+                    Arc::clone(&panicking),
+                );
+                async move {
+                    reached.notify_one();
+                    release.notified().await;
+                    let stepped = dbos::step("after", || async { Ok::<_, Error>(()) }).await;
+                    if matches!(stepped, Err(Error::WorkflowCancelled { .. })) {
+                        panicking.fetch_add(1, Ordering::SeqCst);
+                    }
+                    stepped.unwrap();
+                    Ok::<_, Error>(())
+                }
+            }
+        })
+        .unwrap();
     dbos.launch().await.expect("launch failed");
 
-    // On its own task, because the panic is re-raised in the awaiting caller.
-    let joined = dbos::__rt::spawn(async move { explodes.run(()).await }).await;
-    let panicked = joined.expect_err("the panic must reach the awaiting caller");
-    assert!(panicked.is_panic(), "{panicked}");
+    let handle = wf.start(()).await.expect("start failed");
+    let id = handle.workflow_id().to_owned();
+    reached.notified().await;
+    dbos.cancel(&id).await.expect("cancel failed");
+    release.notify_one();
 
-    let rows = reader(&db)
+    let result = dbos::__rt::timeout(Duration::from_secs(30), handle.result())
         .await
-        .list_workflows(&Default::default(), None)
-        .await
-        .expect("read failed");
-    assert_eq!(
-        rows[0].status,
-        WorkflowState::Pending,
-        "a panic records nothing: the row is left for recovery, like a crash"
+        .expect("the workflow never ended");
+    assert!(
+        matches!(&result, Err(Error::WorkflowCancelled { workflow_id }) if *workflow_id == id),
+        "{result:?}"
     );
-    assert!(rows[0].error.is_none(), "{:?}", rows[0].error);
+    assert_eq!(
+        panicking.load(Ordering::SeqCst),
+        1,
+        "the body met its cancellation"
+    );
+    let row = reader(&db)
+        .await
+        .get_workflow(&id)
+        .await
+        .unwrap()
+        .expect("no row");
+    assert_eq!(row.status, WorkflowState::Cancelled);
+    assert!(row.error.is_none(), "{:?}", row.error);
 
     dbos.shutdown().await;
 }

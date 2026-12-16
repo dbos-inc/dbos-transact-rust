@@ -814,6 +814,30 @@ async fn a_body_that_swallows_its_suspension_records_nothing_more() {
     dbos.shutdown().await;
 }
 
+/// A body that unwraps the error panics after the workflow has suspended, which is not its outcome:
+/// the workflow runs again once its message arrives.
+#[dbos_test_support::test]
+async fn a_body_that_panics_on_its_suspension_stays_suspended() {
+    let db = test_database().await;
+    let dbos = DBOS::new(suspending("suspend-panic-app", &db));
+    let waits = dbos
+        .register_workflow("waits", |()| async {
+            let found = dbos::recv_suspend::<String, EngineOnly>(Some(TOPIC), HOUR).await;
+            Ok::<_, Error>(found.unwrap())
+        })
+        .unwrap();
+    dbos.launch().await.expect("launch failed");
+
+    let handle = waits.start(()).await.expect("start failed");
+    let workflow_id = handle.workflow_id().to_owned();
+    let reader = reader(&db).await;
+    await_suspended(&reader, &workflow_id).await;
+    send(&dbos, &workflow_id, "approved").await;
+    let found = within(handle.result()).await.expect("the workflow failed");
+    assert_eq!(found, Some("approved".to_owned()));
+    dbos.shutdown().await;
+}
+
 /// An execution whose body swallows the error ends all the same, rather than waiting for the
 /// workflow to finish: a graceful shutdown finds nothing running.
 #[dbos_test_support::test]

@@ -3442,6 +3442,137 @@ async fn a_child_whose_own_read_fails_is_read_by_its_parent() {
     dbos.shutdown().await;
 }
 
+/// **A child's panic is recorded at its parent's await**, under the child's id: the parent gets it as
+/// an error it can handle, and a replay reads the same one back without running the child again.
+#[tokio::test]
+async fn a_childs_panic_is_an_error_its_parent_replays() {
+    let db = test_database().await;
+    let dbos = DBOS::new(config("panicking-child-app", &db));
+    let runs = Arc::new(AtomicU32::new(0));
+    let child = dbos
+        .register_workflow("child", {
+            let runs = Arc::clone(&runs);
+            move |explode: bool| {
+                runs.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    assert!(!explode, "a bug in the child");
+                    Ok::<u32, Error>(1)
+                }
+            }
+        })
+        .unwrap();
+    let parent = dbos
+        .register_workflow("parent", move |()| {
+            let child = child.clone();
+            async move {
+                Ok::<_, Error>(match child.run(true).await {
+                    Err(Error::WorkflowPanic {
+                        workflow_id,
+                        message,
+                    }) => (workflow_id, message),
+                    other => (String::new(), format!("{other:?}")),
+                })
+            }
+        })
+        .unwrap();
+    dbos.launch().await.expect("launch failed");
+
+    let id = format!("panicking-parent-{}", uuid::Uuid::new_v4());
+    let seen = parent
+        .run_with(
+            (),
+            RunOptions {
+                workflow_id: Some(&id),
+                ..RunOptions::default()
+            },
+        )
+        .await
+        .expect("the parent failed");
+    assert_eq!(seen, (format!("{id}-0"), "a bug in the child".to_owned()));
+
+    // Past the start and the await, so both replay.
+    let replayed = dbos
+        .fork::<(String, String), dbos::EngineOnly>(&id, 2)
+        .await
+        .expect("fork failed")
+        .result()
+        .await
+        .expect("the fork failed");
+    assert_eq!(replayed, seen);
+    assert_eq!(runs.load(Ordering::SeqCst), 1, "the child ran again");
+
+    dbos.shutdown().await;
+}
+
+/// **A child that panics as its timeout drops it has timed out**, and its parent is told so rather
+/// than ended by the child's panic.
+#[tokio::test]
+async fn a_child_that_panics_as_its_timeout_drops_it_has_timed_out() {
+    /// Panics as it is dropped.
+    struct Explodes(Arc<AtomicU32>);
+
+    impl Drop for Explodes {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            if !std::thread::panicking() {
+                panic!("dropped");
+            }
+        }
+    }
+
+    let db = test_database().await;
+    let dbos = DBOS::new(config("exploding-drop-app", &db));
+    let drops = Arc::new(AtomicU32::new(0));
+    let child = dbos
+        .register_workflow("child", {
+            let drops = Arc::clone(&drops);
+            move |()| {
+                let explodes = Explodes(Arc::clone(&drops));
+                async move {
+                    let _explodes = explodes;
+                    std::future::pending::<Result<u32, Error>>().await
+                }
+            }
+        })
+        .unwrap();
+    let parent = dbos
+        .register_workflow("parent", move |()| {
+            let child = child.clone();
+            async move {
+                let options = RunOptions {
+                    timeout: Timeout::Explicit(Duration::from_millis(300)),
+                    ..RunOptions::default()
+                };
+                Ok::<_, Error>(match child.run_with((), options).await {
+                    Err(Error::AwaitedWorkflowCancelled { workflow_id }) => workflow_id,
+                    other => format!("{other:?}"),
+                })
+            }
+        })
+        .unwrap();
+    dbos.launch().await.expect("launch failed");
+
+    let id = format!("exploding-parent-{}", uuid::Uuid::new_v4());
+    let child_id = format!("{id}-0");
+    let running = parent.run_with(
+        (),
+        RunOptions {
+            workflow_id: Some(&id),
+            ..RunOptions::default()
+        },
+    );
+    let cancelled = tokio::time::timeout(Duration::from_secs(20), running)
+        .await
+        .expect("the parent never ended")
+        .expect("the parent failed");
+    assert_eq!(cancelled, child_id);
+    assert_eq!(drops.load(Ordering::SeqCst), 1);
+    let row = reader(&db).await.get_workflow(&child_id).await.unwrap();
+    assert_eq!(row.unwrap().status, WorkflowState::Cancelled);
+
+    dbos.shutdown().await;
+}
+
 /// **A losing step's cancellation token fires**, as it does for a timeout, so work the runtime
 /// cannot stop by dropping the future — a blocking thread, a task the body spawned — learns that
 /// its step is over.

@@ -358,6 +358,24 @@ pub enum Error<E = EngineOnly> {
         message: String,
     },
 
+    /// The workflow's body panicked, or a step it ran did.
+    ///
+    /// The workflow's outcome, as an error its body returned would be: the workflow ends `ERROR`,
+    /// and recovery doesn't run it again. [`DBOS::rewind`](crate::DBOS::rewind) or
+    /// [`DBOS::fork`](crate::DBOS::fork) does, once the code is fixed. A step that panicked isn't
+    /// retried, whatever its [`StepOptions`](crate::StepOptions), and records nothing of its own,
+    /// so either one runs it again.
+    ///
+    /// Only a panic that unwinds can be recorded. In a program built with `panic = "abort"` it ends
+    /// the process, and the workflow is recovered as after any crash.
+    #[error("the workflow {workflow_id} panicked: {message}")]
+    WorkflowPanic {
+        /// The workflow that panicked.
+        workflow_id: String,
+        /// What the panic said.
+        message: String,
+    },
+
     /// A workflow failed with an error stored portably: `{name, message, code, data}`.
     ///
     /// The shape every DBOS SDK writes a portable workflow's error in, so this is how an error
@@ -810,6 +828,13 @@ impl<E> Error<E> {
                 workflow_id,
                 message,
             } => Error::WorkflowFailed {
+                workflow_id,
+                message,
+            },
+            Error::WorkflowPanic {
+                workflow_id,
+                message,
+            } => Error::WorkflowPanic {
                 workflow_id,
                 message,
             },

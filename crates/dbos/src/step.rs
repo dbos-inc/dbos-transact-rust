@@ -320,6 +320,10 @@ where
 /// down would burn the whole policy before the first useful attempt. Any other system-database
 /// failure is the step's own error.
 ///
+/// **Nor is a panic.** A body that panics ends the whole workflow with
+/// [`Error::WorkflowPanic`](crate::Error::WorkflowPanic), whatever attempts remain and without
+/// asking [`should_retry`](StepOptions::should_retry), and nothing is recorded at the step.
+///
 /// **A step whose record cannot be written fails with the record's failure.** When the result
 /// cannot be recorded after the body ran, the step returns what the system database said, and
 /// nothing is recorded at its position.

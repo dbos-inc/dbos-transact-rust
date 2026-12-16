@@ -35,6 +35,7 @@ use serde_json::value::RawValue;
 use serde_json::{Map, Value};
 
 use crate::error::{DurableError, EngineOnly, Error, Result};
+use crate::panics::{catch_call, panic_message};
 use crate::sysdb::types::EncodedValue;
 
 mod non_finite;
@@ -133,12 +134,18 @@ pub trait CustomSerializer: Send + Sync + std::fmt::Debug {
     fn name(&self) -> &str;
 
     /// Encodes one value.
+    ///
+    /// A panic is taken as refusing the value, as an error is.
     fn serialize(
         &self,
         value: Payload<'_>,
     ) -> std::result::Result<String, Box<dyn std::error::Error + Send + Sync>>;
 
     /// Decodes `text`, which this serializer wrote, by handing a deserializer for it to `into`.
+    ///
+    /// Return an error for text it cannot read: unlike one in [`serialize`](Self::serialize), a
+    /// panic here is not taken as an error. In a workflow it ends the workflow, as any panic there
+    /// does; anywhere else it reaches the caller.
     fn deserialize(
         &self,
         text: &str,
@@ -507,14 +514,21 @@ pub(crate) fn encode<T: Serialize, E>(
 ) -> Result<String, E> {
     match encoding {
         PayloadEncoding::Custom(custom) => {
-            let text = custom
-                .serialize(Payload(value))
-                .map_err(|error| Error::Serialization {
-                    what: what.into(),
-                    message: error.to_string(),
-                    source: None,
-                })?;
-            refuse_nul(text, what)
+            // A panic is a refusal, so that a row can still end: the stand-in for a value this
+            // refuses goes through the same serializer, which may panic on that too.
+            let message = match catch_call(|| custom.serialize(Payload(value))) {
+                Ok(Ok(text)) => return refuse_nul(text, what),
+                Ok(Err(error)) => error.to_string(),
+                Err(payload) => match panic_message(&*payload) {
+                    Some(message) => format!("the serializer panicked: {message}"),
+                    None => "the serializer panicked".to_owned(),
+                },
+            };
+            Err(Error::Serialization {
+                what: what.into(),
+                message,
+                source: None,
+            })
         }
         PayloadEncoding::Native | PayloadEncoding::Portable => {
             let mode = if matches!(encoding, PayloadEncoding::Native) {
