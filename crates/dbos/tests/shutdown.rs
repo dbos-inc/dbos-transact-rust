@@ -381,6 +381,66 @@ async fn a_workflow_that_outlasts_the_timeout_is_cancelled_and_recovered() {
     dbos.shutdown().await;
 }
 
+/// **A workflow that panics as shutdown drops it is interrupted like any other**: its caller gets
+/// the error rather than the panic, and its row stays `PENDING` for recovery.
+#[dbos_test_support::test]
+async fn a_panic_as_shutdown_drops_a_workflow_is_an_interruption() {
+    /// Panics as it is dropped.
+    struct Explodes;
+
+    impl Drop for Explodes {
+        fn drop(&mut self) {
+            if !std::thread::panicking() {
+                panic!("dropped");
+            }
+        }
+    }
+
+    let db = test_database().await;
+    let dbos = DBOS::new(config("exploding-shutdown-app", &db));
+    let reached = Arc::new(tokio::sync::Notify::new());
+    let holds = dbos
+        .register_workflow("holds", {
+            let reached = Arc::clone(&reached);
+            move |_: ()| {
+                let reached = Arc::clone(&reached);
+                async move {
+                    let _explodes = Explodes;
+                    reached.notify_one();
+                    std::future::pending::<Result<(), Error>>().await
+                }
+            }
+        })
+        .unwrap();
+    dbos.launch().await.expect("launch failed");
+
+    let id = "explodes-at-shutdown";
+    let handle = holds
+        .start_with(
+            (),
+            StartOptions {
+                workflow_id: Some(id),
+                ..StartOptions::default()
+            },
+        )
+        .await
+        .expect("start failed");
+    dbos::__rt::timeout(DEADLINE, reached.notified())
+        .await
+        .expect("the workflow never began");
+    dbos::__rt::timeout(DEADLINE, dbos.shutdown())
+        .await
+        .expect("shutdown never returned");
+
+    let err = handle.result().await.expect_err("the workflow finished");
+    assert!(
+        matches!(&err, Error::Interrupted { workflow_id } if workflow_id == id),
+        "{err:?}"
+    );
+    let row = reader(&db).await.get_workflow(id).await.unwrap().unwrap();
+    assert_eq!(row.status, WorkflowState::Pending);
+}
+
 /// A caller that stops waiting for shutdown does not stop the shutdown: the drain goes on, the
 /// workflow finishes, and the instance ends up shut down rather than half-stopped.
 #[dbos_test_support::test]

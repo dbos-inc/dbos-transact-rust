@@ -314,16 +314,16 @@ where
 /// error. What is left is one from outside its poll, such as a value the body held that panics as
 /// shutdown's abort drops it. Nothing is recorded then and the row stays `PENDING`, the same as
 /// after a crash, but it must not be *silent*. The task parks the panic in its
-/// [`JoinHandle`](crate::rt::JoinHandle), and a caller that dropped its future never joins it, so without this the only evidence would be the
-/// panic hook's stderr line: no workflow id, nothing about the durable consequence.
+/// [`JoinHandle`](crate::rt::JoinHandle), and a caller that dropped its future never joins it, so
+/// without this the only evidence would be the panic hook's stderr line: no workflow id, nothing
+/// about the durable consequence.
 ///
 /// A drop guard because the unwind is the only place the case can be observed: an async block's
-/// live locals are dropped as the panic unwinds out of `poll`, with `std::thread::panicking()`
-/// true, and the workflow span still entered.
+/// live locals are dropped as the panic unwinds through it, with `std::thread::panicking()` true.
 ///
 /// `panicking()` is the whole of the discrimination, which is why there is nothing to defuse. The
-/// guard is dropped on every path — completion, panic, and the abort that shutdown issues — and
-/// only the middle one is inside an unwind.
+/// guard is dropped on every path, and an execution that completes, or that shutdown's abort drops
+/// without a panic, is not inside an unwind.
 struct PanicLog<'a> {
     workflow_id: &'a str,
 }
@@ -2520,10 +2520,8 @@ fn panicked(
             workflow_id: workflow_id.to_owned(),
         });
     }
-    tracing::error!(
-        panic = message,
-        "the workflow body panicked; the panic is recorded as the workflow's error"
-    );
+    // Not that it is recorded: the execution may be suspended or superseded, or the write may fail.
+    tracing::error!(panic = message, "the workflow body panicked");
     let panic: Error = Error::WorkflowPanic {
         workflow_id: workflow_id.to_owned(),
         message: message.to_owned(),

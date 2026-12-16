@@ -333,11 +333,12 @@ pub enum Error<E = EngineOnly> {
         workflow_id: String,
     },
 
-    /// The workflow was cancelled by shutdown while this caller was waiting for it.
+    /// The workflow was cancelled by shutdown while this caller was waiting for it, or the task
+    /// running it panicked outside its body.
     ///
     /// Its row stays `PENDING`, so a later executor recovers it. Nothing was lost; this caller
     /// simply stopped being the one waiting.
-    #[error("the workflow {workflow_id} was interrupted by shutdown and left PENDING")]
+    #[error("the workflow {workflow_id} was interrupted and left PENDING")]
     Interrupted {
         /// The workflow that was interrupted.
         workflow_id: String,
@@ -1092,8 +1093,8 @@ impl Error<EngineOnly> {
 /// interrupted rather than wrong.
 #[derive(Debug)]
 pub(crate) enum Failure {
-    /// The workflow's own failure, encoded as the workflow's row records it. This is what the
-    /// error column holds and what a replay decodes.
+    /// The workflow's own failure, an error it returned or its panic, encoded as the workflow's row
+    /// records it. This is what the error column holds and what a replay decodes.
     Recorded(EncodedError),
     /// One of ours. Never recorded as the workflow's outcome.
     Control(Error<EngineOnly>),

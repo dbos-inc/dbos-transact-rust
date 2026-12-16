@@ -366,3 +366,51 @@ async fn declining_mid_policy_keeps_the_earlier_failures() {
 
     dbos.shutdown().await;
 }
+
+/// **A step that panics is not retried**, whatever attempts it has left, and `should_retry` is not
+/// asked: the panic ends the workflow.
+#[tokio::test]
+async fn a_step_that_panics_is_not_retried() {
+    let db = test_database().await;
+    let dbos = DBOS::new(config("panicking-step-app", &db));
+    let calls = Arc::new(AtomicU32::new(0));
+    let asked = Arc::new(AtomicU32::new(0));
+    let workflow = dbos
+        .register_workflow("panics-in-a-step", {
+            let (calls, asked) = (Arc::clone(&calls), Arc::clone(&asked));
+            move |()| {
+                let (calls, asked) = (Arc::clone(&calls), Arc::clone(&asked));
+                async move {
+                    let options = StepOptions {
+                        max_attempts: 3,
+                        interval: Duration::from_millis(1),
+                        ..Default::default()
+                    }
+                    .should_retry(move |_| {
+                        asked.fetch_add(1, Ordering::SeqCst);
+                        true
+                    });
+                    dbos::step_with("explodes", options, || {
+                        let calls = Arc::clone(&calls);
+                        async move {
+                            calls.fetch_add(1, Ordering::SeqCst);
+                            if dbos::step_id().is_some() {
+                                panic!("a bug in a step");
+                            }
+                            Ok::<(), Error>(())
+                        }
+                    })
+                    .await
+                }
+            }
+        })
+        .unwrap();
+    dbos.launch().await.expect("launch failed");
+
+    let error = workflow.run(()).await.expect_err("the workflow succeeded");
+    assert!(matches!(error, Error::WorkflowPanic { .. }), "{error:?}");
+    assert_eq!(calls.load(Ordering::SeqCst), 1, "the step ran again");
+    assert_eq!(asked.load(Ordering::SeqCst), 0, "should_retry was asked");
+
+    dbos.shutdown().await;
+}
