@@ -7,9 +7,10 @@
 
 ---
 
-> [!WARNING]
-> **Pre-production release.** DBOS Transact for Rust 0.6 is a pre-production release, and isn't
-> yet supported for production use. Its API may still change in breaking ways between releases.
+> [!NOTE]
+> **DBOS Transact for Rust 0.7 is expected to be the final release before 1.0.** We don't
+> expect further breaking changes before 1.0, after which DBOS for Rust will follow a
+> [standard SemVer deprecation policy](https://semver.org/#how-should-i-handle-deprecating-functionality).
 
 ## What is DBOS?
 
