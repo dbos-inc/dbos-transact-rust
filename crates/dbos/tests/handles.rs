@@ -13,7 +13,7 @@ use dbos::sysdb::postgres::{PostgresSystemDatabase, Settings};
 use dbos::sysdb::types::{WorkflowState, WorkflowStatus};
 use dbos::{Config, DBOS, EngineOnly, Error, RewindOptions, RunOptions, StartOptions};
 
-use dbos_test_support::{TestDatabase, test_database};
+use dbos_test_support::{GetWorkflow, TestDatabase, test_database};
 
 const DEADLINE: Duration = Duration::from_secs(60);
 

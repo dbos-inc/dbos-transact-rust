@@ -23,7 +23,7 @@ use dbos::{
 };
 use sqlx::Row;
 
-use dbos_test_support::{TestDatabase, test_database};
+use dbos_test_support::{GetWorkflow, TestDatabase, test_database};
 
 /// Nothing legitimate takes this long, so a hang fails fast instead of holding CI.
 const DEADLINE: Duration = Duration::from_secs(60);

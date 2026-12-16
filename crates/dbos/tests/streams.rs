@@ -11,7 +11,7 @@ use dbos::{
 };
 use tokio::sync::Notify;
 
-use dbos_test_support::{TestDatabase, owner_token, test_database};
+use dbos_test_support::{GetWorkflow, TestDatabase, owner_token, test_database};
 
 const DEADLINE: Duration = Duration::from_secs(60);
 

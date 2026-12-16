@@ -22,7 +22,7 @@ use dbos::{
     SendMessage, SendOptions, ShutdownOptions, StartOptions, WorkflowRef,
 };
 
-use dbos_test_support::{TestDatabase, test_database};
+use dbos_test_support::{GetWorkflow, TestDatabase, test_database};
 
 const DEADLINE: Duration = Duration::from_secs(60);
 const HOUR: Duration = Duration::from_secs(60 * 60);

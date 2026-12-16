@@ -52,8 +52,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
-use dbos::sysdb::DEFAULT_SCHEMA;
 use dbos::sysdb::migrations::quote_identifier;
+use dbos::sysdb::types::{WorkflowFilter, WorkflowStatus};
+use dbos::sysdb::{DEFAULT_SCHEMA, SystemDatabase};
 use sqlx::AssertSqlSafe;
 use sqlx::ConnectOptions;
 use sqlx::postgres::PgConnectOptions;
@@ -1830,9 +1831,31 @@ pub async fn sharded_schema_state(pool: &sqlx::PgPool) -> (i64, i64) {
     (version, tables)
 }
 
+/// Reads one workflow by its id, for a test that checks what a row holds.
+pub trait GetWorkflow {
+    /// The workflow, payloads included, or `None` if there is no such id.
+    fn get_workflow(
+        &self,
+        workflow_id: &str,
+    ) -> impl Future<Output = Result<Option<WorkflowStatus>, dbos::sysdb::Error>> + Send;
+}
+
+impl<S: SystemDatabase + ?Sized> GetWorkflow for S {
+    async fn get_workflow(
+        &self,
+        workflow_id: &str,
+    ) -> Result<Option<WorkflowStatus>, dbos::sysdb::Error> {
+        let filter = WorkflowFilter {
+            workflow_ids: vec![workflow_id],
+            ..WorkflowFilter::default()
+        };
+        Ok(self.list_workflows(&filter, None).await?.pop())
+    }
+}
+
 /// The token of the execution that owns `workflow_id` now, which a test writing as that
 /// execution presents. Panics if no execution owns it.
-pub async fn owner_token(sys: &dyn dbos::sysdb::SystemDatabase, workflow_id: &str) -> String {
+pub async fn owner_token(sys: &dyn SystemDatabase, workflow_id: &str) -> String {
     sys.get_workflow(workflow_id)
         .await
         .expect("could not read the workflow")

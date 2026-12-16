@@ -21,7 +21,7 @@ use dbos::{
     SendMessage, SendOptions, SerializationFormat, StartOptions, Timeout, WorkflowHandle,
     WorkflowIdReusePolicy,
 };
-use dbos_test_support::{TestDatabase, raw_database, skewed_database, test_database};
+use dbos_test_support::{GetWorkflow, TestDatabase, raw_database, skewed_database, test_database};
 
 /// A client for `db`, acting for `app_name`.
 async fn client(app_name: &str, db: &TestDatabase) -> Client {

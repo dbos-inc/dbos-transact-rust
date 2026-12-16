@@ -15,14 +15,14 @@ use dbos::__enterprise::{
 };
 use dbos::sysdb::postgres::{PostgresSystemDatabase, Settings};
 use dbos::sysdb::types::WorkflowState;
-use dbos::sysdb::{BackendError, BackendErrorKind, SystemDatabase};
+use dbos::sysdb::{BackendError, BackendErrorKind};
 use dbos::{
     Config, CustomSerializer, DBOS, EnqueueOptions, Enterprise, Error, Payload, PayloadSlot,
     QualifiedWorkflowName, ScheduleSpec, ScheduledWorkflowInput, SerializationFormat, Serializer,
     StartOptions, WorkflowOptions,
 };
 
-use dbos_test_support::{TestDatabase, test_database};
+use dbos_test_support::{GetWorkflow, TestDatabase, test_database};
 
 /// Nothing legitimate here takes this long, so a hang fails fast instead of holding CI.
 const DEADLINE: Duration = Duration::from_secs(60);

@@ -1326,7 +1326,7 @@ impl DbConnection {
     ) -> Result<bool> {
         let existing = self
             .sysdb()
-            .get_workflow(workflow_id)
+            .get_workflow_status(workflow_id, None)
             .await
             .map_err(Error::from_sysdb)?;
         if existing.is_some() {
