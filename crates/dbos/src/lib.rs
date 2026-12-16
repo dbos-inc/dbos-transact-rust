@@ -39,8 +39,10 @@
 //!
 //! #[tokio::main]
 //! async fn main() -> dbos::Result<()> {
-//!     let mut config = Config::from_env("dbos-starter");
-//!     config.app_version = Some("0.1.0".to_owned());
+//!     let config = Config {
+//!         app_version: Some("0.1.0".to_owned()),
+//!         ..Config::from_env("dbos-starter")
+//!     };
 //!     let dbos = DBOS::new(config);
 //!
 //!     // Register workflows before launching, so that recovery can find them.
