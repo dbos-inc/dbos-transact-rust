@@ -551,8 +551,10 @@ pub use wait::{join_workflows, select_workflow, select_workflow_suspend};
 /// meets an unexpected step is returned the same way, unrecorded, and ends the workflow `ERROR`. An
 /// application error is the branch's own recorded outcome, and winning with one is recorded and
 /// replayed like any other win. So is winning with a database failure, except that one the branch
-/// did not record (a receive's, say, or one that kept a step from writing its record) leaves nothing
-/// for a replay to read: the replay runs that branch again, without the others.
+/// did not record (a receive's, say, or one that kept a step from writing its record) leaves
+/// nothing for a replay to read: the replay runs that branch again, without the others. It may
+/// answer differently, and nothing bounds it: a branch that raced a [`sleep`](sleep()) for its
+/// timeout can wait forever, so give a call that can wait a timeout of its own.
 ///
 /// **Every branch fails the same way, and is made to say so before the race.** The branches are
 /// tied to one error type when they are pushed, which is at the build — so `map_err` on an arm's

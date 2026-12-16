@@ -10182,8 +10182,9 @@ mod tests {
     };
     use crate::sysdb::lock_keys::advisory_lock_key;
     use crate::sysdb::types::{
-        ChildStartFailed, EncodedValue, ErrorRecord, NewWorkflow, Outcome, StepCaller, StepCodec,
-        StepTiming, Timestamp, WorkflowIdReusePolicy, WorkflowState, decode_step_value,
+        ChildStartFailed, EncodedValue, ErrorRecord, NewQueue, NewWorkflow, OnExistingQueue,
+        Outcome, StepCaller, StepCodec, StepTiming, Timestamp, WorkflowIdReusePolicy,
+        WorkflowState, decode_step_value,
     };
     use crate::sysdb::{BackendError, BackendErrorKind, Error, SystemDatabase};
     use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
@@ -12405,6 +12406,98 @@ mod tests {
         assert!(cursor_of(&fresh, "queue-a", "key-b").is_none());
         for (id, created_at) in created_at_by_id(&pool, "cross-diag").await {
             assert!((before..future).contains(&created_at), "{id}: {created_at}");
+        }
+    }
+
+    /// **A partitioned sweep takes a lock a peer holds for a race it lost, not a failure**: it
+    /// returns what the batches before it claimed, and doesn't warn. Any other failure of a later
+    /// batch also leaves those claims to be returned, with a warning.
+    ///
+    /// The database raises each code, so this covers how it is classified too.
+    #[tokio::test]
+    async fn a_batch_a_peer_locked_ends_the_sweep_without_a_warning() {
+        let db = dbos_test_support::test_database().await;
+        if matches!(db.backend(), dbos_test_support::Backend::Cockroach) {
+            eprintln!("skipped on CockroachDB: SKIP LOCKED may under-deliver");
+            return;
+        }
+        let pool = db.pool().await;
+        // Batches of one, so a sweep over two partitions runs two.
+        let sys = PostgresSystemDatabase::from_pool(
+            pool.clone(),
+            &Settings {
+                partition_batch_size: std::num::NonZeroUsize::new(1).unwrap(),
+                ..Settings::default()
+            },
+        );
+
+        for (code, warnings) in [("55P03", 0), ("42501", 1)] {
+            // Unique, because hooks are process-wide and tests run side by side.
+            let name = format!("sweep-{code}-{}", uuid::Uuid::new_v4());
+            sys.upsert_queue(
+                &NewQueue {
+                    partition_concurrency: Some(1),
+                    ..NewQueue::new(&name)
+                },
+                OnExistingQueue::Update,
+            )
+            .await
+            .unwrap();
+            let queue = sys.get_queue(&name).await.unwrap().unwrap();
+            for partition in ["p0", "p1"] {
+                sys.init_workflow(
+                    &NewWorkflow {
+                        queue_name: Some(&name),
+                        queue_partition_key: Some(partition),
+                        application_version: Some("v1"),
+                        ..NewWorkflow::new(&format!("{code}-{partition}"))
+                    },
+                    None,
+                    WorkflowIdReusePolicy::ReturnExisting,
+                )
+                .await
+                .unwrap();
+            }
+
+            let batches = std::sync::Arc::new(AtomicUsize::new(0));
+            let failing =
+                crate::test_hooks::on(crate::test_hooks::points::PARTITION_CLAIM, name.as_str(), {
+                    let pool = pool.clone();
+                    move || {
+                        let second = batches.fetch_add(1, Ordering::SeqCst) == 1;
+                        let pool = pool.clone();
+                        async move {
+                            if second {
+                                sqlx::raw_sql(AssertSqlSafe(format!(
+                                    "DO $$ BEGIN RAISE EXCEPTION 'injected' \
+                                     USING ERRCODE = '{code}'; END $$"
+                                )))
+                                .execute(&pool)
+                                .await?;
+                            }
+                            Ok(())
+                        }
+                    }
+                });
+            let log = crate::log_capture::capture();
+            let started = sys
+                .start_queued_partitioned_workflows(&queue, "exec-1", "v1", "claim", None)
+                .await
+                .expect("the first batch's claim should be returned");
+            assert_eq!(failing.fired(), 2, "{code}");
+            assert_eq!(started, [format!("{code}-p0")]);
+            assert_eq!(
+                log.matching(tracing::Level::DEBUG, "a peer won a batch")
+                    .len(),
+                1 - warnings,
+                "{code}"
+            );
+            assert_eq!(
+                log.matching(tracing::Level::WARN, "stopping a partitioned sweep")
+                    .len(),
+                warnings,
+                "{code}"
+            );
         }
     }
 

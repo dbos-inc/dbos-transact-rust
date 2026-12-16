@@ -1404,6 +1404,62 @@ async fn a_killed_connection_is_waited_out() {
     );
 }
 
+/// **A lock timeout fails the call at once**, with nothing written: another session holds the
+/// workflow's row for as long as the test runs, so a call that retried would never return.
+#[tokio::test]
+async fn a_lock_timeout_is_returned_at_once() {
+    let db = test_database().await;
+    let holder = PostgresSystemDatabase::from_pool(db.pool().await, &Settings::default());
+    holder
+        .init_workflow(
+            &workflow("wf-locked"),
+            None,
+            WorkflowIdReusePolicy::ReturnExisting,
+        )
+        .await
+        .unwrap();
+    let owner = owner_token(&holder, "wf-locked").await;
+    let pool = db
+        .pool_options()
+        .connect_with(db.options().options([("lock_timeout", "100ms")]))
+        .await
+        .expect("failed to connect");
+    let sys = PostgresSystemDatabase::from_pool(pool, &Settings::default());
+
+    let locking = db.pool().await;
+    let mut lock = locking.begin().await.unwrap();
+    sqlx::query(
+        r#"SELECT 1 FROM "dbos"."workflow_status" WHERE workflow_uuid = 'wf-locked' FOR UPDATE"#,
+    )
+    .execute(&mut *lock)
+    .await
+    .unwrap();
+
+    let caller = support::step_caller("wf-locked", 0, &owner);
+    let refused = tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        sys.set_event(caller, "key", "1", None),
+    )
+    .await
+    .expect("the lock timeout was retried");
+    assert!(
+        matches!(
+            &refused,
+            Err(Error::Backend(BackendError { sqlstate, kind: BackendErrorKind::Other, .. }))
+                if sqlstate.as_deref() == Some("55P03")
+        ),
+        "{refused:?}"
+    );
+
+    lock.rollback().await.unwrap();
+    assert!(!is_recorded(&holder, "wf-locked", 0).await);
+    assert_eq!(
+        sys.set_event(caller, "key", "1", None).await,
+        Ok(()),
+        "the call made again, once the lock is free"
+    );
+}
+
 /// The same kill, met by a query on the pool, which nothing retries, is a connection failure.
 ///
 /// This is the guard on the test above. If `kill_connections` stopped landing — a driver change,

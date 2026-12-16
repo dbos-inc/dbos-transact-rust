@@ -50,8 +50,8 @@ pub enum Error {
         /// Which part disagreed, and how.
         detail: String,
     },
-    /// A workflow with this id already exists, and the caller asked for a new one with
-    /// [`WorkflowIdReusePolicy::Reject`](super::types::WorkflowIdReusePolicy::Reject).
+    /// A workflow with this id already exists, and the caller asked for a new one: a start with
+    /// [`WorkflowIdReusePolicy::Reject`](super::types::WorkflowIdReusePolicy::Reject), or a fork.
     ///
     /// Raised whatever the existing workflow's status, finished included, and before anything is
     /// written. An answer rather than a failure, so it is never retried.

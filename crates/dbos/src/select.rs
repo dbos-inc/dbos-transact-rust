@@ -337,9 +337,9 @@ pub async fn record_select<E: DurableError>(recording: Recording, winner: usize)
 /// Any other error is different and is left where it is, for the arm. Nearly always the branch
 /// recorded it under its own id, so recording that branch as the winner is a faithful account and a
 /// replay reproduces it. **The exception is a database failure the branch did not record**: one of
-/// its own checkpoint, or of a call that records none, such as a receive. The branch wins with it all
-/// the same, so a replay polls that branch alone, runs it again, and may hand the arm another answer.
-/// The same call outside a race is replayed the same way.
+/// its own checkpoint, or of a call that records none, such as a receive. The branch wins with it
+/// all the same, so a replay polls that branch alone and runs it again. It may hand the arm another
+/// answer, and with no other branch to bound it, it may wait forever.
 ///
 /// Answers `None` where the slot holds anything else, leaving it in place for the arm.
 pub fn control_error<T, E>(slot: &mut Option<Result<T, E>>) -> Option<Error<E>> {
@@ -996,6 +996,73 @@ mod tests {
             [(2, "DBOS.selectStep".to_owned())],
             "the winner's record alone"
         );
+
+        dbos.shutdown().await;
+    }
+
+    /// **A replay of a race won by a failure nothing recorded runs the winner again, alone.** The
+    /// receive fails and wins, and its step has no record, so the replay receives for real and hands
+    /// the arm the message. The other branch, ready at once on the replay, is never polled.
+    #[tokio::test]
+    async fn a_race_won_by_an_unrecorded_failure_replays_the_winner_alone() {
+        use crate::sysdb::{BackendError, BackendErrorKind};
+
+        // Unique, because hooks are process-wide and tests run side by side.
+        let id = format!("wf-unrecorded-win-{}", uuid::Uuid::new_v4());
+        let (dbos, _db) = workflow(&id).await;
+        dbos.send(&id, &7u32).await.expect("send failed");
+        let failing = crate::test_hooks::fail_once(
+            crate::test_hooks::points::RECV_POLL,
+            &id,
+            crate::sysdb::Error::Backend(BackendError {
+                message: "injected: canceling statement due to statement timeout".to_owned(),
+                sqlstate: Some("57014".to_owned()),
+                kind: BackendErrorKind::Other,
+            }),
+        );
+        let other_ran = Arc::new(AtomicU32::new(0));
+
+        let race = |replay: bool| {
+            let other_ran = Arc::clone(&other_ran);
+            Ctx::scope(ctx(&dbos, &id), async move {
+                let answer: crate::Result<Option<u32>> = crate::select_step! {
+                    message = crate::recv::<u32, crate::EngineOnly>(
+                        None,
+                        std::time::Duration::from_secs(60),
+                    ) => message.unwrap_or(None),
+                    other = step("other", move || {
+                        let other_ran = Arc::clone(&other_ran);
+                        async move {
+                            if !replay {
+                                std::future::pending::<()>().await;
+                            }
+                            other_ran.fetch_add(1, Ordering::SeqCst);
+                            Ok::<_, crate::Error>(0u32)
+                        }
+                    }) => other.ok(),
+                };
+                answer
+            })
+        };
+
+        assert_eq!(race(false).await.unwrap(), None, "the failure won");
+        assert_eq!(failing.fired(), 1);
+        let recorded = steps(&dbos, &id).await;
+        assert!(
+            recorded.iter().all(|(step_id, _)| *step_id != 0),
+            "the receive's failure was recorded: {recorded:?}"
+        );
+        assert!(
+            recorded.iter().any(|(_, name)| name == "DBOS.selectStep"),
+            "the race recorded no winner: {recorded:?}"
+        );
+
+        assert_eq!(
+            race(true).await.unwrap(),
+            Some(7),
+            "the replay receives the message"
+        );
+        assert_eq!(other_ran.load(Ordering::SeqCst), 0, "only the winner runs");
 
         dbos.shutdown().await;
     }

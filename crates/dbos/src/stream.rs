@@ -644,7 +644,10 @@ where
                     self.ended = true;
                     return Ok(None);
                 }
-                // Ids are taken in order, so once one has no record, none after it does.
+                // Ids are taken in order, so a read with no record is normally where the first run
+                // stopped, and later reads needn't look. The exception is a read that failed
+                // unrecorded and that the workflow handled: later steps may have records, and
+                // this reader, having skipped them, meets them only when it writes its own.
                 None => self.replaying = placement.step_position().is_none(),
             }
         }
