@@ -313,6 +313,7 @@ async fn poll_queue(executor: Arc<Executor>, name: String, queues: Queues, runni
     // Started from the queue's own interval, then adapted. Held across iterations, which is the
     // point: a contended queue stays backed off rather than rediscovering the contention.
     let mut interval = DEFAULT_POLLING_INTERVAL;
+    let wake = executor.queue_wake(&name);
 
     loop {
         // Checked before the first pass too: the supervisor may spawn a worker after shutdown has
@@ -338,6 +339,12 @@ async fn poll_queue(executor: Arc<Executor>, name: String, queues: Queues, runni
         let ceiling = floor.max(MAX_POLLING_INTERVAL);
         interval = interval.clamp(floor, ceiling);
 
+        // Register interest before polling so a wake hint arriving during `poll_once` triggers an
+        // immediate follow-up pass rather than being missed.
+        let notified = wake.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+
         let polled = poll_once(&executor, &queue, &running).await;
         tracing::trace!(claims = polled.claims, "polled the queue");
         let backs_off = polled.contention.is_some_and(Contention::backs_off);
@@ -347,8 +354,14 @@ async fn poll_queue(executor: Arc<Executor>, name: String, queues: Queues, runni
         } else {
             interval.mul_f64(SCALEBACK_FACTOR).max(floor)
         };
-        if !executor.sleep_unless_stopping(jitter(interval)).await {
-            return;
+        match executor.wait_for_queue(jitter(interval), notified).await {
+            None => return,
+            Some(true) => {
+                if !backs_off {
+                    interval = floor;
+                }
+            }
+            Some(false) => {}
         }
     }
 }
