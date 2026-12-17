@@ -1,6 +1,6 @@
 <div align="center">
 
-# DBOS Transact: Lightweight Durable Workflows
+# DBOS Transact: Postgres-Native Durable Execution
 
 #### [Documentation](https://docs.dbos.dev/rust/programming-guide) &nbsp;&nbsp;•&nbsp;&nbsp; [API reference](https://docs.rs/dbos) &nbsp;&nbsp;•&nbsp;&nbsp;  [Examples](https://docs.dbos.dev/examples) &nbsp;&nbsp;•&nbsp;&nbsp; [Github](https://github.com/dbos-inc) &nbsp;&nbsp;•&nbsp;&nbsp; [Discord](https://discord.com/invite/jsmC6pXGgX)
 </div>
@@ -14,7 +14,7 @@
 
 ## What is DBOS?
 
-DBOS provides lightweight durable workflows built on top of Postgres.
+DBOS is an open-source Rust library for Postgres-native durable execution.
 Essentially, it helps you write long-lived, reliable code that can survive crashes, restarts, and failures without losing state or duplicating work.
 
 As your workflows run, DBOS checkpoints each step they take in a Postgres database.
@@ -27,15 +27,16 @@ This library contains all you need to add durable workflows to your program: the
 Because it's just a library, you can incrementally add it to your projects.
 And because it's built on Postgres, it natively supports all the tooling you're familiar with (backups, GUIs, CLI tools) and works with any Postgres provider.
 
-## Writing workflows
+## Getting started
 
-A workflow body must be deterministic: a recovery runs it again and replays what each durable call
-recorded, so it has to reach the same calls in the same order. Non-deterministic values belong in
-steps, and plain races, timeouts, spawns and completion-order streams over durable calls aren't
-supported in a workflow body. The crate docs list [what isn't supported and what to use
-instead](https://docs.rs/dbos/latest/dbos/#determinism-in-workflows), on every runtime.
+To get started, follow the [quickstart](https://docs.dbos.dev/quickstart) to install this open-source library and connect it to a Postgres database.
+Then, check out the [programming guide](https://docs.dbos.dev/rust/programming-guide) to learn how to build with durable execution.
 
-## Try the demo apps
+## Documentation
+
+[https://docs.dbos.dev](https://docs.dbos.dev)
+
+## Examples
 
 The [demo apps](https://github.com/dbos-inc/dbos-demo-apps/tree/main/rust) are in their own repository:
 
