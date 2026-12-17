@@ -1098,7 +1098,7 @@ async fn a_waiter_that_never_finishes_does_not_starve_the_others() {
 /// A wait on a closed handle reports rather than hanging, including one parked on a polling permit.
 ///
 /// Run at a cap of one with the permit held by the waiter itself. Closing the pool is enough on its
-/// own: every in-flight poll then fails permanently and releases its permit, so the limiter needs
+/// own: every in-flight poll then fails for good and releases its permit, so the limiter needs
 /// no close of its own.
 #[tokio::test]
 async fn a_wait_on_a_closed_handle_reports_rather_than_hanging() {
@@ -1278,8 +1278,8 @@ async fn the_trait_is_object_safe() {
 
 /// A rejected statement comes back at once, with the SQLSTATE the database gave.
 ///
-/// The timeout is the assertion that matters. `42P01 undefined_table` classified as anything
-/// but permanent would be retried for ever, and this test would hang rather than fail — so it
+/// The timeout is the assertion that matters. `42P01 undefined_table` classified as a
+/// connection failure would be retried for ever, and this test would hang rather than fail, so it
 /// is given a deadline far shorter than the one-second first backoff.
 #[tokio::test]
 async fn a_rejected_statement_is_not_retried() {
@@ -1299,18 +1299,18 @@ async fn a_rejected_statement_is_not_retried() {
         sys.get_workflow("wf-1"),
     )
     .await
-    .expect("a permanent failure was retried instead of being returned");
+    .expect("the failure was retried instead of being returned");
 
     match result {
         Err(Error::Backend(e)) => {
-            assert_eq!(e.kind, BackendErrorKind::Permanent);
+            assert_eq!(e.kind, BackendErrorKind::Other);
             assert_eq!(
                 e.sqlstate.as_deref(),
                 Some("42P01"),
                 "the SQLSTATE should survive onto the error, got {e:?}",
             );
         }
-        other => panic!("expected a permanent backend error, got {other:?}"),
+        other => panic!("expected a backend error, got {other:?}"),
     }
 }
 
@@ -1404,6 +1404,62 @@ async fn a_killed_connection_is_waited_out() {
     );
 }
 
+/// **A lock timeout fails the call at once**, with nothing written: another session holds the
+/// workflow's row for as long as the test runs, so a call that retried would never return.
+#[tokio::test]
+async fn a_lock_timeout_is_returned_at_once() {
+    let db = test_database().await;
+    let holder = PostgresSystemDatabase::from_pool(db.pool().await, &Settings::default());
+    holder
+        .init_workflow(
+            &workflow("wf-locked"),
+            None,
+            WorkflowIdReusePolicy::ReturnExisting,
+        )
+        .await
+        .unwrap();
+    let owner = owner_token(&holder, "wf-locked").await;
+    let pool = db
+        .pool_options()
+        .connect_with(db.options().options([("lock_timeout", "100ms")]))
+        .await
+        .expect("failed to connect");
+    let sys = PostgresSystemDatabase::from_pool(pool, &Settings::default());
+
+    let locking = db.pool().await;
+    let mut lock = locking.begin().await.unwrap();
+    sqlx::query(
+        r#"SELECT 1 FROM "dbos"."workflow_status" WHERE workflow_uuid = 'wf-locked' FOR UPDATE"#,
+    )
+    .execute(&mut *lock)
+    .await
+    .unwrap();
+
+    let caller = support::step_caller("wf-locked", 0, &owner);
+    let refused = tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        sys.set_event(caller, "key", "1", None),
+    )
+    .await
+    .expect("the lock timeout was retried");
+    assert!(
+        matches!(
+            &refused,
+            Err(Error::Backend(BackendError { sqlstate, kind: BackendErrorKind::Other, .. }))
+                if sqlstate.as_deref() == Some("55P03")
+        ),
+        "{refused:?}"
+    );
+
+    lock.rollback().await.unwrap();
+    assert!(!is_recorded(&holder, "wf-locked", 0).await);
+    assert_eq!(
+        sys.set_event(caller, "key", "1", None).await,
+        Ok(()),
+        "the call made again, once the lock is free"
+    );
+}
+
 /// The same kill, met by a query on the pool, which nothing retries, is a connection failure.
 ///
 /// This is the guard on the test above. If `kill_connections` stopped landing — a driver change,
@@ -1434,6 +1490,158 @@ async fn a_killed_connection_is_a_connection_failure() {
         ),
         other => panic!("expected a connection error, got {other:?}"),
     }
+}
+
+/// **A login the server refuses is waited out**, as while a password is rotated: the call goes on
+/// once the server accepts it. Connecting in the first place isn't, so a wrong password fails at
+/// launch.
+#[tokio::test]
+async fn a_refused_login_is_waited_out() {
+    use sqlx::Executor;
+
+    let db = test_database().await;
+    if matches!(db.backend(), Backend::Cockroach) {
+        eprintln!("skipped on CockroachDB: the test server runs insecure, and checks no password");
+        return;
+    }
+    let mut admin = db.admin_connection().await;
+    // Unique, because roles belong to the server, which the tests share.
+    let role = format!("rotated_{}", uuid::Uuid::new_v4().simple());
+    admin
+        .execute(sqlx::AssertSqlSafe(format!(
+            "CREATE ROLE {role} SUPERUSER LOGIN PASSWORD 'before'"
+        )))
+        .await
+        .unwrap();
+    let options = db.options().username(&role).password("after");
+    let pool = db.pool_options().connect_lazy_with(options.clone());
+
+    let refused = sqlx::query("SELECT 1").execute(&pool).await;
+    let refused = Error::from(refused.expect_err("the server accepted the wrong password"));
+    assert!(
+        matches!(
+            &refused,
+            Error::Backend(BackendError { sqlstate, kind: BackendErrorKind::Connection, .. })
+                if sqlstate.as_deref() == Some("28P01")
+        ),
+        "{refused:?}"
+    );
+
+    let url = format!(
+        "postgres://{role}:after@{}:{}/{}",
+        options.get_host(),
+        options.get_port(),
+        options.get_database().unwrap()
+    );
+    let connected = tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        PostgresSystemDatabase::connect(&Config {
+            url: &url,
+            max_connections: 1,
+            use_listen_notify: false,
+            idle_transaction_timeout: Default::default(),
+            migrate: false,
+            settings: Settings::default(),
+        }),
+    )
+    .await
+    .expect("connecting with a wrong password waited");
+    assert!(connected.is_err());
+
+    let sys = PostgresSystemDatabase::from_pool(
+        pool.clone(),
+        &Settings {
+            backoff: BackoffSettings {
+                initial_backoff: std::time::Duration::from_millis(50),
+                max_backoff: std::time::Duration::from_millis(200),
+                ..BackoffSettings::default()
+            },
+            ..Settings::default()
+        },
+    );
+    let wf = workflow("wf-rotated");
+    let mut call =
+        std::pin::pin!(sys.init_workflow(&wf, None, WorkflowIdReusePolicy::ReturnExisting));
+    tokio::time::timeout(std::time::Duration::from_millis(500), call.as_mut())
+        .await
+        .expect_err("the call didn't wait for the login to be accepted");
+    admin
+        .execute(sqlx::AssertSqlSafe(format!(
+            "ALTER ROLE {role} PASSWORD 'after'"
+        )))
+        .await
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(20), call)
+        .await
+        .expect("the retry never recovered")
+        .expect("the call should have succeeded once the login was accepted");
+
+    pool.close().await;
+    admin
+        .execute(sqlx::AssertSqlSafe(format!("DROP ROLE {role}")))
+        .await
+        .unwrap();
+}
+
+/// **So is a login refused under a code that means something else of a statement**, here `55000`
+/// from a database closed to connections.
+#[tokio::test]
+async fn a_database_closed_to_connections_is_waited_out() {
+    use sqlx::{Connection, Executor};
+
+    let db = test_database().await;
+    if matches!(db.backend(), Backend::Cockroach) {
+        eprintln!("skipped on CockroachDB: a database cannot be closed to connections there");
+        return;
+    }
+    let options = db.options();
+    let name = options.get_database().unwrap().to_owned();
+    // From another database, because a session cannot close its own.
+    let mut admin = sqlx::PgConnection::connect_with(&options.clone().database("postgres"))
+        .await
+        .unwrap();
+    let allow = |allowed: bool| {
+        sqlx::AssertSqlSafe(format!(
+            "ALTER DATABASE \"{name}\" ALLOW_CONNECTIONS {allowed}"
+        ))
+    };
+    admin.execute(allow(false)).await.unwrap();
+    let pool = db.pool_options().connect_lazy_with(options);
+
+    let refused = sqlx::query("SELECT 1").execute(&pool).await;
+    let refused = Error::from(refused.expect_err("the server accepted a connection"));
+    assert!(
+        matches!(
+            &refused,
+            Error::Backend(BackendError { sqlstate, kind: BackendErrorKind::Connection, .. })
+                if sqlstate.as_deref() == Some("55000")
+        ),
+        "{refused:?}"
+    );
+
+    let sys = PostgresSystemDatabase::from_pool(
+        pool.clone(),
+        &Settings {
+            backoff: BackoffSettings {
+                initial_backoff: std::time::Duration::from_millis(50),
+                max_backoff: std::time::Duration::from_millis(200),
+                ..BackoffSettings::default()
+            },
+            ..Settings::default()
+        },
+    );
+    let wf = workflow("wf-closed");
+    let mut call =
+        std::pin::pin!(sys.init_workflow(&wf, None, WorkflowIdReusePolicy::ReturnExisting));
+    tokio::time::timeout(std::time::Duration::from_millis(500), call.as_mut())
+        .await
+        .expect_err("the call didn't wait for the database to accept connections");
+    admin.execute(allow(true)).await.unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(20), call)
+        .await
+        .expect("the call didn't return once the database accepted connections")
+        .expect("the call should have succeeded");
+    pool.close().await;
 }
 
 /// Seeds a fixed set of workflows for the filter tests, and returns the database holding them.
@@ -3324,60 +3532,40 @@ async fn a_step_recorded_under_another_name_is_rejected() {
     }
 }
 
-/// The error recorded at `step_id` of `workflow_id`, decoded through [`support::TestCodec`], or
-/// `None` when nothing is recorded there or the step recorded no error.
-async fn recorded_error(
-    sys: &PostgresSystemDatabase,
-    workflow_id: &str,
-    step_id: i32,
-) -> Option<Error> {
-    let steps = sys
-        .list_workflow_steps(workflow_id, true, None, None, None)
+/// Whether `step_id` of `workflow_id` is recorded at all.
+async fn is_recorded(sys: &PostgresSystemDatabase, workflow_id: &str, step_id: i32) -> bool {
+    sys.list_workflow_steps(workflow_id, false, None, None, None)
         .await
-        .unwrap();
-    let step = steps.iter().find(|step| step.step_id == step_id)?;
-    let error = step.error.as_deref()?;
-    Some(
-        serde_json::from_value(
-            support::TestCodec
-                .decode(error, step.serialization.as_deref())
-                .unwrap(),
-        )
-        .unwrap(),
-    )
+        .unwrap()
+        .iter()
+        .any(|step| step.step_id == step_id)
 }
 
-/// A permanent statement timeout, as a hook injects it.
+/// A statement timeout, as a hook injects it.
 fn injected_timeout() -> Error {
     Error::Backend(BackendError {
         message: "injected: canceling statement due to statement timeout".to_owned(),
         sqlstate: Some("57014".to_owned()),
-        kind: BackendErrorKind::Permanent,
+        kind: BackendErrorKind::Other,
     })
 }
 
-/// **A durable primitive records a failure of its own work at its step**, and a replay returns it
-/// rather than doing the work again: an event write, an event read and a receive from a workflow,
-/// and a workflow-level stream write and close, each failing permanently where its hook is.
-///
-/// The work the replay would otherwise do is there to be done — the event is published and the
-/// message waiting — so a replay that ran it again would answer differently.
+/// **A durable primitive returns a failure of its own work and records nothing**, so making the call
+/// again does the work: an event write, an event read and a receive from a workflow, and a
+/// workflow-level stream write and close, each failing for good where its hook is.
 #[tokio::test]
-async fn a_primitive_records_its_works_failure_and_a_replay_returns_it() {
+async fn a_primitives_failed_work_is_not_recorded() {
     use dbos::__test_hooks::{fail_once, points};
 
     let (sys, _db) = sysdb().await;
     // Unique, because hooks are process-wide.
-    let wf = format!("wf-recording-{}", uuid::Uuid::new_v4());
+    let wf = format!("wf-unrecorded-work-{}", uuid::Uuid::new_v4());
     sys.init_workflow(&workflow(&wf), None, WorkflowIdReusePolicy::ReturnExisting)
         .await
         .unwrap();
     let owner = owner_token(&sys, &wf).await;
     let caller = |step_id| support::step_caller(&wf, step_id, &owner);
     let short = std::time::Duration::from_millis(100);
-    sys.set_event(caller(20), "present", "1", None)
-        .await
-        .unwrap();
     sys.send_message(
         &Message {
             destination_id: &wf,
@@ -3393,25 +3581,14 @@ async fn a_primitive_records_its_works_failure_and_a_replay_returns_it() {
     .await
     .unwrap();
 
-    // Each call fails once in its work and then replays: the same error, from the record.
+    // Each call fails once in its work, leaves its step unrecorded, and then succeeds.
     let failing = fail_once(points::SET_EVENT, &wf, injected_timeout());
-    let set = sys.set_event(caller(0), "key", "1", None).await;
+    let set = || sys.set_event(caller(0), "present", "1", None);
+    assert_eq!(set().await, Err(injected_timeout()), "set_event");
     assert_eq!(failing.fired(), 1);
     drop(failing);
-    assert_eq!(set, Err(injected_timeout()), "set_event");
-    assert_eq!(recorded_error(&sys, &wf, 0).await, Some(injected_timeout()));
-    assert_eq!(
-        sys.set_event(caller(0), "key", "1", None).await,
-        Err(injected_timeout()),
-        "a replayed set_event returns the recorded failure"
-    );
-    assert_eq!(
-        sys.get_event(&wf, "key", std::time::Duration::ZERO, None)
-            .await
-            .unwrap(),
-        None,
-        "the replay wrote nothing"
-    );
+    assert!(!is_recorded(&sys, &wf, 0).await, "set_event");
+    assert_eq!(set().await, Ok(()), "set_event");
 
     let reader = GetEventCaller {
         workflow_id: &wf,
@@ -3421,72 +3598,42 @@ async fn a_primitive_records_its_works_failure_and_a_replay_returns_it() {
         owner_xid: &owner,
     };
     let failing = fail_once(points::GET_EVENT_POLL, &wf, injected_timeout());
-    let read = sys.get_event(&wf, "present", short, Some(reader)).await;
+    let read = || sys.get_event(&wf, "present", short, Some(reader));
+    assert_eq!(read().await, Err(injected_timeout()), "get_event");
     assert_eq!(failing.fired(), 1);
     drop(failing);
-    assert_eq!(read, Err(injected_timeout()), "get_event");
-    assert_eq!(recorded_error(&sys, &wf, 1).await, Some(injected_timeout()));
-    assert_eq!(
-        sys.get_event(&wf, "present", short, Some(reader)).await,
-        Err(injected_timeout()),
-        "a replayed get_event returns the recorded failure, though the event is there now"
-    );
+    assert!(!is_recorded(&sys, &wf, 1).await, "get_event");
+    assert_eq!(read().await.unwrap().unwrap().value, "1", "get_event");
 
     let failing = fail_once(points::RECV_POLL, &wf, injected_timeout());
-    let received = sys.recv(caller(3), 4, None, short).await;
+    let receive = || sys.recv(caller(3), 4, None, short);
+    assert_eq!(receive().await, Err(injected_timeout()), "recv");
     assert_eq!(failing.fired(), 1);
     drop(failing);
-    assert_eq!(received, Err(injected_timeout()), "recv");
-    assert_eq!(recorded_error(&sys, &wf, 3).await, Some(injected_timeout()));
-    assert_eq!(
-        sys.recv(caller(3), 4, None, short).await,
-        Err(injected_timeout()),
-        "a replayed recv returns the recorded failure, though a message is waiting"
-    );
-    assert!(
-        sys.get_all_notifications(&wf)
-            .await
-            .unwrap()
-            .iter()
-            .all(|message| !message.consumed),
-        "the replay took nothing"
-    );
+    assert!(!is_recorded(&sys, &wf, 3).await, "recv");
+    assert!(receive().await.unwrap().is_some(), "recv");
 
     let failing = fail_once(points::WRITE_STREAM, &wf, injected_timeout());
-    let written = sys
-        .write_stream(caller(5), "stream", "1", None, WrittenBy::Workflow)
-        .await;
+    let write = || sys.write_stream(caller(5), "stream", "1", None, WrittenBy::Workflow);
+    assert_eq!(write().await, Err(injected_timeout()), "write_stream");
     assert_eq!(failing.fired(), 1);
     drop(failing);
-    assert_eq!(written, Err(injected_timeout()), "write_stream");
-    assert_eq!(recorded_error(&sys, &wf, 5).await, Some(injected_timeout()));
-    assert_eq!(
-        sys.write_stream(caller(5), "stream", "1", None, WrittenBy::Workflow)
-            .await,
-        Err(injected_timeout()),
-        "a replayed write_stream returns the recorded failure"
-    );
+    assert!(!is_recorded(&sys, &wf, 5).await, "write_stream");
+    assert_eq!(write().await, Ok(()), "write_stream");
 
     let failing = fail_once(points::WRITE_STREAM, &wf, injected_timeout());
-    let closed = sys
-        .close_stream(caller(6), "stream", WrittenBy::Workflow)
-        .await;
+    let close = || sys.close_stream(caller(6), "stream", WrittenBy::Workflow);
+    assert_eq!(close().await, Err(injected_timeout()), "close_stream");
     assert_eq!(failing.fired(), 1);
     drop(failing);
-    assert_eq!(closed, Err(injected_timeout()), "close_stream");
-    assert_eq!(recorded_error(&sys, &wf, 6).await, Some(injected_timeout()));
-    assert_eq!(
-        sys.close_stream(caller(6), "stream", WrittenBy::Workflow)
-            .await,
-        Err(injected_timeout()),
-        "a replayed close_stream returns the recorded failure"
-    );
+    assert!(!is_recorded(&sys, &wf, 6).await, "close_stream");
+    assert_eq!(close().await, Ok(()), "close_stream");
 }
 
-/// **A receive whose take fails records the failure and leaves the message waiting**: the failed
-/// transaction rolls the consume back, and a replay returns the failure rather than the message.
+/// **A receive whose take fails records nothing and leaves the message waiting**: the failed
+/// transaction rolls the consume back, and making the call again takes the message.
 #[tokio::test]
-async fn a_recv_whose_take_fails_records_the_failure_and_leaves_the_message() {
+async fn a_recv_whose_take_fails_leaves_the_message() {
     use dbos::__test_hooks::{fail_once, points};
 
     let (sys, _db) = sysdb().await;
@@ -3517,25 +3664,16 @@ async fn a_recv_whose_take_fails_records_the_failure_and_leaves_the_message() {
     assert_eq!(failing.fired(), 1);
     drop(failing);
     assert_eq!(received, Err(injected_timeout()));
-    assert_eq!(recorded_error(&sys, &wf, 0).await, Some(injected_timeout()));
-    assert_eq!(
-        sys.recv(caller, 1, None, short).await,
-        Err(injected_timeout()),
-        "a replay returns the recorded failure, though the message is waiting"
-    );
-
+    assert!(!is_recorded(&sys, &wf, 0).await);
     let messages = sys.get_all_notifications(&wf).await.unwrap();
     assert_eq!(messages.len(), 1);
-    assert!(
-        !messages[0].consumed,
-        "the failed take and the replay took nothing"
-    );
+    assert!(!messages[0].consumed, "the failed take took nothing");
+    assert!(sys.recv(caller, 1, None, short).await.unwrap().is_some());
 }
 
 /// **A recorded deadline this build cannot read is a blocking read's answer**, for a receive and
 /// an event read alike: every replay meets the same row, so the failure comes back as it is
-/// rather than [`Error::Unrecorded`], which would leave the workflow for a recovery that fails
-/// the same way.
+/// rather than as a signal, which would leave the workflow for a recovery that fails the same way.
 #[tokio::test]
 async fn an_unreadable_recorded_deadline_is_a_blocking_reads_answer() {
     let (sys, _db) = sysdb().await;
@@ -3646,16 +3784,55 @@ async fn a_primitive_that_records_nothing_returns_its_failure_as_it_is() {
     );
 }
 
-/// **A failure of a primitive's checkpoint is not its answer**: the replay check that opens a
-/// receive or an event read, the deadline either records, a durable sleep's wake time, and the step
-/// record that follows each primitive's work fail permanently here, and each comes back
-/// [`Error::Unrecorded`] with nothing recorded at the call's step.
-///
-/// The work before that last failure succeeds — the event is written, the message taken, the
-/// stream entry inserted — so a call that left its work-in-progress flag set would record the
-/// failure as its answer.
+/// **A replay that fails to read its step's record leaves the record alone.** The receive succeeded
+/// and is recorded; a replay whose check fails returns that failure, not nondeterminism, and the
+/// next replay returns the message.
 #[tokio::test]
-async fn a_primitives_checkpoint_failure_comes_back_unrecorded() {
+async fn a_replay_whose_check_fails_leaves_the_record() {
+    use dbos::__test_hooks::{fail_once, points};
+
+    let (sys, _db) = sysdb().await;
+    let wf = format!("wf-failed-replay-{}", uuid::Uuid::new_v4());
+    sys.init_workflow(&workflow(&wf), None, WorkflowIdReusePolicy::ReturnExisting)
+        .await
+        .unwrap();
+    let owner = owner_token(&sys, &wf).await;
+    let message = Message {
+        destination_id: &wf,
+        topic: None,
+        message: "\"hello\"",
+        idempotency_key: None,
+    };
+    sys.send_message(&message, None, None, false, None)
+        .await
+        .unwrap();
+    let receive = || {
+        sys.recv(
+            support::step_caller(&wf, 0, &owner),
+            1,
+            None,
+            std::time::Duration::ZERO,
+        )
+    };
+    let first = receive().await.unwrap();
+    assert!(first.is_some());
+
+    let failing = fail_once(points::STEP_CHECK, &wf, injected_timeout());
+    assert_eq!(receive().await, Err(injected_timeout()));
+    assert_eq!(failing.fired(), 1);
+    drop(failing);
+
+    assert_eq!(receive().await, Ok(first));
+}
+
+/// **A failure of the checkpoint around a primitive's work is returned and not recorded**: the
+/// replay check that opens a receive or an event read, the deadline either records, a durable
+/// sleep's wake time, and the step record that follows each primitive's work fail for good here.
+///
+/// The work before that last failure rolls back: no event is written, no message taken and no
+/// stream entry inserted.
+#[tokio::test]
+async fn a_primitives_checkpoint_failure_is_not_recorded() {
     use dbos::__test_hooks::{fail_once, points};
 
     let (sys, _db) = sysdb().await;
@@ -3673,15 +3850,15 @@ async fn a_primitives_checkpoint_failure_comes_back_unrecorded() {
         codec: &support::TestCodec,
         owner_xid: &owner,
     };
-    fn unrecorded<T: std::fmt::Debug>(what: &str, result: Result<T, Error>) {
+    fn answered<T: std::fmt::Debug>(what: &str, result: Result<T, Error>) {
         match result {
-            Err(Error::Unrecorded(inner)) if *inner == injected_timeout() => {}
-            other => panic!("{what}: expected the timeout, unrecorded; got {other:?}"),
+            Err(failed) if failed == injected_timeout() => {}
+            other => panic!("{what}: expected the timeout; got {other:?}"),
         }
     }
 
     let failing = fail_once(points::STEP_CHECK, &wf, injected_timeout());
-    unrecorded(
+    answered(
         "recv's replay check",
         sys.recv(caller(0), 1, None, short).await,
     );
@@ -3689,7 +3866,7 @@ async fn a_primitives_checkpoint_failure_comes_back_unrecorded() {
     drop(failing);
 
     let failing = fail_once(points::STEP_CHECK, &wf, injected_timeout());
-    unrecorded(
+    answered(
         "get_event's replay check",
         sys.get_event(&wf, "absent", short, Some(reader(2))).await,
     );
@@ -3697,12 +3874,12 @@ async fn a_primitives_checkpoint_failure_comes_back_unrecorded() {
     drop(failing);
 
     let failing = fail_once(points::CHECKPOINT_SLEEP, &wf, injected_timeout());
-    unrecorded("recv's deadline", sys.recv(caller(4), 5, None, short).await);
+    answered("recv's deadline", sys.recv(caller(4), 5, None, short).await);
     assert_eq!(failing.fired(), 1);
     drop(failing);
 
     let failing = fail_once(points::CHECKPOINT_SLEEP, &wf, injected_timeout());
-    unrecorded(
+    answered(
         "get_event's deadline",
         sys.get_event(&wf, "absent", short, Some(reader(6))).await,
     );
@@ -3710,13 +3887,13 @@ async fn a_primitives_checkpoint_failure_comes_back_unrecorded() {
     drop(failing);
 
     let failing = fail_once(points::CHECKPOINT_SLEEP, &wf, injected_timeout());
-    unrecorded("a sleep", sys.record_sleep(caller(8), short).await);
+    answered("a sleep", sys.record_sleep(caller(8), short).await);
     assert_eq!(failing.fired(), 1);
     drop(failing);
 
     // From here each call's work succeeds and the step record after it fails.
     let failing = fail_once(points::PRIMITIVE_RECORD, &wf, injected_timeout());
-    unrecorded(
+    answered(
         "set_event's record",
         sys.set_event(caller(9), "key", "1", None).await,
     );
@@ -3738,7 +3915,7 @@ async fn a_primitives_checkpoint_failure_comes_back_unrecorded() {
     .await
     .unwrap();
     let failing = fail_once(points::PRIMITIVE_RECORD, &wf, injected_timeout());
-    unrecorded(
+    answered(
         "recv's record",
         sys.recv(caller(10), 11, None, std::time::Duration::ZERO)
             .await,
@@ -3748,7 +3925,7 @@ async fn a_primitives_checkpoint_failure_comes_back_unrecorded() {
 
     // A zero timeout records no deadline, so the read goes straight to its record.
     let failing = fail_once(points::PRIMITIVE_RECORD, &wf, injected_timeout());
-    unrecorded(
+    answered(
         "get_event's record",
         sys.get_event(&wf, "absent", std::time::Duration::ZERO, Some(reader(12)))
             .await,
@@ -3757,7 +3934,7 @@ async fn a_primitives_checkpoint_failure_comes_back_unrecorded() {
     drop(failing);
 
     let failing = fail_once(points::PRIMITIVE_RECORD, &wf, injected_timeout());
-    unrecorded(
+    answered(
         "write_stream's record",
         sys.write_stream(caller(14), "stream", "1", None, WrittenBy::Workflow)
             .await,
@@ -3766,7 +3943,7 @@ async fn a_primitives_checkpoint_failure_comes_back_unrecorded() {
     drop(failing);
 
     let failing = fail_once(points::PRIMITIVE_RECORD, &wf, injected_timeout());
-    unrecorded(
+    answered(
         "close_stream's record",
         sys.close_stream(caller(15), "stream", WrittenBy::Workflow)
             .await,
@@ -3774,13 +3951,11 @@ async fn a_primitives_checkpoint_failure_comes_back_unrecorded() {
     assert_eq!(failing.fired(), 1);
     drop(failing);
 
-    assert!(
-        sys.list_workflow_steps(&wf, true, None, None, None)
-            .await
-            .unwrap()
-            .is_empty(),
-        "nothing is recorded"
-    );
+    let recorded = sys
+        .list_workflow_steps(&wf, true, None, None, None)
+        .await
+        .unwrap();
+    assert!(recorded.is_empty(), "{recorded:?}");
     assert_eq!(
         sys.get_event(&wf, "key", std::time::Duration::ZERO, None)
             .await
@@ -4034,97 +4209,11 @@ async fn a_refused_child_start_is_recorded_unless_the_caller_joins() {
     );
 }
 
-/// **A child start that joins a key's holder records a failure to read who holds it** at the
-/// parent's step, as it records a failed insert: a replay returns the failure rather than reading
-/// again and perhaps joining. Without a caller the failure comes back, and nothing is recorded.
-///
-/// The failure is a statement timeout, SQLSTATE 57014, injected before the read.
-#[tokio::test]
-async fn a_failed_read_of_a_keys_holder_is_recorded_at_the_parents_step() {
-    let (sys, _db) = sysdb().await;
-    sys.init_workflow(
-        &workflow("wf-parent"),
-        None,
-        WorkflowIdReusePolicy::ReturnExisting,
-    )
-    .await
-    .unwrap();
-    let owner = owner_token(&sys, "wf-parent").await;
-    let caller = InitWorkflowCaller {
-        parent_workflow_id: "wf-parent",
-        step_id: 0,
-        step_name: "checkout",
-        started_at: Timestamp::now(),
-        owner_xid: &owner,
-        codec: &support::TestCodec,
-        deduplication_joins: true,
-    };
-    // Unique, because hooks are process-wide and other tests read keys' holders.
-    let key = format!("cart-{}", uuid::Uuid::new_v4());
-    let timeout = || {
-        Error::Backend(BackendError {
-            message: "injected: canceling statement due to statement timeout".to_owned(),
-            sqlstate: Some("57014".to_owned()),
-            kind: BackendErrorKind::Permanent,
-        })
-    };
-
-    let failing = dbos::__test_hooks::fail_once(
-        dbos::__test_hooks::points::DEDUPLICATION_KEY_HOLDER,
-        &key,
-        timeout(),
-    );
-    let outside = sys
-        .get_deduplication_key_holder("orders", &key, None)
-        .await
-        .unwrap_err();
-    assert_eq!(outside, timeout());
-    assert_eq!(failing.fired(), 1);
-    drop(failing);
-    assert_eq!(
-        sys.check_step("wf-parent", 0, "checkout").await.unwrap(),
-        None,
-        "nothing is recorded without a caller"
-    );
-
-    let failing = dbos::__test_hooks::fail_once(
-        dbos::__test_hooks::points::DEDUPLICATION_KEY_HOLDER,
-        &key,
-        timeout(),
-    );
-    let failed = sys
-        .get_deduplication_key_holder("orders", &key, Some(caller))
-        .await
-        .unwrap_err();
-    assert_eq!(failed, timeout());
-    assert_eq!(failing.fired(), 1);
-    drop(failing);
-    let step = sys
-        .check_step("wf-parent", 0, "checkout")
-        .await
-        .unwrap()
-        .expect("the failure is recorded at the parent's step");
-    assert_eq!(step.child_workflow_id, None);
-    let mut record = support::TestCodec
-        .decode(
-            step.error.as_deref().expect("an error is recorded"),
-            step.serialization.as_deref(),
-        )
-        .unwrap();
-    let record = record
-        .as_object_mut()
-        .filter(|record| record.len() == 1)
-        .and_then(|record| record.remove(CHILD_START_FAILED))
-        .unwrap_or_else(|| panic!("not recorded as a failed start"));
-    let recorded: Error = serde_json::from_value(record).unwrap();
-    assert_eq!(recorded, failed, "the record reads back as the failure");
-}
-
 /// A child's row and the parent's record of starting it are written together, or not at all.
 ///
 /// **The pair is one durable act.** Written as two statements there would be a window between
 /// them, and a crash or a dropped future landing in it would leave a child workflow that existed
-/// with nothing in its parent pointing at it — and, worse, a permanent failure of the second write
+/// with nothing in its parent pointing at it — and, worse, a lasting failure of the second write
 /// would report "the start failed" over a child that was already `PENDING` and would run.
 /// `init_workflow` takes the caller so both rows share a transaction.
 #[tokio::test]
@@ -4281,8 +4370,7 @@ async fn a_child_workflow_is_recorded_against_its_step() {
         other => panic!("expected a conflicting child to be rejected, got {other:?}"),
     }
 
-    // An empty child id would wedge the parent on replay, so it is refused, as a failure of the
-    // checkpoint rather than an answer.
+    // An empty child id would wedge the parent on replay, so it is refused.
     match sys
         .record_child_workflow(
             "wf-parent",
@@ -4294,10 +4382,7 @@ async fn a_child_workflow_is_recorded_against_its_step() {
         )
         .await
     {
-        Err(Error::Unrecorded(inner)) => match *inner {
-            Error::InvalidInput { field, .. } => assert_eq!(field, "child_workflow_id"),
-            other => panic!("expected an empty child id to be rejected, got {other:?}"),
-        },
+        Err(Error::InvalidInput { field, .. }) => assert_eq!(field, "child_workflow_id"),
         other => panic!("expected an empty child id to be rejected, got {other:?}"),
     }
 
@@ -8415,7 +8500,7 @@ async fn operations_after_close_fail_rather_than_hang() {
     match answered {
         Err(Error::Backend(e)) => assert_eq!(
             e.kind,
-            BackendErrorKind::Permanent,
+            BackendErrorKind::Other,
             "a closed pool cannot reopen, so waiting for it is waiting forever"
         ),
         other => panic!("expected a backend failure, got {other:?}"),
@@ -10303,7 +10388,7 @@ async fn a_refused_send_is_recorded_and_replayed() {
 }
 
 /// **A replayed send whose recorded failure this build cannot read answers with that failure**,
-/// as any step's unreadable record does, rather than as an unrecorded failure of its checkpoint:
+/// as any step's unreadable record does, rather than as a signal:
 /// every replay reads the same row, so a workflow that returns it ends `ERROR` instead of waiting
 /// on a recovery that would fail the same way.
 #[tokio::test]
@@ -10362,14 +10447,13 @@ async fn a_replayed_send_whose_record_cannot_be_read_answers_with_that() {
     );
 }
 
-/// **A send from a workflow whose own work fails permanently records the failure at its step**,
-/// not only a missing destination: a replay returns the same failure and sends nothing, though the
-/// database would take the message by then.
+/// **A send that meets a database failure returns it and records nothing**, from a workflow or from
+/// outside one. Only a missing destination is recorded. A replay sends the message.
 ///
 /// The failure is a statement timeout, SQLSTATE 57014, injected inside the send's transaction
-/// before the insert. A send from outside a workflow fails the same way and records nothing.
+/// before the insert.
 #[tokio::test]
-async fn a_send_whose_work_fails_records_the_failure() {
+async fn a_send_whose_work_fails_records_nothing() {
     let (sys, _db) = sysdb().await;
     let sender_id = format!("wf-failed-sender-{}", uuid::Uuid::new_v4());
     let destination_id = format!("wf-failed-destination-{}", uuid::Uuid::new_v4());
@@ -10395,7 +10479,7 @@ async fn a_send_whose_work_fails_records_the_failure() {
         Error::Backend(BackendError {
             message: "injected: canceling statement due to statement timeout".to_owned(),
             sqlstate: Some("57014".to_owned()),
-            kind: BackendErrorKind::Permanent,
+            kind: BackendErrorKind::Other,
         })
     };
 
@@ -10425,34 +10509,18 @@ async fn a_send_whose_work_fails_records_the_failure() {
     assert_eq!(failed, timeout());
     assert_eq!(failing.fired(), 1);
     drop(failing);
-    let step = sys
-        .check_step(&sender_id, 0, "DBOS.sendBulk")
-        .await
-        .unwrap()
-        .expect("the failure is recorded at the sender's step");
-    let recorded: Error = serde_json::from_value(
-        support::TestCodec
-            .decode(
-                step.error.as_deref().expect("an error is recorded"),
-                step.serialization.as_deref(),
-            )
-            .unwrap(),
-    )
-    .unwrap();
-    assert_eq!(recorded, failed, "the record reads back as the failure");
+    assert!(!is_recorded(&sys, &sender_id, 0).await);
 
-    // Nothing fails now, but the replay returns the recorded failure and sends nothing.
-    let replayed = sys
-        .send_messages(&[message], None, Some(caller), false, None)
+    sys.send_messages(&[message], None, Some(caller), false, None)
         .await
-        .unwrap_err();
-    assert_eq!(replayed, failed);
-    assert!(
+        .unwrap();
+    assert_eq!(
         sys.get_all_notifications(&destination_id)
             .await
             .unwrap()
-            .is_empty(),
-        "nothing was sent"
+            .len(),
+        1,
+        "the replay sent the message"
     );
 }
 
@@ -14378,6 +14446,150 @@ fn unique_queue(prefix: &str) -> &'static str {
     Box::leak(format!("{prefix}-{}", uuid::Uuid::new_v4()).into_boxed_str())
 }
 
+/// What a claim can fail with after its commit landed: the connection dropped before the answer, or
+/// the server answered that it doesn't know the result.
+fn answers_lost_at_commit() -> [Error; 2] {
+    [
+        (None, BackendErrorKind::Connection),
+        (Some("40003"), BackendErrorKind::Other),
+    ]
+    .map(|(sqlstate, kind)| {
+        Error::Backend(BackendError {
+            message: "injected after the claim committed".to_owned(),
+            sqlstate: sqlstate.map(str::to_owned),
+            kind,
+        })
+    })
+}
+
+/// **A claim that committed returns its rows even when the answer to the commit was lost.** They
+/// are `PENDING` by then, so claiming again passes them by, and this queue, which runs one at a
+/// time, would start nothing more until the executor restarts.
+#[tokio::test]
+async fn a_claim_whose_answer_was_lost_returns_the_rows_it_took() {
+    let (sys, db) = sysdb_with(&two_per_batch()).await;
+    if skip_dequeue_completeness(&db) {
+        return;
+    }
+    for lost in answers_lost_at_commit() {
+        let name = unique_queue("lost-claim");
+        sys.upsert_queue(
+            &NewQueue {
+                concurrency: Some(1),
+                ..NewQueue::new(name)
+            },
+            OnExistingQueue::Update,
+        )
+        .await
+        .unwrap();
+        let queue = sys.get_queue(name).await.unwrap().unwrap();
+        let (first, second) = (format!("{name}-1"), format!("{name}-2"));
+        enqueue_row(&sys, &first, name, None, 1, "v1").await;
+        enqueue_row(&sys, &second, name, None, 2, "v1").await;
+
+        let case = format!("{lost:?}");
+        let hook = dbos::__test_hooks::fail_once(
+            dbos::__test_hooks::points::QUEUE_CLAIM_COMMIT,
+            name,
+            lost,
+        );
+        let claimed = sys
+            .start_queued_workflows(&queue, "exec-1", "v1", "claim-1", None, 0, 0)
+            .await
+            .unwrap();
+        assert_eq!(claimed, Dequeued::Started(vec![first.clone()]), "{case}");
+        assert_eq!(hook.fired(), 1, "{case}: it claimed again");
+        let row = sys.get_workflow(&first).await.unwrap().unwrap();
+        assert_eq!(row.recovery_attempts, 1, "{case}");
+
+        // Another claim's rows are not this one's.
+        assert_eq!(
+            sys.start_queued_workflows(&queue, "exec-1", "v1", "claim-2", None, 0, 0)
+                .await
+                .unwrap(),
+            Dequeued::Stopped(DequeueStop::Concurrency),
+            "{case}"
+        );
+    }
+}
+
+/// The same for a partitioned sweep, whose batches share one token: a batch whose answer was lost
+/// returns its own rows, and none an earlier batch already returned.
+#[tokio::test]
+async fn a_sweep_whose_answer_was_lost_returns_each_row_once() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    let (sys, db) = sysdb_with(&two_per_batch()).await;
+    if skip_dequeue_completeness(&db) {
+        return;
+    }
+    for lost in answers_lost_at_commit() {
+        let name = unique_queue("lost-sweep");
+        let queue = partitioned_queue(&sys, name).await;
+        // Batches of two, so the second of three is the one that fails.
+        let ids: Vec<String> = (0..5).map(|i| format!("{name}-{i}")).collect();
+        for (i, id) in ids.iter().enumerate() {
+            enqueue_row(&sys, id, name, Some(&format!("p{i}")), 0, "v1").await;
+        }
+
+        let case = format!("{lost:?}");
+        let (hits, lost) = (
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(Mutex::new(Some(lost))),
+        );
+        let hook = dbos::__test_hooks::on(
+            dbos::__test_hooks::points::QUEUE_CLAIM_COMMIT,
+            name,
+            move || {
+                let failure = match hits.fetch_add(1, Ordering::SeqCst) {
+                    1 => lost.lock().unwrap().take(),
+                    _ => None,
+                };
+                async move { failure.map_or(Ok(()), Err) }
+            },
+        );
+        let started = sys
+            .start_queued_partitioned_workflows(&queue, "exec-1", "v1", "claim", None)
+            .await
+            .unwrap();
+        assert_eq!(started, ids, "{case}");
+        assert_eq!(hook.fired(), 3, "{case}: a batch claimed again");
+    }
+}
+
+/// A claim that failed without committing anything reports its own failure.
+#[tokio::test]
+async fn a_failed_claim_that_took_nothing_is_still_an_error() {
+    let (sys, _db) = sysdb().await;
+    let name = unique_queue("failed-claim");
+    sys.upsert_queue(&NewQueue::new(name), OnExistingQueue::Update)
+        .await
+        .unwrap();
+    let queue = sys.get_queue(name).await.unwrap().unwrap();
+    enqueue_row(&sys, name, name, None, 0, "v1").await;
+
+    let _hook = dbos::__test_hooks::fail_once(
+        dbos::__test_hooks::points::QUEUE_CLAIM,
+        name,
+        Error::Backend(BackendError {
+            message: "injected before the claim".to_owned(),
+            sqlstate: Some("42501".to_owned()),
+            kind: BackendErrorKind::Other,
+        }),
+    );
+    let failed = sys
+        .start_queued_workflows(&queue, "exec-1", "v1", "claim", None, 0, 0)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&failed, Error::Backend(e) if e.sqlstate.as_deref() == Some("42501")),
+        "{failed:?}"
+    );
+    let row = sys.get_workflow(name).await.unwrap().unwrap();
+    assert_eq!(row.status, WorkflowState::Enqueued);
+}
+
 /// Enqueues one workflow with the priority, version and partition key given.
 async fn enqueue_row(
     sys: &PostgresSystemDatabase,
@@ -14801,7 +15013,7 @@ fn injected_failure() -> Error {
     Error::Backend(BackendError {
         message: "injected by a test hook".to_owned(),
         sqlstate: None,
-        kind: BackendErrorKind::Permanent,
+        kind: BackendErrorKind::Other,
     })
 }
 
@@ -14868,10 +15080,10 @@ async fn a_failed_batch_keeps_the_claims_of_the_batches_before_it() {
     assert_eq!(next, [last.as_str()]);
 }
 
-/// **A later batch waits out a lost connection, as the first does**, and then claims its
-/// partitions. The claims earlier batches committed wait with it, and the sweep returns them all.
+/// **A batch that loses its connection ends the sweep like any other failure**: the sweep returns
+/// what earlier batches claimed, and the next one claims the rest.
 #[tokio::test]
-async fn a_later_batch_waits_out_a_lost_connection() {
+async fn a_batch_that_loses_its_connection_ends_the_sweep() {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -14883,7 +15095,7 @@ async fn a_later_batch_waits_out_a_lost_connection() {
     let queue = partitioned_queue(&sys, name).await;
     let ids = enqueue_across_partitions(&sys, name, 3).await;
 
-    // The second batch loses its connection once; retried, it claims the last partition.
+    // The second batch loses its connection before it claims the last partition.
     let batches = Arc::new(AtomicUsize::new(0));
     let hook = dbos::__test_hooks::on(dbos::__test_hooks::points::PARTITION_CLAIM, name, {
         let batches = Arc::clone(&batches);
@@ -14904,10 +15116,45 @@ async fn a_later_batch_waits_out_a_lost_connection() {
     let started = sys
         .start_queued_partitioned_workflows(&queue, "exec-1", "v1", "claim", None)
         .await
-        .expect("the sweep should wait out the lost connection");
-    assert_eq!(hook.fired(), 3, "the failed batch should have been retried");
+        .expect("the first batch's claims should be returned, not the second's failure");
+    assert_eq!(hook.fired(), 2, "the failed batch was retried");
     drop(hook);
-    assert_eq!(started, ids);
+    assert_eq!(started, ids[..2]);
+    let last = sys.get_workflow(&ids[2]).await.unwrap().unwrap();
+    assert_eq!(last.status, WorkflowState::Enqueued);
+}
+
+/// **A sweep's search for partitions runs once**: a conflict or a lost connection there is returned,
+/// for the poll loop to answer, and nothing is claimed.
+#[tokio::test]
+async fn a_failed_search_for_partitions_fails_the_sweep() {
+    let (sys, _db) = sysdb().await;
+    for (case, sqlstate, kind) in [
+        ("conflict", Some("40001"), BackendErrorKind::Conflict),
+        ("connection", None, BackendErrorKind::Connection),
+    ] {
+        let name = unique_queue(&format!("sweep-search-{case}"));
+        let queue = partitioned_queue(&sys, name).await;
+        let ids = enqueue_across_partitions(&sys, name, 1).await;
+        let failure = Error::Backend(BackendError {
+            message: format!("injected: {case}"),
+            sqlstate: sqlstate.map(str::to_owned),
+            kind,
+        });
+        let hook = dbos::__test_hooks::fail_once(
+            dbos::__test_hooks::points::PARTITION_WALK,
+            name,
+            failure.clone(),
+        );
+        let failed = sys
+            .start_queued_partitioned_workflows(&queue, "exec-1", "v1", "claim", None)
+            .await
+            .expect_err("the search was made again");
+        assert_eq!(failed, failure);
+        assert_eq!(hook.fired(), 1, "{case}");
+        let row = sys.get_workflow(&ids[0]).await.unwrap().unwrap();
+        assert_eq!(row.status, WorkflowState::Enqueued, "{case}");
+    }
 }
 
 /// A batch that fails before any batch committed fails the sweep, which claimed nothing, and the
@@ -15351,7 +15598,7 @@ async fn the_deduplication_key_holder_is_read_by_queue_and_key() {
         .unwrap();
 
     assert_eq!(
-        sys.get_deduplication_key_holder("orders", "cart-1", None)
+        sys.get_deduplication_key_holder("orders", "cart-1")
             .await
             .unwrap()
             .as_deref(),
@@ -15361,13 +15608,13 @@ async fn the_deduplication_key_holder_is_read_by_queue_and_key() {
     // The key is scoped to its queue, and an unheld key is `None` rather than an error — the
     // caller retries its insert instead of reporting a conflict it can no longer see.
     assert_eq!(
-        sys.get_deduplication_key_holder("shipping", "cart-1", None)
+        sys.get_deduplication_key_holder("shipping", "cart-1")
             .await
             .unwrap(),
         None
     );
     assert_eq!(
-        sys.get_deduplication_key_holder("orders", "cart-2", None)
+        sys.get_deduplication_key_holder("orders", "cart-2")
             .await
             .unwrap(),
         None
@@ -15422,7 +15669,7 @@ async fn finishing_releases_the_deduplication_key() {
     );
 
     assert_eq!(
-        sys.get_deduplication_key_holder("orders", "cart-1", None)
+        sys.get_deduplication_key_holder("orders", "cart-1")
             .await
             .unwrap(),
         None,
@@ -15441,7 +15688,7 @@ async fn finishing_releases_the_deduplication_key() {
         .await
         .unwrap();
     assert_eq!(
-        sys.get_deduplication_key_holder("orders", "cart-1", None)
+        sys.get_deduplication_key_holder("orders", "cart-1")
             .await
             .unwrap()
             .as_deref(),

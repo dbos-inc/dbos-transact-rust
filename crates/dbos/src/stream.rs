@@ -644,7 +644,10 @@ where
                     self.ended = true;
                     return Ok(None);
                 }
-                // Ids are taken in order, so once one has no record, none after it does.
+                // Ids are taken in order, so a read with no record is normally where the first run
+                // stopped, and later reads needn't look. The exception is a read that failed
+                // unrecorded and that the workflow handled: later steps may have records, and
+                // this reader, having skipped them, meets them only when it writes its own.
                 None => self.replaying = placement.step_position().is_none(),
             }
         }
@@ -671,7 +674,9 @@ where
                     let timed_out = self.read.timed_out();
                     return Err(placement.fail(name, started_at, timed_out).await);
                 }
-                Err(failed) => return Err(placement.fail(name, started_at, failed).await),
+                Err(failed) => {
+                    return Err(fail_read(placement, name, started_at, failed).await);
+                }
             }
         }
 
@@ -702,6 +707,21 @@ where
             "stream value",
         )
         .map(Some)
+    }
+}
+
+/// What a read whose wait failed answers with. A refusal, such as a workflow that does not exist, is
+/// recorded as the read's answer; a database failure is returned with nothing recorded, so a replay
+/// reads again.
+async fn fail_read(
+    placement: &StepPlacement,
+    name: &str,
+    started_at: Timestamp,
+    failed: Error,
+) -> Error {
+    match failed {
+        Error::SystemDatabase(crate::sysdb::Error::Backend(_)) => failed,
+        refused => placement.fail(name, started_at, refused).await,
     }
 }
 
@@ -765,7 +785,9 @@ where
                 Ok(AwaitedStream::TimedOut) => {
                     return Err(placement.fail(name, started_at, read.timed_out()).await);
                 }
-                Err(failed) => return Err(placement.fail(name, started_at, failed).await),
+                Err(failed) => {
+                    return Err(fail_read(&placement, name, started_at, failed).await);
+                }
             };
             let delivered = entry.as_ref().map_or(Delivered::Ended, Delivered::Value);
             placement

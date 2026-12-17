@@ -172,7 +172,7 @@ async fn a_hook_is_scoped_and_cleared_by_its_guard() {
     let refused = fail_once(
         points::INIT_WORKFLOW_COMMIT,
         &scoped,
-        backend_error(BackendErrorKind::Permanent),
+        backend_error(BackendErrorKind::Other),
     );
 
     sys.init_workflow(
@@ -196,20 +196,20 @@ async fn a_hook_is_scoped_and_cleared_by_its_guard() {
 
 /// **The same hook does fail its own scope, which is what makes the test above mean something.**
 #[tokio::test]
-async fn a_permanent_failure_at_a_point_reaches_the_caller_once() {
+async fn an_unretried_failure_at_a_point_reaches_the_caller_once() {
     let (sys, _db) = sysdb().await;
-    let id = unique("wf-permanent");
+    let id = unique("wf-unretried");
     let refused = fail_once(
         points::INIT_WORKFLOW_COMMIT,
         &id,
-        backend_error(BackendErrorKind::Permanent),
+        backend_error(BackendErrorKind::Other),
     );
 
     let first = sys
         .init_workflow(&workflow(&id), None, WorkflowIdReusePolicy::ReturnExisting)
         .await;
     assert!(first.is_err(), "the failure did not reach the caller");
-    assert_eq!(refused.fired(), 1, "a permanent failure was retried");
+    assert_eq!(refused.fired(), 1, "the failure was retried");
 
     // The commit landed, and the hook is spent: the next call finds the row and carries on.
     sys.init_workflow(&workflow(&id), None, WorkflowIdReusePolicy::ReturnExisting)

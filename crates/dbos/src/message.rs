@@ -97,10 +97,8 @@ use crate::sysdb::types::{StepCaller, step_names};
 /// that *does not exist* is [`Error::SystemDatabase`] carrying the system database's
 /// non-existent-workflow error: the foreign key catches it, so a message is never left addressed to
 /// nothing. That refusal is recorded as the send's step, so a replay returns it again rather than
-/// sending to a destination that may exist by then. So is any other failure of the delivery itself
-/// that asking again would not change, such as a statement timeout. A transient failure, a signal
-/// about the sending workflow (its cancellation, or another execution owning it), and a failure
-/// to record the step are not recorded, and a replay sends again.
+/// sending to a destination that may exist by then. Any other failure of the system database is
+/// returned with nothing recorded, and a replay sends again.
 ///
 /// The send is checkpointed under a step id, so a replay does not send twice — `sysdb` finds the
 /// recorded step and inserts nothing, in the same transaction that would have written. **That is a

@@ -968,7 +968,6 @@ pub(crate) async fn init_or_join(
         }),
         id @ InitWorkflowParent::Id(_) => id,
     });
-    let caller = parent.and_then(|parent| parent.caller());
     loop {
         match db_conn
             .sysdb()
@@ -987,7 +986,7 @@ pub(crate) async fn init_or_join(
             }) if policy == DuplicationPolicy::ReturnExisting => {
                 match db_conn
                     .sysdb()
-                    .get_deduplication_key_holder(&queue_name, &deduplication_id, caller)
+                    .get_deduplication_key_holder(&queue_name, &deduplication_id)
                     .await
                     .map_err(Error::from_sysdb)?
                 {
@@ -2418,8 +2417,8 @@ async fn execute(
         // after a shutdown or a lost connection — so the line reports what this
         // execution did and does not claim a status it has not read. Warned rather than
         // debug-logged, because the caller may have dropped its future: this can be the only
-        // evidence.
-        Err(Failure::Control(control)) => {
+        // evidence. A body never ends `Unsaved`, which is only ever said about the write below.
+        Err(Failure::Control(control) | Failure::Unsaved(control)) => {
             tracing::warn!(
                 error = %control,
                 "a control signal ended this execution: it records no outcome of its own"
@@ -2436,12 +2435,11 @@ async fn execute(
     .map_err(|error| {
         tracing::warn!(
             error = %error,
-            "could not record the workflow's outcome: the row stays PENDING"
+            "saving the workflow's outcome failed: unless it landed, the row stays PENDING"
         );
-        // Not this workflow's outcome, since none was written. A parent awaiting it in the same
-        // process gets the failure too, unrecorded at its await and marked as such, so the parent
-        // is left for recovery as this workflow is, and its replay reads the outcome afresh.
-        Failure::Control(Error::from_sysdb(error))
+        // Not this workflow's outcome, which may not have been written. A caller awaiting it in this
+        // process gets the failure, and a parent records it as its await's answer.
+        Failure::Unsaved(Error::from_sysdb(error))
     })?;
 
     match write {
@@ -2749,7 +2747,7 @@ mod tests {
             crate::sysdb::Error::Backend(crate::sysdb::BackendError {
                 message: "m".to_owned(),
                 sqlstate: Some("57014".to_owned()),
-                kind: crate::sysdb::BackendErrorKind::Permanent,
+                kind: crate::sysdb::BackendErrorKind::Other,
             }),
             crate::sysdb::Error::Malformed("m".to_owned()),
             crate::sysdb::Error::UnknownSerialization {

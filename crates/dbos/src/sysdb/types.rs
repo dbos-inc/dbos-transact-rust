@@ -3307,8 +3307,7 @@ impl ErrorRecord {
 ///
 /// **Nothing is recorded** when `codec` refuses the stand-in too, or refuses for a reason that is
 /// not an answer, such as a connection loss in a custom serializer: that refusal is returned
-/// instead, marked [`Error::Unrecorded`] where it is an answer, so the workflow is left for
-/// recovery rather than continuing with an answer its replay need not give.
+/// instead.
 pub(crate) fn encode_step_error(
     workflow_id: &str,
     step_id: i32,
@@ -3347,7 +3346,7 @@ pub(crate) fn encode_step_error(
                 %again,
                 "neither the step's error nor its stand-in could be encoded; nothing is recorded"
             );
-            Err(refused.unrecorded())
+            Err(refused)
         }
     }
 }
@@ -3514,16 +3513,14 @@ impl<'a> GetEventCaller<'a> {
 /// next round trip — leaves a window in which a crash, or merely a dropped future, produces
 /// exactly that: a workflow nothing started.
 ///
-/// **A failed start is recorded too**, at the same step, so a replay gets the same error rather
-/// than trying the start again. That is any failure of the start's own work that asking again
-/// would not change: a refusal that depends on another workflow's row, which may be gone by the
-/// replay ([`QueueDeduplicated`](Error::QueueDeduplicated) unless
-/// [`deduplication_joins`](Self::deduplication_joins), [`ConflictingWorkflow`](Error::ConflictingWorkflow)
-/// and [`WorkflowIdInUse`](Error::WorkflowIdInUse)), a permanent database failure, or a row this
-/// build cannot read. Arguments refused before the work, and failures of the parent's owner check,
-/// of its record of the child or of the commit, are not recorded. The record goes in on its own,
-/// since the failed transaction wrote nothing, and its error is encoded by [`codec`](Self::codec)
-/// under [`CHILD_START_FAILED`].
+/// **A refused start is recorded too**, at the same step, so a replay gets the same error rather
+/// than trying the start again: a refusal that depends on another workflow's row, which may be gone
+/// by the replay ([`QueueDeduplicated`](Error::QueueDeduplicated) unless
+/// [`deduplication_joins`](Self::deduplication_joins),
+/// [`ConflictingWorkflow`](Error::ConflictingWorkflow) and
+/// [`WorkflowIdInUse`](Error::WorkflowIdInUse)). Any other failure is not recorded, and a replay
+/// tries the start again. The record goes in on its own, since the failed transaction wrote
+/// nothing, and its error is encoded by [`codec`](Self::codec) under [`CHILD_START_FAILED`].
 #[derive(Debug, Clone, Copy)]
 pub struct InitWorkflowCaller<'a> {
     /// The workflow doing the starting: the record is written against it, and the child's row
@@ -3541,7 +3538,7 @@ pub struct InitWorkflowCaller<'a> {
     /// The token the parent's execution owns it by. The child is created, and the start
     /// recorded, only while the parent is still that execution's: a stale parent starts nothing.
     pub owner_xid: &'a str,
-    /// Encodes a failed start's error for the parent's record, as a step's error is encoded.
+    /// Encodes a refused start's error for the parent's record, as a step's error is encoded.
     pub codec: &'a dyn StepCodec,
     /// Whether the caller answers [`QueueDeduplicated`](Error::QueueDeduplicated) by joining the
     /// key's holder, so the refusal is not the start's answer and is not recorded. The caller
@@ -3553,32 +3550,28 @@ pub struct InitWorkflowCaller<'a> {
 }
 
 impl InitWorkflowCaller<'_> {
-    /// Whether `error`, which the start's own work returned, is recorded at the parent's step as
+    /// Whether `error`, which the start returned, is recorded at the parent's step as
     /// the start's answer, so a replay gets the same error rather than trying the start again.
     ///
-    /// What [`should_record`](Error::should_record) says, as for any step, but for a
-    /// [`QueueDeduplicated`](Error::QueueDeduplicated) the caller answers by joining the key's
-    /// holder (see [`deduplication_joins`](Self::deduplication_joins)).
-    ///
-    /// The refusals are why it matters most: each depends on another workflow's row, which can be
+    /// The refusals, and no other failure: each depends on another workflow's row, which can be
     /// gone by the time of a replay, and the replay would then start the child and take the other
     /// branch from the one the parent took after the error.
     ///
     /// - [`QueueDeduplicated`](Error::QueueDeduplicated): the key is held only while its holder
-    ///   waits, so once the holder finishes the same start would go ahead.
+    ///   waits, so once the holder finishes the same start would go ahead. Not recorded where the
+    ///   caller answers it by joining the holder; see
+    ///   [`deduplication_joins`](Self::deduplication_joins).
     /// - [`ConflictingWorkflow`](Error::ConflictingWorkflow): the chosen child id names a workflow
     ///   of another function, class or config, and once that row is deleted the same start would
     ///   go ahead.
     /// - [`WorkflowIdInUse`](Error::WorkflowIdInUse): the start refused an id that was taken, and
     ///   once that row is deleted the same start would go ahead.
-    ///
-    /// Only the start's own work is asked about. Its arguments are checked before the work, and a
-    /// replay refuses them the same, so [`InvalidInput`](Error::InvalidInput) never reaches here. A
-    /// failure of the parent's checkpoint around the work, its owner check, the record of the child
-    /// or the commit, has no checkpoint to record and never reaches here either.
     pub(crate) fn records(&self, error: &Error) -> bool {
-        error.should_record()
-            && !(self.deduplication_joins && matches!(error, Error::QueueDeduplicated { .. }))
+        match error {
+            Error::QueueDeduplicated { .. } => !self.deduplication_joins,
+            Error::ConflictingWorkflow { .. } | Error::WorkflowIdInUse { .. } => true,
+            _ => false,
+        }
     }
 
     /// The parent's step, as a [`StepCaller`] for the record of a failed start.
