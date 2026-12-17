@@ -338,6 +338,8 @@ mod management;
 #[cfg(feature = "engine")]
 mod message;
 #[cfg(feature = "engine")]
+mod panics;
+#[cfg(feature = "engine")]
 mod patch;
 #[cfg(feature = "engine")]
 mod queue;

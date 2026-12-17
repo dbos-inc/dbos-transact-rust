@@ -58,6 +58,8 @@ struct Seen {
     objects: Mutex<HashMap<String, Bytes>>,
     loads: Mutex<Vec<Option<String>>>,
     released: Mutex<Vec<String>>,
+    /// Whether a release panics, once it is noted.
+    release_panics: bool,
     is_active: Mutex<Option<IsActiveWorkflow>>,
     factory_calls: Mutex<u32>,
 }
@@ -124,6 +126,7 @@ impl ExternalStorage for StandIn {
 
     fn release_workflow(&self, workflow_id: &str) {
         self.0.released.lock().unwrap().push(workflow_id.to_owned());
+        assert!(!self.0.release_panics, "told to panic");
     }
 }
 
@@ -1011,4 +1014,30 @@ async fn a_client_s_store_without_a_store_is_its_step_s_error_and_a_refused_argu
     dbos.shutdown().await;
     bare.close().await;
     with_stores.close().await;
+}
+
+/// **A storage that panics on a release costs the workflow nothing**: its outcome is recorded by
+/// then, and the caller gets it.
+#[dbos_test_support::test]
+async fn a_panicking_release_keeps_the_workflows_outcome() {
+    let db = test_database().await;
+    let seen = Arc::new(Seen {
+        release_panics: true,
+        ..Seen::default()
+    });
+    let dbos = DBOS::new(config(&db, Provider::new(&seen)));
+    let workflow = dbos
+        .register_workflow("returns", |_: ()| async { Ok::<u32, Error>(7) })
+        .unwrap();
+    dbos.launch().await.unwrap();
+
+    let handle = workflow.start(()).await.unwrap();
+    let workflow_id = handle.workflow_id().to_owned();
+    let result = dbos::__rt::timeout(DEADLINE, handle.result())
+        .await
+        .unwrap();
+    assert!(matches!(result, Ok(7)), "{result:?}");
+    assert_eq!(*seen.released.lock().unwrap(), [workflow_id]);
+
+    dbos.shutdown().await;
 }

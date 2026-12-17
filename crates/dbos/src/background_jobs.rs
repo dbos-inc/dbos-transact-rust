@@ -36,11 +36,9 @@
 //! its connection goes back to the pool, and a peer takes over within an interval.
 
 use std::future::Future;
-use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::task::Poll;
 use std::time::Duration;
 
 use tracing::Instrument;
@@ -48,6 +46,7 @@ use tracing::Instrument;
 use crate::dequeue::random_unit;
 use crate::enterprise::SuspendBackend;
 use crate::instance::Executor;
+use crate::panics::{catch_panic, panic_message};
 use crate::sysdb::{BackgroundJobLock, Error, SystemDatabase};
 use crate::workflow::{Role, spawn_tracked};
 
@@ -159,7 +158,8 @@ impl Job {
             Ok(Err(error)) => {
                 tracing::warn!(job = self.name, %error, "{}", self.failure);
             }
-            Err(detail) => {
+            Err(payload) => {
+                let detail = panic_detail(&*payload);
                 tracing::warn!(job = self.name, "{}: it {detail}", self.failure);
             }
         }
@@ -341,25 +341,9 @@ impl BackgroundJobs {
     }
 }
 
-/// Runs the future `work`, with a panic out of it as an error. One that panicked is dropped, which
-/// rolls back a transaction it held.
-async fn catch_panic<Fut: Future>(work: Fut) -> Result<Fut::Output, String> {
-    let mut work = std::pin::pin!(work);
-    std::future::poll_fn(
-        |cx| match catch_unwind(AssertUnwindSafe(|| work.as_mut().poll(cx))) {
-            Ok(polled) => polled.map(Ok),
-            Err(payload) => Poll::Ready(Err(panic_detail(&*payload))),
-        },
-    )
-    .await
-}
-
+/// A panicking job's failure, as its log line reports it.
 fn panic_detail(payload: &(dyn std::any::Any + Send)) -> String {
-    let message = payload
-        .downcast_ref::<&str>()
-        .copied()
-        .or_else(|| payload.downcast_ref::<String>().map(String::as_str));
-    match message {
+    match panic_message(payload) {
         Some(message) => format!("panicked: {message}"),
         None => "panicked".to_owned(),
     }

@@ -722,6 +722,67 @@ async fn a_swallowed_conflict_still_yields_the_owners_outcome() {
     dbos.shutdown().await;
 }
 
+/// **A conflict the workflow unwraps changes nothing either.** The panic is the old execution's
+/// alone: its outcome is refused, and its caller gets the owner's.
+#[tokio::test]
+async fn a_panic_on_a_conflict_still_yields_the_owners_outcome() {
+    let db = test_database().await;
+    let dbos = DBOS::new(config("unwrapped-app", &db));
+    let gate = Arc::new(Gate::default());
+    let panicking = Arc::new(AtomicU32::new(0));
+    let workflow = dbos
+        .register_workflow("unwrapping", {
+            let (gate, panicking) = (Arc::clone(&gate), Arc::clone(&panicking));
+            move |()| {
+                let (gate, panicking) = (Arc::clone(&gate), Arc::clone(&panicking));
+                async move {
+                    let value = dbos::step("guarded", || {
+                        let gate = Arc::clone(&gate);
+                        async move { Ok::<_, Error>(gate.pass().await) }
+                    })
+                    .await;
+                    if value.is_err() {
+                        panicking.fetch_add(1, Ordering::SeqCst);
+                    }
+                    Ok::<_, Error>(value.unwrap())
+                }
+            }
+        })
+        .unwrap();
+    dbos.launch().await.expect("launch failed");
+
+    let id = "unwrapping-wf";
+    let stale = workflow
+        .start_with(
+            (),
+            StartOptions {
+                workflow_id: Some(id),
+                ..StartOptions::default()
+            },
+        )
+        .await
+        .expect("start failed");
+    gate.entered.notified().await;
+    dbos.resume::<u32, Error>(id).await.expect("resume failed");
+    // Let go while the new owner may still be running, so either order of the two has to hold.
+    gate.release.notify_one();
+
+    let outcome = tokio::time::timeout(Duration::from_secs(10), stale.result())
+        .await
+        .expect("the stale execution never ended")
+        .expect("the stale execution failed");
+    assert_eq!(outcome, 2, "the owner's outcome");
+    assert_eq!(
+        panicking.load(Ordering::SeqCst),
+        1,
+        "only the stale execution met the conflict"
+    );
+    let row = reader(&db).await.get_workflow(id).await.unwrap().unwrap();
+    assert_eq!(row.status, WorkflowState::Success);
+
+    dbos.shutdown().await;
+}
+
 /// **A workflow deleted while it runs stops at its next durable call**, whichever that is, and its
 /// caller is told the workflow is gone.
 #[tokio::test]

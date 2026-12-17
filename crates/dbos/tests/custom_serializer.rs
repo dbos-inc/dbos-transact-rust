@@ -883,6 +883,83 @@ async fn a_result_the_custom_serializer_refuses_is_recorded_as_the_workflows_err
     dbos.shutdown().await;
 }
 
+/// [`Backwards`], except that it panics on [`FORBIDDEN`] holding a lock, and so on every value after
+/// that: the lock is poisoned.
+#[derive(Debug, Default)]
+struct Poisoned(std::sync::Mutex<()>);
+
+impl CustomSerializer for Poisoned {
+    fn name(&self) -> &str {
+        NAME
+    }
+
+    fn serialize(
+        &self,
+        value: Payload<'_>,
+    ) -> Result<String, Box<dyn std::error::Error + Send + Sync>> {
+        let _key = self.0.lock().unwrap();
+        let json = serde_json::to_string(&value)?;
+        assert_ne!(json, serde_json::to_string(FORBIDDEN)?);
+        Ok(json.chars().rev().collect())
+    }
+
+    fn deserialize(
+        &self,
+        text: &str,
+        into: PayloadSlot<'_>,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        Backwards.deserialize(text, into)
+    }
+}
+
+/// **A custom serializer that panics has refused the value**, so the workflow ends `ERROR` even when
+/// it panics on the error recorded in the result's place: the row holds the fixed marker, and the
+/// body does not run again.
+#[tokio::test]
+async fn a_custom_serializer_that_panics_still_ends_the_workflow() {
+    let db = test_database().await;
+    let dbos = DBOS::new(config(
+        "custom-panics",
+        &db,
+        Serializer::custom(Poisoned::default()),
+    ));
+    let runs = Arc::new(AtomicU32::new(0));
+    let forbidden = dbos
+        .register_workflow("forbidden", {
+            let runs = Arc::clone(&runs);
+            move |(): ()| {
+                runs.fetch_add(1, Ordering::SeqCst);
+                async { Ok::<_, Error>(FORBIDDEN.to_owned()) }
+            }
+        })
+        .unwrap();
+    dbos.launch().await.expect("launch failed");
+
+    let handle = forbidden.start(()).await.unwrap();
+    let id = handle.workflow_id().to_owned();
+    let error = tokio::time::timeout(DEADLINE, handle.result())
+        .await
+        .expect("the workflow finishes")
+        .unwrap_err();
+    // The marker is no text of the serializer's, so it reads back as an error that doesn't decode.
+    assert!(
+        matches!(&error, Error::Deserialization { what, .. } if what == "error"),
+        "{error:?}"
+    );
+    let (status, _) = row(
+        &db,
+        r#"SELECT status, serialization FROM "dbos"."workflow_status" WHERE workflow_uuid = $1"#,
+        &id,
+    )
+    .await;
+    assert_eq!(status.as_deref(), Some("ERROR"));
+    let executor = dbos.executor_id().unwrap();
+    let recovered = dbos.recover_workflows(&[executor.as_str()]).await.unwrap();
+    assert!(recovered.is_empty(), "{recovered:?}");
+    assert_eq!(runs.load(Ordering::SeqCst), 1, "the body ran again");
+    dbos.shutdown().await;
+}
+
 /// **A step result the custom serializer refuses is the step's error**, written by that serializer
 /// under the step's id; a fork past the step reads the refusal back without entering its body.
 #[tokio::test]

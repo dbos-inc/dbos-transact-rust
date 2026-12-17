@@ -22,6 +22,7 @@ use crate::context::Ctx;
 use crate::db_connection::{DbConnection, Owner};
 use crate::error::EngineOnly;
 use crate::error::{DurableError, EncodedError, Error, Failure, Result};
+use crate::panics::panic_message;
 use crate::remote::Remote;
 use crate::rt::JoinHandle;
 use crate::serialization::{
@@ -424,7 +425,21 @@ where
                 Err(join) if join.is_cancelled() => Err(Failure::Control(Error::Interrupted {
                     workflow_id: self.workflow_id.clone(),
                 })),
-                Err(join) => std::panic::resume_unwind(join.into_panic()),
+                // A panic the execution did not catch, such as one from a value the body held as
+                // shutdown's abort dropped it. It recorded nothing, so the row is still `PENDING`,
+                // and the panic is not this caller's: resumed inside a parent's body, it would end
+                // the parent for good.
+                Err(join) => {
+                    tracing::error!(
+                        workflow_id = self.workflow_id,
+                        panic = panic_message(&*join.into_panic())
+                            .unwrap_or("the panic carried no message"),
+                        "the task running the workflow panicked outside its body"
+                    );
+                    Err(Failure::Control(Error::Interrupted {
+                        workflow_id: self.workflow_id.clone(),
+                    }))
+                }
             },
             // Whether a missing row is "not yet" or "never again" is decided where the handle
             // was minted, because that is the only place that knows whether anything ever saw the

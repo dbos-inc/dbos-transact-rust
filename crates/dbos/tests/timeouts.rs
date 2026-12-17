@@ -159,6 +159,71 @@ async fn a_timed_out_attempt_is_retried_with_a_fresh_timeout() {
     dbos.shutdown().await;
 }
 
+/// **An attempt that panics as its timeout drops it has timed out**, so it is retried like any other
+/// rather than ending the workflow. Its token fires before its destructors run.
+#[dbos_test_support::test]
+async fn an_attempt_that_panics_as_its_timeout_drops_it_is_retried() {
+    /// Panics as it is dropped, noting whether its step had been told to stop by then.
+    struct Explodes {
+        token: tokio_util::sync::CancellationToken,
+        told: Arc<AtomicBool>,
+    }
+
+    impl Drop for Explodes {
+        fn drop(&mut self) {
+            self.told.store(self.token.is_cancelled(), Ordering::SeqCst);
+            if !std::thread::panicking() {
+                panic!("dropped");
+            }
+        }
+    }
+
+    let db = test_database().await;
+    let dbos = DBOS::new(config("exploding-timeout-app", &db));
+    let calls = Arc::new(AtomicU32::new(0));
+    let told = Arc::new(AtomicBool::new(false));
+    let workflow = dbos
+        .register_workflow("explodes_then_returns", {
+            let (calls, told) = (Arc::clone(&calls), Arc::clone(&told));
+            move |()| {
+                let (calls, told) = (Arc::clone(&calls), Arc::clone(&told));
+                async move {
+                    let options = StepOptions {
+                        max_attempts: 2,
+                        interval: Duration::from_millis(1),
+                        timeout: Some(Duration::from_millis(200)),
+                        ..Default::default()
+                    };
+                    dbos::step_with("explodes", options, || {
+                        let (calls, told) = (Arc::clone(&calls), Arc::clone(&told));
+                        async move {
+                            let attempt = calls.fetch_add(1, Ordering::SeqCst) + 1;
+                            if attempt == 1 {
+                                let _explodes = Explodes {
+                                    token: dbos::cancellation_token(),
+                                    told,
+                                };
+                                std::future::pending::<()>().await;
+                            }
+                            Ok::<u32, dbos::Error>(attempt)
+                        }
+                    })
+                    .await
+                }
+            }
+        })
+        .unwrap();
+    dbos.launch().await.expect("launch failed");
+
+    assert_eq!(workflow.run(()).await.expect("the workflow failed"), 2);
+    assert!(
+        told.load(Ordering::SeqCst),
+        "the attempt was dropped before its token fired"
+    );
+
+    dbos.shutdown().await;
+}
+
 /// Exhausting the policy on timeouts reports one per attempt.
 #[dbos_test_support::test]
 async fn every_attempt_timing_out_reports_each_timeout() {

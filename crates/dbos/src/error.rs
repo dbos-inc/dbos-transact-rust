@@ -333,11 +333,12 @@ pub enum Error<E = EngineOnly> {
         workflow_id: String,
     },
 
-    /// The workflow was cancelled by shutdown while this caller was waiting for it.
+    /// The workflow was cancelled by shutdown while this caller was waiting for it, or the task
+    /// running it panicked outside its body.
     ///
     /// Its row stays `PENDING`, so a later executor recovers it. Nothing was lost; this caller
     /// simply stopped being the one waiting.
-    #[error("the workflow {workflow_id} was interrupted by shutdown and left PENDING")]
+    #[error("the workflow {workflow_id} was interrupted and left PENDING")]
     Interrupted {
         /// The workflow that was interrupted.
         workflow_id: String,
@@ -355,6 +356,24 @@ pub enum Error<E = EngineOnly> {
         /// The workflow that failed.
         workflow_id: String,
         /// What it reported.
+        message: String,
+    },
+
+    /// The workflow's body panicked, or a step it ran did.
+    ///
+    /// The workflow's outcome, as an error its body returned would be: the workflow ends `ERROR`,
+    /// and recovery doesn't run it again. [`DBOS::rewind`](crate::DBOS::rewind) or
+    /// [`DBOS::fork`](crate::DBOS::fork) does, once the code is fixed. A step that panicked isn't
+    /// retried, whatever its [`StepOptions`](crate::StepOptions), and records nothing of its own,
+    /// so either one runs it again.
+    ///
+    /// Only a panic that unwinds can be recorded. In a program built with `panic = "abort"` it ends
+    /// the process, and the workflow is recovered as after any crash.
+    #[error("the workflow {workflow_id} panicked: {message}")]
+    WorkflowPanic {
+        /// The workflow that panicked.
+        workflow_id: String,
+        /// What the panic said.
         message: String,
     },
 
@@ -817,6 +836,13 @@ impl<E> Error<E> {
                 workflow_id,
                 message,
             },
+            Error::WorkflowPanic {
+                workflow_id,
+                message,
+            } => Error::WorkflowPanic {
+                workflow_id,
+                message,
+            },
             Error::Portable {
                 name,
                 message,
@@ -1052,8 +1078,8 @@ impl Error<EngineOnly> {
 /// interrupted rather than wrong.
 #[derive(Debug)]
 pub(crate) enum Failure {
-    /// The workflow's own failure, encoded as the workflow's row records it. This is what the
-    /// error column holds and what a replay decodes.
+    /// The workflow's own failure, an error it returned or its panic, encoded as the workflow's row
+    /// records it. This is what the error column holds and what a replay decodes.
     Recorded(EncodedError),
     /// One of ours. Never recorded as the workflow's outcome.
     Control(Error<EngineOnly>),

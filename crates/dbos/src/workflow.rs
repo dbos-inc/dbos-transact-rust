@@ -18,6 +18,7 @@ use crate::db_connection::DbConnection;
 use crate::error::{DurableError, EncodedError, Error, Failure, Result, refusal_detail};
 use crate::handle::{ChildResultPlacement, WorkflowHandle};
 use crate::instance::Executor;
+use crate::panics::{catch_call, catch_panic, panic_message};
 use crate::registry::{QualifiedWorkflowName, WorkflowRef};
 use crate::rt::AbortHandle;
 use crate::serialization::{EncodedOutput, PayloadEncoding, SerializationFormat, encode_input};
@@ -151,6 +152,14 @@ impl Tasks {
         cancelled
     }
 
+    /// Whether shutdown has begun cancelling these tasks.
+    ///
+    /// Set before the first is cancelled, so a task that learns another was cancelled finds this
+    /// set, even where its own cancellation has yet to reach it.
+    fn is_aborting(&self) -> bool {
+        self.lock().closed
+    }
+
     /// Waits until no task's future is left alive, counting any that arrive while it waits.
     async fn wait_all(&self) {
         loop {
@@ -211,6 +220,10 @@ impl ActiveWorkflows {
 
 /// Keeps an execution counted for as long as its future exists, and once a workflow's last one
 /// here ends, releases what external storage keeps for it.
+///
+/// **A panic from the release is logged and goes no further.** The guard is dropped after the
+/// outcome is recorded, so one let out would lose that outcome and tell the caller that a finished
+/// workflow was interrupted.
 struct ActiveGuard {
     executor: Arc<Executor>,
     workflow_id: String,
@@ -230,8 +243,13 @@ impl Drop for ActiveGuard {
     fn drop(&mut self) {
         if self.executor.active_workflows().left(&self.workflow_id)
             && let Some(storage) = self.executor.db_connection().external_storage()
+            && let Err(payload) = catch_call(|| storage.release_workflow(&self.workflow_id))
         {
-            storage.release_workflow(&self.workflow_id);
+            tracing::error!(
+                workflow_id = self.workflow_id,
+                panic = panic_message(&*payload).unwrap_or("the panic carried no message"),
+                "external storage panicked releasing what it kept for the workflow"
+            );
         }
     }
 }
@@ -299,20 +317,22 @@ where
     task
 }
 
-/// Logs a panic escaping a workflow body, from inside the unwind.
+/// Logs a panic escaping an execution, from inside the unwind.
 ///
-/// A panic is deliberately not an outcome — nothing is recorded and the row stays `PENDING`, the
-/// same as a crash — but it must not be *silent*. The task parks the panic in its
-/// [`JoinHandle`](crate::rt::JoinHandle), and a caller that dropped its future never joins it, so without this the only evidence would be the
-/// panic hook's stderr line: no workflow id, nothing about the durable consequence.
+/// **Not the workflow body's own panic**, which [`execute`] catches and records as the workflow's
+/// error. What is left is one from outside its poll, such as a value the body held that panics as
+/// shutdown's abort drops it. Nothing is recorded then and the row stays `PENDING`, the same as
+/// after a crash, but it must not be *silent*. The task parks the panic in its
+/// [`JoinHandle`](crate::rt::JoinHandle), and a caller that dropped its future never joins it, so
+/// without this the only evidence would be the panic hook's stderr line: no workflow id, nothing
+/// about the durable consequence.
 ///
 /// A drop guard because the unwind is the only place the case can be observed: an async block's
-/// live locals are dropped as the panic unwinds out of `poll`, with `std::thread::panicking()`
-/// true, and the workflow span still entered.
+/// live locals are dropped as the panic unwinds through it, with `std::thread::panicking()` true.
 ///
 /// `panicking()` is the whole of the discrimination, which is why there is nothing to defuse. The
-/// guard is dropped on every path — completion, panic, and the abort that shutdown issues — and
-/// only the middle one is inside an unwind.
+/// guard is dropped on every path, and an execution that completes, or that shutdown's abort drops
+/// without a panic, is not inside an unwind.
 struct PanicLog<'a> {
     workflow_id: &'a str,
 }
@@ -322,8 +342,8 @@ impl Drop for PanicLog<'_> {
         if std::thread::panicking() {
             tracing::error!(
                 workflow_id = self.workflow_id,
-                "the workflow body panicked: no outcome is recorded, and the row stays PENDING \
-                 for a later executor to recover"
+                "the workflow's execution panicked outside its body: no outcome is recorded, and \
+                 the row stays PENDING for a later executor to recover"
             );
         }
     }
@@ -2235,6 +2255,10 @@ impl Deadline {
 /// The local timer is what interrupts a body blocked outside any step, which no durable check would
 /// reach. When it wins, the body is dropped and [`time_out`] records the timeout.
 ///
+/// **A value the body held may panic as it is dropped**, which is logged and changes nothing: the
+/// workflow timed out. Let out of here, the panic would end the execution before it recorded that,
+/// and a parent awaiting it would take the panic for its own.
+///
 /// **Shutdown deliberately doesn't go through here.** It aborts the task outright, so no code of
 /// ours runs and no row is written, and the workflow is recovered. The deadline and shutdown use
 /// different mechanisms rather than a shared hook, so there is no cancellation cause to inspect.
@@ -2252,13 +2276,22 @@ where
         return Ended::Body(body.await);
     };
 
+    // Boxed so that it can be dropped here, inside the catch, rather than at the end of the scope.
+    let mut body = Box::pin(body);
     // Biased so a body that finished in the same instant keeps its outcome: it did complete, and
     // recording a completed workflow as cancelled would discard work that was actually done.
     tokio::select! {
         biased;
-        outcome = body => Ended::Body(outcome),
-        () = crate::rt::sleep_until(expires) => Ended::DeadlinePassed,
+        outcome = body.as_mut() => return Ended::Body(outcome),
+        () = crate::rt::sleep_until(expires) => {}
     }
+    if let Err(payload) = catch_call(move || drop(body)) {
+        tracing::error!(
+            panic = panic_message(&*payload).unwrap_or("the panic carried no message"),
+            "the workflow's body panicked as its passed deadline dropped it; the timeout stands"
+        );
+    }
+    Ended::DeadlinePassed
 }
 
 /// How an execution ended, and so whether its caller has anything left to record.
@@ -2346,8 +2379,13 @@ async fn execute(
         expires,
         Ctx::scope(ctx, async move {
             let outcome = async {
-                let encoded = workflow(input, encoding.clone()).await?;
-                Ok(EncodedOutput { encoded, encoding })
+                match catch_panic(workflow(input, encoding.clone())).await {
+                    Ok(returned) => Ok(EncodedOutput {
+                        encoded: returned?,
+                        encoding,
+                    }),
+                    Err(payload) => Err(panicked(executor, workflow_id, &*payload, encoding)),
+                }
             }
             .await;
             // **A start the body dropped may still be writing under this execution's token**,
@@ -2461,6 +2499,41 @@ async fn execute(
             adopt_superseded(executor, workflow_id, slot).await
         }
     }
+}
+
+/// How a workflow whose body panicked failed: with the panic, as its recorded error.
+///
+/// A body can panic on the error that told it to stop, by unwrapping it. Most need no telling
+/// apart here: a suspended execution records nothing, and the outcome write is refused for one that
+/// was cancelled or superseded.
+///
+/// **Shutdown is the one that does.** It cancels one task after another, so a parent can unwrap its
+/// child's [`Interrupted`](Error::Interrupted) before its own turn comes, still owning its row. A
+/// panic once shutdown has begun cancelling is therefore an interruption, whatever it says, and
+/// recovery runs the workflow again. A bug that panicked just then panics again there.
+fn panicked(
+    executor: &Executor,
+    workflow_id: &str,
+    payload: &(dyn std::any::Any + Send),
+    encoding: PayloadEncoding,
+) -> Failure {
+    let message = panic_message(payload).unwrap_or("the panic carried no message");
+    if executor.tasks(Role::Workflow).is_aborting() {
+        tracing::warn!(
+            panic = message,
+            "the workflow body panicked as shutdown interrupted it: no outcome is recorded"
+        );
+        return Failure::Control(Error::Interrupted {
+            workflow_id: workflow_id.to_owned(),
+        });
+    }
+    // Not that it is recorded: the execution may be suspended or superseded, or the write may fail.
+    tracing::error!(panic = message, "the workflow body panicked");
+    let panic: Error = Error::WorkflowPanic {
+        workflow_id: workflow_id.to_owned(),
+        message: message.to_owned(),
+    };
+    Failure::Recorded(EncodedError::of(&panic, encoding))
 }
 
 /// Returns the outcome another execution records, for an execution that execution has overtaken.
@@ -2810,6 +2883,90 @@ mod tests {
                 .any(|e| e.level == tracing::Level::ERROR && e.message.contains("panicked")),
             "the unwind must produce the error event: {events:?}"
         );
+    }
+
+    /// **A body that unwraps its child's interruption is interrupted too**, not failed: shutdown
+    /// cancels one task after another, so a parent can meet its child's cancellation before its own
+    /// and still be able to write an outcome.
+    ///
+    /// The parent runs outside the tasks shutdown cancels, which holds it at that moment.
+    #[tokio::test]
+    async fn a_panic_on_a_shutdown_leaves_the_workflow_pending() {
+        let db = dbos_test_support::test_database().await;
+        let dbos = crate::DBOS::new(crate::Config {
+            migrate: false,
+            app_version: Some("1.0.0".to_owned()),
+            ..crate::Config::new("panic-on-shutdown", db.url())
+        });
+        let child = dbos
+            .register_workflow("child", |()| {
+                std::future::pending::<std::result::Result<(), Error>>()
+            })
+            .unwrap();
+        let parent = dbos
+            .register_workflow("parent", {
+                let dbos = dbos.clone();
+                move |()| {
+                    let (dbos, child) = (dbos.clone(), child.clone());
+                    async move {
+                        let child = child.start(()).await?;
+                        let executor = dbos.executor("test")?;
+                        executor.tasks(Role::Workflow).abort_all().await;
+                        let interrupted = child.result().await;
+                        assert!(
+                            !matches!(interrupted, Err(Error::Interrupted { .. })),
+                            "unwrapped the interruption"
+                        );
+                        Ok::<_, Error>(())
+                    }
+                }
+            })
+            .unwrap();
+        dbos.launch().await.expect("launch failed");
+        let executor = dbos.executor("test").expect("launched");
+        let id = "wf-parent";
+        executor
+            .sysdb()
+            .init_workflow(
+                &NewWorkflow::new(id),
+                None,
+                WorkflowIdReusePolicy::ReturnExisting,
+            )
+            .await
+            .unwrap();
+        crate::context::own_for_test(&db, id).await;
+
+        let encoding = PayloadEncoding::Native;
+        let ctx = Ctx::new(
+            Arc::clone(&executor),
+            id,
+            crate::context::TEST_OWNER,
+            None,
+            encoding.clone(),
+        );
+        let input = Some(encode_input::<_, crate::EngineOnly>(&(), &encoding).unwrap());
+        let ended = execute(
+            &executor,
+            parent.qualified_name(),
+            id,
+            input,
+            encoding,
+            ctx,
+            None,
+            None,
+        )
+        .await;
+        assert!(
+            matches!(
+                &ended,
+                Err(Failure::Control(Error::Interrupted { workflow_id })) if workflow_id == id
+            ),
+            "the parent was not interrupted"
+        );
+        let row = executor.sysdb().get_workflow(id).await.unwrap().unwrap();
+        assert_eq!(row.status, crate::sysdb::types::WorkflowState::Pending);
+
+        dbos.shutdown().await;
     }
 
     /// The half that makes shutdown mean "stopped" rather than "told to stop": the sweep does not

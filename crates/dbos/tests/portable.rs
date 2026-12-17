@@ -400,6 +400,44 @@ struct CardDeclined {
     attempts: u32,
 }
 
+/// A portable workflow's panic is an envelope named for the error, as any of DBOS's own errors is,
+/// and reads back as itself.
+#[tokio::test]
+async fn a_portable_workflows_panic_is_an_envelope() {
+    let db = test_database().await;
+    let dbos = DBOS::new(config("portable-panic", &db));
+    let explodes = dbos
+        .register_workflow_with("explodes", portable(), |explode: bool| async move {
+            assert!(!explode, "a bug");
+            Ok::<_, Error>(())
+        })
+        .unwrap();
+    dbos.launch().await.expect("launch failed");
+
+    let handle = explodes.start(true).await.expect("start failed");
+    let id = handle.workflow_id().to_owned();
+    let error = handle.result().await.unwrap_err();
+    assert!(
+        matches!(&error, Error::WorkflowPanic { workflow_id, message } if *workflow_id == id && message == "a bug"),
+        "{error:?}"
+    );
+    let recorded = scalar(
+        &db,
+        r#"SELECT error FROM "dbos"."workflow_output" WHERE workflow_uuid = $1"#,
+        &id,
+    )
+    .await
+    .expect("no error was recorded");
+    let recorded: serde_json::Value = serde_json::from_str(&recorded).unwrap();
+    assert_eq!(recorded["name"], "dbos::WorkflowPanic");
+    assert_eq!(
+        recorded["message"],
+        format!("the workflow {id} panicked: a bug")
+    );
+
+    dbos.shutdown().await;
+}
+
 /// A portable workflow's error is the envelope every SDK reads, with the error's fields as its
 /// `data`. A reader whose error type it is gets the error itself back; any other reader gets
 /// [`Error::Portable`].
