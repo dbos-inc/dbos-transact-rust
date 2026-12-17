@@ -533,15 +533,13 @@ pub(crate) fn encode<T: Serialize, E>(
 ///
 /// **A text column cannot store a NUL**: PostgreSQL rejects the write (`22021`,
 /// `character_not_in_repertoire`), while CockroachDB stores it. Rejected at the write, a workflow's
-/// outcome or a step's would surface as a failure of the system database — a control signal, which
-/// leaves the row `PENDING` for recovery to run the body again, side effects and all, only to be
-/// rejected the same way, until the recovery limit parks it. Refused here, a workflow's or a step's
-/// outcome takes the path every other refusal of one takes: a result is recorded as the error it
-/// could not be, and an error as its stand-in or the fixed marker. A management call's checkpoint,
-/// which encodes through the [`StepCodec`](crate::sysdb::types::StepCodec), is not an outcome: its
-/// refusal stays a control signal, as any refusal of a checkpoint is. Refused
-/// on both databases alike, so an application does not behave differently on the one it moves to,
-/// and so that what decides is the text rather than an error code each database spells its own way.
+/// outcome could not be saved, which leaves the row `PENDING` for recovery to run the body again,
+/// side effects and all, only to be rejected the same way, until the recovery limit parks it; a
+/// step's result would be lost, with nothing recorded for a replay to read. Refused here, either
+/// takes the path every other refusal of one takes: a result is recorded as the error it could not
+/// be, and an error as its stand-in or, for a workflow's or a step's, the fixed marker. Refused on
+/// both databases alike, so an application does not behave differently on the one it moves to, and
+/// so that what decides is the text rather than an error code each database spells its own way.
 ///
 /// Only a custom serializer's text needs this: JSON writes a NUL as `\u0000`.
 fn refuse_nul<E>(text: String, what: &'static str) -> Result<String, E> {

@@ -1502,13 +1502,13 @@ async fn restore_schema(db: &TestDatabase) {
         .unwrap();
 }
 
-/// A client call's error as the workflow body received it: the SQLSTATE of a permanent failure of
+/// A client call's error as the workflow body received it: the SQLSTATE of an unretried failure of
 /// the client's database, or the whole error for any other.
 fn failed(error: Error) -> String {
     match error {
         Error::SystemDatabase(dbos::sysdb::Error::Backend(dbos::sysdb::BackendError {
             sqlstate: Some(sqlstate),
-            kind: dbos::sysdb::BackendErrorKind::Permanent,
+            kind: dbos::sysdb::BackendErrorKind::Other,
             ..
         })) => sqlstate,
         other => format!("{other:?}"),
@@ -1525,9 +1525,9 @@ struct Answers {
     read: Result<Option<String>, String>,
 }
 
-/// **A permanent failure of the client's database is recorded as its step's error**, as the error
-/// it is, and a replay returns it without calling again: through a plain call, an enqueue, a
-/// handle's result and a stream read.
+/// **An unretried failure of the client's database is recorded as its step's error**, as the error
+/// it is, and a replay returns it without calling again: through a plain call, an enqueue and a
+/// handle's result. A stream read's is returned and not recorded, and a replay reads again.
 #[tokio::test]
 async fn a_failure_of_the_clients_database_is_recorded_and_replayed() {
     bounded(async {
@@ -1575,7 +1575,7 @@ async fn a_failure_of_the_clients_database_is_recorded_and_replayed() {
         break_schema(&elsewhere).await;
         let parent = "cs-failing-1";
         let first = caller.run_with((), run(parent)).await.unwrap();
-        // An undefined table: a permanent failure of the client's database, which each call hands
+        // An undefined table: an unretried failure of the client's database, which each call hands
         // the body as it is.
         for (failure, step) in [
             (first.listed.as_ref().err(), "DBOSClient.listWorkflows"),
@@ -1595,7 +1595,6 @@ async fn a_failure_of_the_clients_database_is_recorded_and_replayed() {
                 (0, "DBOSClient.listWorkflows"),
                 (1, "DBOSClient.enqueue"),
                 (2, "DBOSClient.getResult"),
-                (3, "DBOSClient.readStream"),
             ]
         );
         for step in &steps {
@@ -1604,6 +1603,14 @@ async fn a_failure_of_the_clients_database_is_recorded_and_replayed() {
 
         restore_schema(&elsewhere).await;
         let replayed: Answers = replay(&dbos, parent, 4).await.unwrap();
+        assert_ne!(
+            replayed.read, first.read,
+            "the replay did not read the stream again"
+        );
+        let first = Answers {
+            read: replayed.read.clone(),
+            ..first
+        };
         assert_eq!(replayed, first, "the replay called the client again");
         let enqueued = sqlx::query_scalar::<_, i64>(
             r#"SELECT count(*) FROM "dbos"."workflow_status" WHERE name = 'cs-remote'"#,
@@ -1620,8 +1627,8 @@ async fn a_failure_of_the_clients_database_is_recorded_and_replayed() {
 }
 
 /// **A workflow that returns a client call's database error fails with it**, on its first run and
-/// on a replay alike, and a recovery does not run it again: through a plain call, a handle's result
-/// and a stream read.
+/// on a replay alike, and a recovery does not run it again: through a plain call and a handle's
+/// result. Through a stream read too, but a replay of that one reads again.
 #[tokio::test]
 async fn a_workflow_that_returns_a_clients_database_error_fails_with_it() {
     bounded(async {
@@ -1695,11 +1702,63 @@ async fn a_workflow_that_returns_a_clients_database_error_fails_with_it() {
         for (call, first) in calls.into_iter().zip(firsts) {
             let parent = format!("cs-returned-{call}");
             let replayed = failed(replay(&dbos, &parent, 1).await);
-            assert_eq!(replayed, first, "the replay called the client again");
+            if call == "read" {
+                assert_ne!(replayed, first, "the replay did not read the stream again");
+            } else {
+                assert_eq!(replayed, first, "the replay called the client again");
+            }
             assert_eq!(status(parent).await, WorkflowState::Error, "{call}");
         }
 
         client.close().await;
+        dbos.shutdown().await;
+    })
+    .await;
+}
+
+/// **A closed client's error is its call's answer**, since its pool never reopens: the step records
+/// it, the workflow that returns it ends `ERROR`, and a recovery does not run it again.
+#[tokio::test]
+async fn a_workflow_that_returns_a_closed_clients_error_fails_with_it() {
+    bounded(async {
+        let db = test_database().await;
+        let app = "client-steps-closed";
+        let dbos = DBOS::new(config(app, &db));
+        let client = client(app, &db).await;
+        let caller = dbos
+            .register_workflow("cs-closed", {
+                let client = client.clone();
+                move |()| {
+                    let client = client.clone();
+                    async move {
+                        let rows = client.list_workflows(&WorkflowFilter::default()).await?;
+                        Ok::<_, Error>(rows.len())
+                    }
+                }
+            })
+            .unwrap();
+        dbos.launch().await.expect("launch failed");
+        client.close().await;
+
+        let parent = "cs-closed-1";
+        let failed = caller.run_with((), run(parent)).await.unwrap_err();
+        assert!(
+            matches!(
+                &failed,
+                Error::SystemDatabase(dbos::sysdb::Error::Backend(backend))
+                    if backend.kind == dbos::sysdb::BackendErrorKind::Other
+            ),
+            "{failed:?}"
+        );
+        let steps = steps_of(&db, parent).await;
+        assert_eq!(names(&steps), [(0, "DBOSClient.listWorkflows")]);
+        assert!(steps[0].error.is_some(), "the step recorded no error");
+        let row = reader(&db).await.get_workflow(parent).await.unwrap();
+        assert_eq!(row.unwrap().status, WorkflowState::Error);
+        let executor = dbos.executor_id().unwrap();
+        let recovered = dbos.recover_workflows(&[executor.as_str()]).await.unwrap();
+        assert!(recovered.is_empty(), "recovered {recovered:?}");
+
         dbos.shutdown().await;
     })
     .await;
@@ -1784,10 +1843,11 @@ async fn a_control_error_from_a_client_call_is_not_recorded() {
     .await;
 }
 
-/// **A client's await of a parked workflow is not recorded.** The await fails, and once the
-/// workflow is resumed and finishes, a rerun of the caller awaits again and gets its result.
+/// **An await of a parked workflow is recorded**, through a client's handle and the executor's own.
+/// The await fails, and a rerun of the caller fails the same way, though the parked workflow has
+/// been resumed and has finished since.
 #[tokio::test]
-async fn a_clients_await_of_a_parked_workflow_is_not_recorded() {
+async fn an_await_of_a_parked_workflow_is_recorded() {
     bounded(async {
         let db = test_database().await;
         let app = "client-steps-parked";
@@ -1797,13 +1857,15 @@ async fn a_clients_await_of_a_parked_workflow_is_not_recorded() {
         let caller = dbos
             .register_workflow("cs-awaits-parked", {
                 let client = client.clone();
-                move |awaited: String| {
+                move |(awaited, through_client): (String, bool)| {
                     let client = client.clone();
                     async move {
-                        client
-                            .retrieve_workflow::<String, EngineOnly>(&awaited)
-                            .result()
-                            .await
+                        let handle = if through_client {
+                            client.retrieve_workflow::<String, EngineOnly>(&awaited)
+                        } else {
+                            dbos::retrieve_workflow::<String, EngineOnly>(&awaited)?
+                        };
+                        handle.result().await
                     }
                 }
             })
@@ -1817,54 +1879,59 @@ async fn a_clients_await_of_a_parked_workflow_is_not_recorded() {
         .await
         .unwrap();
 
-        let awaited = "cs-parked";
-        target
-            .start_with(
-                (),
-                StartOptions {
-                    workflow_id: Some(awaited),
-                    queue: Some(QueueRequest::new(UNPOLLED)),
-                    ..StartOptions::default()
-                },
+        for (through_client, step) in [(true, "DBOSClient.getResult"), (false, "DBOS.getResult")] {
+            let awaited = format!("cs-parked-{through_client}");
+            target
+                .start_with(
+                    (),
+                    StartOptions {
+                        workflow_id: Some(&awaited),
+                        queue: Some(QueueRequest::new(UNPOLLED)),
+                        ..StartOptions::default()
+                    },
+                )
+                .await
+                .unwrap();
+            sqlx::query(
+                r#"UPDATE "dbos"."workflow_status" SET status = 'MAX_RECOVERY_ATTEMPTS_EXCEEDED'
+                   WHERE workflow_uuid = $1"#,
             )
+            .bind(&awaited)
+            .execute(&db.pool().await)
             .await
             .unwrap();
-        sqlx::query(
-            r#"UPDATE "dbos"."workflow_status" SET status = 'MAX_RECOVERY_ATTEMPTS_EXCEEDED'
-               WHERE workflow_uuid = $1"#,
-        )
-        .bind(awaited)
-        .execute(&db.pool().await)
-        .await
-        .unwrap();
 
-        let parent = "cs-awaits-parked-1";
-        let first = caller.run_with(awaited.to_owned(), run(parent)).await;
-        assert!(
-            matches!(first, Err(Error::MaxRecoveryAttemptsExceeded { .. })),
-            "the await did not report the parked workflow: {first:?}"
-        );
-        assert!(
-            steps_of(&db, parent).await.is_empty(),
-            "the await recorded the parked workflow"
-        );
+            let parent = format!("cs-awaits-parked-{through_client}");
+            let parked = |failed: &dbos::Result<String>| {
+                matches!(
+                    failed,
+                    Err(Error::MaxRecoveryAttemptsExceeded { workflow_id, .. })
+                        if *workflow_id == awaited
+                )
+            };
+            let first = caller
+                .run_with((awaited.clone(), through_client), run(&parent))
+                .await;
+            assert!(parked(&first), "{step}: {first:?}");
 
-        let resumed = dbos
-            .resume_with::<String, EngineOnly>(
-                awaited,
-                ResumeOptions {
-                    queue_name: Some("cs-resumed"),
-                    ..ResumeOptions::default()
-                },
-            )
-            .await
-            .unwrap();
-        assert_eq!(resumed.result().await.unwrap(), "done");
-        let again: String = replay(&dbos, parent, 0).await.unwrap();
-        assert_eq!(again, "done");
-        let steps = steps_of(&db, parent).await;
-        assert_eq!(names(&steps), [(0, "DBOSClient.getResult")]);
-        assert!(steps[0].error.is_none(), "the await recorded an error");
+            let resumed = dbos
+                .resume_with::<String, EngineOnly>(
+                    &awaited,
+                    ResumeOptions {
+                        queue_name: Some("cs-resumed"),
+                        ..ResumeOptions::default()
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(resumed.result().await.unwrap(), "done");
+            // From past the await, so it replays from its record.
+            let again = replay::<String>(&dbos, &parent, 1).await;
+            assert!(parked(&again), "{step}: {again:?}");
+            let steps = steps_of(&db, &parent).await;
+            assert_eq!(names(&steps), [(0, step)]);
+            assert!(steps[0].error.is_some(), "{step}: no error recorded");
+        }
 
         client.close().await;
         dbos.shutdown().await;
@@ -2179,11 +2246,10 @@ impl CustomSerializer for NoDatabaseFailures {
 struct StandIns {
     listed: Result<usize, String>,
     awaited: Result<String, String>,
-    read: Result<Option<String>, String>,
 }
 
 /// **An error the workflow's serializer refuses is recorded as a stand-in**, which the body gets on
-/// its first run and a replay alike: through a plain call, a handle's result and a stream read.
+/// its first run and a replay alike: through a plain call and a handle's result.
 #[tokio::test]
 async fn an_error_the_workflows_serializer_refuses_is_recorded_as_a_stand_in() {
     bounded(async {
@@ -2215,16 +2281,7 @@ async fn an_error_the_workflows_serializer_refuses_is_recorded_as_a_stand_in() {
                             .result()
                             .await
                             .map_err(stand_in);
-                        let read = client
-                            .read_stream::<String>("cs-awaited", "out", Default::default())
-                            .next()
-                            .await
-                            .map_err(stand_in);
-                        Ok::<_, Error>(StandIns {
-                            listed,
-                            awaited,
-                            read,
-                        })
+                        Ok::<_, Error>(StandIns { listed, awaited })
                     }
                 }
             })
@@ -2237,7 +2294,6 @@ async fn an_error_the_workflows_serializer_refuses_is_recorded_as_a_stand_in() {
         for (failure, step) in [
             (first.listed.as_ref().err(), "DBOSClient.listWorkflows"),
             (first.awaited.as_ref().err(), "DBOSClient.getResult"),
-            (first.read.as_ref().err(), "DBOSClient.readStream"),
         ] {
             assert!(
                 failure.is_some_and(|failure| failure.contains("no database failures")
@@ -2248,16 +2304,62 @@ async fn an_error_the_workflows_serializer_refuses_is_recorded_as_a_stand_in() {
         let steps = steps_of(&db, parent).await;
         assert_eq!(
             names(&steps),
-            [
-                (0, "DBOSClient.listWorkflows"),
-                (1, "DBOSClient.getResult"),
-                (2, "DBOSClient.readStream"),
-            ]
+            [(0, "DBOSClient.listWorkflows"), (1, "DBOSClient.getResult"),]
         );
 
         restore_schema(&elsewhere).await;
-        let replayed: StandIns = replay(&dbos, parent, 3).await.unwrap();
+        let replayed: StandIns = replay(&dbos, parent, 2).await.unwrap();
         assert_eq!(replayed, first, "the replay called the client again");
+
+        client.close().await;
+        dbos.shutdown().await;
+    })
+    .await;
+}
+
+/// **A client's write whose connection is lost in its commit is tried again.** Here it landed, and
+/// the next attempt finds it.
+#[tokio::test]
+async fn a_clients_write_that_may_have_committed_is_tried_again() {
+    use dbos::__test_hooks::{fail_once, points};
+
+    bounded(async {
+        let db = test_database().await;
+        let app = "client-steps-unknown";
+        let dbos = DBOS::new(config(app, &db));
+        let client = client(app, &db).await;
+        let enqueuer = dbos
+            .register_workflow("cs-unknown", {
+                let client = client.clone();
+                move |child: String| {
+                    let client = client.clone();
+                    async move {
+                        let options = EnqueueOptions {
+                            workflow_id: Some(&child),
+                            ..EnqueueOptions::new(UNPOLLED)
+                        };
+                        let enqueued: dbos::Result<WorkflowHandle<String>> =
+                            client.enqueue_with("cs-remote", (), options).await;
+                        Ok::<_, Error>(enqueued.map_err(failed).err())
+                    }
+                }
+            })
+            .unwrap();
+        dbos.launch().await.expect("launch failed");
+
+        let child = format!("cs-unknown-{}", uuid::Uuid::new_v4());
+        let failing = fail_once(
+            points::INIT_WORKFLOW_COMMIT,
+            &child,
+            dbos::sysdb::Error::Backend(dbos::sysdb::BackendError {
+                message: "injected: acknowledgement lost".to_owned(),
+                sqlstate: Some("08006".to_owned()),
+                kind: dbos::sysdb::BackendErrorKind::Connection,
+            }),
+        );
+        let refused = enqueuer.run_with(child, run("cs-unknown-1")).await;
+        assert_eq!(refused.unwrap(), None);
+        assert!(failing.fired() >= 2, "the enqueue was tried again");
 
         client.close().await;
         dbos.shutdown().await;

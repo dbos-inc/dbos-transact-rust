@@ -15,7 +15,7 @@ use dbos::sysdb::types::WorkflowState;
 use dbos::sysdb::{BackendError, BackendErrorKind, Error as SysdbError, INTERNAL_QUEUE};
 use dbos::{Config, DBOS, Error, QueueRequest, RunOptions, StartOptions, WorkflowIdReusePolicy};
 
-use dbos_test_support::{GetWorkflow, TestDatabase, test_database};
+use dbos_test_support::{Backend, GetWorkflow, TestDatabase, test_database};
 
 /// The version every instance in this file launches with: DBOS computes none, so a launch without
 /// one fails — and sharing it is what lets a relaunch recover what the previous launch left.
@@ -792,12 +792,11 @@ async fn running_before_launch_is_refused() {
     );
 }
 
-/// **A durable primitive's failure that a workflow catches is recorded at its step**, so a fork
-/// that replays the workflow takes the same branches, though each call would succeed now: an event
-/// write, an event read, a receive and a stream write, each failing once, permanently, in its own
-/// work.
+/// **A database failure of a durable primitive is returned and not recorded**: an event write, an
+/// event read, a receive and a stream write, each failing once, unretried, in its own work. A
+/// workflow that catches them carries on, and a replay makes each call again.
 #[tokio::test]
-async fn a_caught_primitive_failure_replays_on_the_same_branch() {
+async fn a_caught_primitive_failure_is_made_again_by_a_replay() {
     use dbos::__test_hooks::{fail_once, points};
     use dbos::EngineOnly;
 
@@ -839,7 +838,7 @@ async fn a_caught_primitive_failure_replays_on_the_same_branch() {
         SysdbError::Backend(BackendError {
             message: "injected: canceling statement due to statement timeout".to_owned(),
             sqlstate: Some("57014".to_owned()),
-            kind: BackendErrorKind::Permanent,
+            kind: BackendErrorKind::Other,
         })
     };
     let failing = [
@@ -867,24 +866,24 @@ async fn a_caught_primitive_failure_replays_on_the_same_branch() {
     }
     drop(failing);
 
-    // From the step after the last primitive, so the fork replays all four from their records.
-    let after = reader(&db)
+    let steps = reader(&db)
         .await
         .list_workflow_steps(&id, true, None, None, None)
         .await
-        .expect("read failed")
-        .iter()
-        .find(|step| step.step_name == "after")
-        .expect("the workflow reached its last step")
-        .step_id;
+        .expect("read failed");
+    // The event read's and the receive's deadlines landed before either call failed.
+    let names: Vec<&str> = steps.iter().map(|step| step.step_name.as_str()).collect();
+    assert_eq!(names, ["DBOS.sleep", "DBOS.sleep", "after"]);
+    assert!(steps.iter().all(|step| step.error.is_none()), "{steps:?}");
+    let after = steps.last().expect("the workflow took steps").step_id;
     let fork = dbos
         .fork::<Vec<String>, Error>(&id, after)
         .await
         .expect("fork failed");
     let replayed = fork.result().await.expect("the fork failed");
-    assert_eq!(
-        replayed, everything,
-        "the fork caught the same failures, from the records"
+    assert!(
+        replayed.is_empty(),
+        "nothing fails now, so the replay catches nothing: {replayed:?}"
     );
 
     dbos.shutdown().await;
@@ -1062,6 +1061,291 @@ async fn a_durable_call_given_a_nul_is_refused() {
         ),
         "a handle can't hold a NUL id"
     );
+
+    dbos.shutdown().await;
+}
+
+/// **A value too large for Postgres to index fails the call at once**, rather than being retried: the
+/// same value is refused every time. An event key, a stream key, a topic and a child's deduplication
+/// id are all indexed. Nothing is recorded, and a replay is refused the same way. CockroachDB indexes
+/// a value of any length.
+#[dbos_test_support::test]
+async fn a_value_too_large_to_index_fails_the_call() {
+    use dbos::EngineOnly;
+
+    fn sqlstate<T>(answer: dbos::Result<T, EngineOnly>) -> String {
+        match answer {
+            Err(Error::SystemDatabase(SysdbError::Backend(BackendError {
+                sqlstate: Some(sqlstate),
+                kind: BackendErrorKind::Other,
+                ..
+            }))) => sqlstate,
+            Err(other) => format!("{other:?}"),
+            Ok(_) => "accepted".to_owned(),
+        }
+    }
+
+    let db = test_database().await;
+    if db.backend() == Backend::Cockroach {
+        return;
+    }
+    let dbos = DBOS::new(config("too-large-to-index-app", &db));
+    let wf = dbos
+        .register_workflow("too-large-to-index", {
+            let instance = dbos.clone();
+            move |(own_id, long): (String, String)| {
+                let instance = instance.clone();
+                async move {
+                    let message = dbos::SendMessage {
+                        topic: Some(&long),
+                        ..dbos::SendMessage::new(&own_id, &1_u32)
+                    };
+                    let options = dbos::EnqueueOptions {
+                        deduplication_id: Some(&long),
+                        ..dbos::EnqueueOptions::new("idle-queue")
+                    };
+                    let enqueued: dbos::Result<dbos::WorkflowHandle<()>, EngineOnly> =
+                        instance.enqueue_with("remote", (), options).await;
+                    let answers = vec![
+                        sqlstate(dbos::set_event(&long, &1_u32).await),
+                        sqlstate(dbos::write_stream(&long, &1_u32).await),
+                        sqlstate(dbos::send_with(message, Default::default()).await),
+                        sqlstate(enqueued),
+                    ];
+                    dbos::step("after", || async { Ok::<_, Error>(()) }).await?;
+                    Ok::<_, Error>(answers)
+                }
+            }
+        })
+        .unwrap();
+    dbos.launch().await.expect("launch failed");
+
+    let id = format!("too-large-to-index-{}", uuid::Uuid::new_v4());
+    // Random, since Postgres compresses a value before it measures it.
+    let long: String = (0..200)
+        .map(|_| uuid::Uuid::new_v4().simple().to_string())
+        .collect();
+    let options = RunOptions {
+        workflow_id: Some(&id),
+        ..Default::default()
+    };
+    let running = wf.run_with((id.clone(), long), options);
+    let answers = dbos::__rt::timeout(Duration::from_secs(30), running)
+        .await
+        .expect("a call retried a refusal that never passes")
+        .expect("the workflow failed");
+    assert_eq!(answers, ["54000"; 4]);
+
+    let steps = reader(&db)
+        .await
+        .list_workflow_steps(&id, true, None, None, None)
+        .await
+        .expect("read failed");
+    let [after] = steps.as_slice() else {
+        panic!("a refused call was recorded: {steps:?}");
+    };
+    assert_eq!(after.step_name, "after");
+
+    let fork = dbos
+        .fork::<Vec<String>, Error>(&id, after.step_id)
+        .await
+        .expect("fork failed");
+    assert_eq!(fork.result().await.expect("the fork failed"), answers);
+
+    dbos.shutdown().await;
+}
+
+/// **A step or child workflow whose name is too large to index fails.** The name
+/// is part of the record, so there is nowhere to record the refusal; a workflow that returns it ends
+/// `ERROR`. CockroachDB indexes a name of any length.
+#[dbos_test_support::test]
+async fn a_name_too_large_to_index_ends_the_workflow() {
+    let db = test_database().await;
+    if db.backend() == Backend::Cockroach {
+        return;
+    }
+    // Random, since Postgres compresses a value before it measures it.
+    let long: String = (0..200)
+        .map(|_| uuid::Uuid::new_v4().simple().to_string())
+        .collect();
+    let dbos = DBOS::new(config("long-name-app", &db));
+    let child = dbos.register_workflow(&long, greet).unwrap();
+    let wf = dbos
+        .register_workflow("long-name", move |call: String| {
+            let (child, long) = (child.clone(), long.clone());
+            async move {
+                match call.as_str() {
+                    "step" => dbos::step(&long, || async { Ok::<_, Error>(()) }).await,
+                    _ => child.start(()).await.map(|_| ()),
+                }
+            }
+        })
+        .unwrap();
+    dbos.launch().await.expect("launch failed");
+
+    for call in ["step", "child"] {
+        let id = format!("long-name-{call}-{}", uuid::Uuid::new_v4());
+        let options = RunOptions {
+            workflow_id: Some(&id),
+            ..Default::default()
+        };
+        let failed = dbos::__rt::timeout(
+            Duration::from_secs(30),
+            wf.run_with(call.to_owned(), options),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("{call}: retried a refusal that never passes"));
+        assert!(
+            matches!(
+                &failed,
+                Err(Error::SystemDatabase(SysdbError::Backend(BackendError {
+                    kind: BackendErrorKind::Other,
+                    ..
+                })))
+            ),
+            "{call}: {failed:?}"
+        );
+        let reader = reader(&db).await;
+        let row = reader.get_workflow(&id).await.unwrap().unwrap();
+        assert_eq!(row.status, WorkflowState::Error, "{call}");
+        let steps = reader
+            .list_workflow_steps(&id, true, None, None, None)
+            .await
+            .expect("read failed");
+        assert!(steps.is_empty(), "{call}: {steps:?}");
+    }
+
+    dbos.shutdown().await;
+}
+
+/// **A call isn't made twice when its connection is lost in the commit**, and the commit landed: the
+/// retry finds the call's own record.
+#[tokio::test]
+async fn a_call_whose_acknowledgement_is_lost_is_not_made_twice() {
+    use dbos::__test_hooks::{fail_once, points};
+
+    let db = test_database().await;
+    let dbos = DBOS::new(config("unknown-commit-app", &db));
+    let wf = dbos
+        .register_workflow(
+            "calls",
+            |(call, id, other): (String, String, String)| async move {
+                match call.as_str() {
+                    "send" => dbos::send(&id, &"hello").await?,
+                    "recv" => {
+                        let received: Option<String> =
+                            dbos::recv(None, Duration::from_secs(60)).await?;
+                        // Either one: two sent in the same millisecond have no order.
+                        assert!(received.is_some());
+                    }
+                    "write" => dbos::write_stream("out", &1_u32).await?,
+                    _ => {
+                        dbos::fork_workflow::<String, dbos::EngineOnly>(&other, 0).await?;
+                    }
+                }
+                Ok::<_, Error>(())
+            },
+        )
+        .unwrap();
+    let finished = dbos.register_workflow("finished", greet).unwrap();
+    dbos.launch().await.expect("launch failed");
+    let other = format!("finished-{}", uuid::Uuid::new_v4());
+    run_as(&finished, &other).await.unwrap();
+
+    let mut running = Vec::new();
+    for (call, point, count) in [
+        (
+            "send",
+            points::PRIMITIVE_COMMIT,
+            "FROM dbos.notifications WHERE destination_uuid = $1",
+        ),
+        (
+            "recv",
+            points::PRIMITIVE_COMMIT,
+            "FROM dbos.notifications WHERE destination_uuid = $1 AND consumed",
+        ),
+        (
+            "write",
+            points::PRIMITIVE_COMMIT,
+            "FROM dbos.streams WHERE workflow_uuid = $1",
+        ),
+        (
+            "fork",
+            points::STEP_RUNNER_COMMIT,
+            "FROM dbos.workflow_status WHERE forked_from = $1",
+        ),
+    ] {
+        let id = format!("unknown-commit-{call}-{}", uuid::Uuid::new_v4());
+        let failing = fail_once(
+            point,
+            &id,
+            SysdbError::Backend(BackendError {
+                message: "injected: acknowledgement lost".to_owned(),
+                sqlstate: Some("08006".to_owned()),
+                kind: BackendErrorKind::Connection,
+            }),
+        );
+        let input = (call.to_owned(), id.clone(), other.clone());
+        let options = StartOptions {
+            workflow_id: Some(&id),
+            ..StartOptions::default()
+        };
+        let handle = wf.start_with(input, options).await.unwrap();
+        if call == "recv" {
+            // Two, so a second receive would have one to take.
+            dbos.send(&id, &"first").await.unwrap();
+            dbos.send(&id, &"second").await.unwrap();
+        }
+        running.push((call, failing, handle, count));
+    }
+    for (call, failing, handle, count) in running {
+        let id = handle.workflow_id().to_owned();
+        handle
+            .result()
+            .await
+            .unwrap_or_else(|e| panic!("{call}: {e}"));
+        assert!(failing.fired() >= 1, "{call}");
+        let of = if call == "fork" { &other } else { &id };
+        let made: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT count(*) {count}")))
+            .bind(of)
+            .fetch_one(&db.pool().await)
+            .await
+            .unwrap();
+        assert_eq!(made, 1, "{call}");
+    }
+
+    dbos.shutdown().await;
+}
+
+/// **A workflow whose outcome's acknowledgement is lost ends with that outcome.** The write lands and
+/// is reported as a failure; the next attempt finds the workflow finished, and the caller gets the
+/// recorded output.
+#[tokio::test]
+async fn an_outcome_whose_acknowledgement_is_lost_stands() {
+    use dbos::__test_hooks::{fail_once, points};
+
+    let db = test_database().await;
+    let dbos = DBOS::new(config("unknown-outcome-app", &db));
+    let wf = dbos.register_workflow("greets", greet).unwrap();
+    dbos.launch().await.expect("launch failed");
+
+    let id = format!("unknown-outcome-{}", uuid::Uuid::new_v4());
+    let failing = fail_once(
+        points::WORKFLOW_OUTCOME_COMMIT,
+        &id,
+        SysdbError::Backend(BackendError {
+            message: "injected: acknowledgement lost".to_owned(),
+            sqlstate: Some("08006".to_owned()),
+            kind: BackendErrorKind::Connection,
+        }),
+    );
+    let answer = dbos::__rt::timeout(Duration::from_secs(30), run_as(&wf, &id))
+        .await
+        .expect("the caller waited on a finished workflow");
+    assert_eq!(failing.fired(), 1);
+    assert_eq!(answer.unwrap(), "hello");
+    let row = reader(&db).await.get_workflow(&id).await.unwrap().unwrap();
+    assert_eq!(row.status, WorkflowState::Success);
 
     dbos.shutdown().await;
 }

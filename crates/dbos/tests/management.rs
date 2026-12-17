@@ -845,7 +845,7 @@ async fn forking_from_a_chosen_step_replays_the_steps_below_it() {
     dbos.shutdown().await;
 }
 
-/// **A management call that fails permanently inside a workflow is recorded as its step's
+/// **A management call that fails for good inside a workflow is recorded as its step's
 /// outcome**, so a replay gives the failure back rather than making the call again once its cause
 /// is gone, and a workflow that returns the failure ends `ERROR` rather than waiting for recovery.
 ///
@@ -855,9 +855,9 @@ async fn forking_from_a_chosen_step_replays_the_steps_below_it() {
 /// The constraint and the workflow it guards are named for this run alone, so a constraint left
 /// behind by a failed assertion holds no other test's rows, on this lease or a later one.
 #[tokio::test]
-async fn a_permanent_failure_of_a_management_call_is_recorded_and_replayed() {
+async fn an_unretried_failure_of_a_management_call_is_recorded_and_replayed() {
     let db = test_database().await;
-    let dbos = DBOS::new(config("permanent-failure-app", &db));
+    let dbos = DBOS::new(config("unretried-failure-app", &db));
     let run = uuid::Uuid::new_v4().simple().to_string();
     let victim = format!("victim-{run}");
     let constraint = format!("victim_stays_{run}");
@@ -930,7 +930,7 @@ async fn a_permanent_failure_of_a_management_call_is_recorded_and_replayed() {
             &outside,
             Err(Error::SystemDatabase(sysdb::Error::Backend(sysdb::BackendError {
                 sqlstate: Some(sqlstate),
-                kind: sysdb::BackendErrorKind::Permanent,
+                kind: sysdb::BackendErrorKind::Other,
                 ..
             }))) if sqlstate == "23514"
         ),
@@ -952,7 +952,7 @@ async fn a_permanent_failure_of_a_management_call_is_recorded_and_replayed() {
             &returned,
             Err(Error::SystemDatabase(sysdb::Error::Backend(sysdb::BackendError {
                 sqlstate: Some(sqlstate),
-                kind: sysdb::BackendErrorKind::Permanent,
+                kind: sysdb::BackendErrorKind::Other,
                 ..
             }))) if sqlstate == "23514"
         ),
