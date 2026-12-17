@@ -596,7 +596,12 @@ impl PostgresSystemDatabase {
             ensure_database_exists(config.url).await?;
         }
 
-        let mut pool = PgPoolOptions::new().max_connections(config.max_connections);
+        // Every sysdb operation already retries connection errors through `with_retry`, and sqlx
+        // discards a broken connection when its query fails, so pinging every checkout with an
+        // extra round trip only doubles latency on the hot path.
+        let mut pool = PgPoolOptions::new()
+            .max_connections(config.max_connections)
+            .test_before_acquire(false);
         if let Some(millis) = config.idle_transaction_timeout.millis()
             && !options_set_idle_transaction_timeout(config.url)
         {
