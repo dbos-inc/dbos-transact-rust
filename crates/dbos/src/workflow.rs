@@ -220,6 +220,10 @@ impl ActiveWorkflows {
 
 /// Keeps an execution counted for as long as its future exists, and once a workflow's last one
 /// here ends, releases what external storage keeps for it.
+///
+/// **A panic from the release is logged and goes no further.** The guard is dropped after the
+/// outcome is recorded, so one let out would lose that outcome and tell the caller that a finished
+/// workflow was interrupted.
 struct ActiveGuard {
     executor: Arc<Executor>,
     workflow_id: String,
@@ -239,8 +243,13 @@ impl Drop for ActiveGuard {
     fn drop(&mut self) {
         if self.executor.active_workflows().left(&self.workflow_id)
             && let Some(storage) = self.executor.db_connection().external_storage()
+            && let Err(payload) = catch_call(|| storage.release_workflow(&self.workflow_id))
         {
-            storage.release_workflow(&self.workflow_id);
+            tracing::error!(
+                workflow_id = self.workflow_id,
+                panic = panic_message(&*payload).unwrap_or("the panic carried no message"),
+                "external storage panicked releasing what it kept for the workflow"
+            );
         }
     }
 }

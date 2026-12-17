@@ -15,6 +15,7 @@ use crate::checkpoint::{
 };
 use crate::context::{Ctx, StepStatus};
 use crate::error::{DurableError, EngineOnly, Error, Result};
+use crate::panics::{catch_call, panic_message};
 use crate::serialization::{Serializer, decode_tagged};
 use crate::sysdb::types::{AwaitedOutcome, Timestamp};
 
@@ -563,9 +564,8 @@ where
     // **An attempt that returns disarms it**, which is what keeps the token a signal that the
     // step was abandoned rather than a step-is-over broadcast: the body reached an outcome and
     // had its chance to clean up, and work it deliberately left running is not this function's to
-    // stop. The two watchdog arms still cancel explicitly, before the losing future is dropped at
-    // the end of the `select!`, because a body that could only learn from the token should learn
-    // before its destructors run.
+    // stop. A watchdog that wins still cancels explicitly, before it drops the attempt, because a
+    // body that could only learn from the token should learn before its destructors run.
     let token = CancellationToken::new();
     let cancel_on_drop = token.clone().drop_guard();
     let attempt = ctx
@@ -610,41 +610,49 @@ where
         }
     };
 
-    // `attempt` is passed by value, so losing the race is what drops it — and dropping it is what
-    // stops the body. Taking it by `&mut` under `tokio::pin!` would leave the future alive for the
-    // rest of this scope, and an explicit `drop` of the pinned reference would not touch it.
-    //
+    // Boxed so that a watchdog that wins can drop it below, once the token has fired and inside a
+    // catch. Passed to the `select!` by value it would be dropped before the winning arm ran.
+    let mut attempt = Box::pin(attempt);
     // **Biased, and the order is the decision.** A completed attempt keeps its outcome whatever
     // else happened; a cancellation outranks a deadline that arrived in the same instant, because
     // not checkpointing a cancelled workflow's step is the safer error — a timeout is recorded and
     // replays as a failure, while a cancellation records nothing and runs again on resume. Getting
     // the tie wrong this way costs one re-execution; getting it wrong the other way durably fails a
     // workflow that was never given a chance.
-    tokio::select! {
+    let stopped = tokio::select! {
         biased;
-        outcome = attempt => outcome,
+        outcome = attempt.as_mut() => return outcome,
         () = cancelled => {
-            token.cancel();
             tracing::debug!(
                 step_name = name,
                 "the workflow was cancelled elsewhere; the step is preempted and records nothing"
             );
-            Err(Error::WorkflowCancelled { workflow_id: ctx.workflow_id().to_owned() })
+            Error::WorkflowCancelled { workflow_id: ctx.workflow_id().to_owned() }
         }
         () = deadline => {
-            // Cancelled before this arm returns, and so before the losing future is dropped at the
-            // end of the `select!`. A body that could only learn from the token — work on another
-            // task, or on a blocking thread — would otherwise never learn at all.
-            token.cancel();
             let timeout = options.timeout.expect("the deadline arm only fires with a timeout set");
             tracing::debug!(
                 step_name = name,
                 timeout_ms = timeout.as_millis(),
                 "the step attempt exceeded its timeout and was stopped"
             );
-            Err(Error::StepTimeout { step: name.to_owned(), timeout })
+            Error::StepTimeout { step: name.to_owned(), timeout }
         }
+    };
+    // Before the drop: work on another task, or on a blocking thread, learns only from the token,
+    // and a destructor of the body's may wait for it.
+    token.cancel();
+    // **A value the body held may panic as it is dropped**, which is logged and changes nothing:
+    // the attempt was stopped. Let out of here, the panic would end the workflow for good, where a
+    // timeout is the step's own failure and may be retried.
+    if let Err(payload) = catch_call(move || drop(attempt)) {
+        tracing::error!(
+            step_name = name,
+            panic = panic_message(&*payload).unwrap_or("the panic carried no message"),
+            "the step's body panicked as it was stopped; why it was stopped stands"
+        );
     }
+    Err(stopped)
 }
 
 /// Completes once this workflow is observed `CANCELLED`, and never otherwise.
