@@ -219,20 +219,6 @@ pub enum Error {
         /// The application that tried to take it, if it had a name.
         claimant: Option<String>,
     },
-    /// A failure of a durable call's checkpoint, which nothing recorded: the read that asks
-    /// whether the call already ran, the check that this execution still owns its workflow, or
-    /// the write or commit of the call's answer.
-    ///
-    /// The failure it carries would otherwise read as an answer, but the call's answer is unknown:
-    /// a replay may find one recorded, or run the call and get another. So it is a signal, as a
-    /// connection loss is: a workflow that returns it is left for recovery rather than ended with
-    /// it, and a race never takes it as its winner. Only a failure that a step would otherwise
-    /// record is wrapped; any other is a signal already, and is left as it is.
-    ///
-    /// **Workflow code should propagate it with `?`, not catch it**: a workflow that catches it
-    /// and carries on may take a branch its replay will not. Test for it with
-    /// [`crate::Error::is_unrecorded`].
-    Unrecorded(Box<Error>),
 }
 
 impl std::fmt::Display for Error {
@@ -356,8 +342,6 @@ impl std::fmt::Display for Error {
                 }
                 Ok(())
             }
-            // The failure's own words: what went wrong is the same, only what it means differs.
-            Error::Unrecorded(error) => error.fmt(f),
         }
     }
 }
@@ -365,48 +349,32 @@ impl std::fmt::Display for Error {
 impl std::error::Error for Error {}
 
 impl Error {
-    /// Whether a durable step records this failure as its outcome, so a replay gives it back.
+    /// Whether this failure can be an outcome: what a step that fails with it records, so a replay
+    /// gives it back, and what a workflow that returns it ends with.
     ///
-    /// Recorded: every failure that is the call's answer, so a replay takes the branch the original
-    /// run took rather than running the call again and perhaps taking another.
+    /// Not every call records the failures it could; see
+    /// [`SystemDatabase`](crate::sysdb::SystemDatabase) for which do. One that does not returns
+    /// them all the same, and a workflow that passes one on ends with it.
     ///
-    /// - **The typed refusals** — "already exists", "no such workflow", "nothing to fork from" —
-    ///   where asking again in the same state gets the same reply.
-    /// - **A permanent [`Backend`](Error::Backend) failure**: a constraint the write breaks, a
-    ///   statement timeout, a missing grant, a schema behind the build. A lock wait cut short is a
-    ///   conflict, not one of these.
-    /// - **A value this build cannot read**, [`Malformed`](Error::Malformed) or
-    ///   [`UnknownSerialization`](Error::UnknownSerialization).
-    ///
-    /// Recorded even where a later fix could change the answer: the workflow has already acted on
-    /// it, and a replay that answered differently would take a branch the original run did not.
+    /// Accepted: a typed refusal, a [`Backend`](Error::Backend) failure of kind
+    /// [`Other`](BackendErrorKind::Other), and a value this build cannot read. The record stands
+    /// even where a later fix could change the answer, since the workflow has already acted on it;
     /// [`DBOS::fork`](crate::DBOS::fork) from an earlier step is how to run the call again.
     ///
-    /// Never recorded:
-    ///
-    /// - **A connection loss or a conflict.** Accidents of the moment: the work rolled back, and
-    ///   [`with_retry`](super::retry::with_retry) runs it again.
-    /// - **Signals about the calling execution** — cancelled, no longer the workflow's owner, or
-    ///   replaying code that has changed — which end the run rather than answer the call.
-    ///
-    /// - **A failure of the checkpoint itself** — checking for a record, checking ownership,
-    ///   writing or committing the record — whatever its kind. A failure this would otherwise
-    ///   accept reaches the caller as [`Unrecorded`](Error::Unrecorded), which says so.
-    ///
-    /// A workflow that returns a failure this accepts ends with it as its outcome. One that returns
-    /// a connection loss, a conflict, an unrecorded failure or a signal is left for recovery; one
-    /// that returns code that no longer matches its history ends `ERROR`. See
+    /// Refused: a connection loss or a conflict, which
+    /// [`with_retry`](super::retry::with_retry) runs again, and a signal about the calling
+    /// execution, which ends the run rather than answers the call. A workflow that returns one is
+    /// left for recovery, or ends `ERROR` if its code no longer matches its history. See
     /// `crate::Error::control`.
     ///
     /// Exhaustive, so a new variant has to be placed on one side or the other.
     pub(crate) fn should_record(&self) -> bool {
         match self {
-            Error::Backend(backend) => backend.kind == BackendErrorKind::Permanent,
+            Error::Backend(backend) => backend.kind == BackendErrorKind::Other,
             Error::WorkflowCancelled { .. }
             | Error::StepNondeterminism { .. }
             | Error::WorkflowConflict { .. }
-            | Error::UnexpectedStep { .. }
-            | Error::Unrecorded(_) => false,
+            | Error::UnexpectedStep { .. } => false,
             Error::Malformed(_)
             | Error::UnknownSerialization { .. }
             | Error::ConflictingWorkflow { .. }
@@ -420,17 +388,6 @@ impl Error {
             | Error::AlreadyRegistered { .. }
             | Error::NotRegistered { .. }
             | Error::RegisteredByAnother { .. } => true,
-        }
-    }
-
-    /// This failure, met by a durable call's checkpoint rather than its work: wrapped as
-    /// [`Unrecorded`](Error::Unrecorded) when it would otherwise read as the call's answer, and
-    /// left as it is when it is a signal already.
-    pub(crate) fn unrecorded(self) -> Self {
-        if self.should_record() {
-            Error::Unrecorded(Box::new(self))
-        } else {
-            self
         }
     }
 }
@@ -461,21 +418,25 @@ impl std::fmt::Display for BackendError {
 /// SQLite backend would decide on message text instead.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum BackendErrorKind {
-    /// The connection failed, or the server cannot serve requests right now.
+    /// The connection failed or was refused, or the server cannot serve requests right now.
     ///
     /// Retried until it can.
     Connection,
     /// A transaction conflict the database has already rolled back: a serialization failure, a
-    /// deadlock, or a lock another transaction held (`NOWAIT`, or a wait past `lock_timeout`).
+    /// deadlock.
     ///
     /// The database is working; it asked this transaction to step aside so another could commit.
     /// Replaying it is safe because nothing of it was kept. Replayed, except by a dequeue, which
     /// has its own answer to losing a race.
     Conflict,
-    /// The database understood the request and rejected it.
+    /// Any other failure: one not known to pass.
     ///
-    /// A syntax error, a constraint violation, a missing table. Asking again cannot help.
-    Permanent,
+    /// A constraint violation, a missing table or grant, a statement or lock timeout, a value too
+    /// long to index, a commit whose result is unknown, a connection pool that was closed and never
+    /// reopens. Not retried: the call fails with it. Some could still pass on another try, once a
+    /// grant is added or the database is less busy, so this says what DBOS does about the failure,
+    /// not that it will last.
+    Other,
 }
 
 #[cfg(test)]
@@ -525,8 +486,8 @@ mod tests {
 
     /// What escapes the retry is an answer asking again cannot change, so it is recorded too.
     #[test]
-    fn a_permanent_failure_or_an_unreadable_value_should_be_recorded() {
-        assert!(backend(BackendErrorKind::Permanent).should_record());
+    fn a_failure_not_retried_or_an_unreadable_value_should_be_recorded() {
+        assert!(backend(BackendErrorKind::Other).should_record());
         assert!(Error::Malformed("unreadable".to_owned()).should_record());
         assert!(
             Error::UnknownSerialization {

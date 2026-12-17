@@ -93,9 +93,9 @@ use types::step_names;
 use types::{
     AppScope, ApplicationRowCounts, AttributeUpdate, AwaitedOutcome, AwaitedStream, DatabaseTime,
     Debounce, DebounceRequest, Dequeued, EncodedValue, EventRecord, Fork, ForkOptions, ForkPoint,
-    GetEventCaller, InitWorkflowCaller, InitWorkflowParent, Message, NewQueue, NewSchedule,
-    NewWorkflow, NotificationRecord, OnExistingQueue, Outcome, OutcomeWrite, QueueRecord,
-    QueueUpdate, RenameBatching, RenameFrom, Rewind, RewindOptions, ScheduleFilter, ScheduleRecord,
+    GetEventCaller, InitWorkflowParent, Message, NewQueue, NewSchedule, NewWorkflow,
+    NotificationRecord, OnExistingQueue, Outcome, OutcomeWrite, QueueRecord, QueueUpdate,
+    RenameBatching, RenameFrom, Rewind, RewindOptions, ScheduleFilter, ScheduleRecord,
     ScheduleStatus, ScheduleUpdate, StepCaller, StepRecord, StepTiming, StreamRead, StreamRecord,
     Timestamp, UpdatedQueue, UpsertedQueue, VersionInfo, WakeTime, WorkflowDelay, WorkflowFilter,
     WorkflowIdReusePolicy, WorkflowInitResult, WorkflowOwner, WorkflowStatus, WrittenBy,
@@ -120,12 +120,30 @@ use types::{
 /// forks, rewinds, schedule changes, a debounce — take a [`StepCaller`], whose
 /// [`StepCodec`](types::StepCodec) encodes that result, so this layer chooses no encoding even for
 /// its own values; the rest take `caller: Option<(&str, i32)>`.
-/// The durable primitives that record their failures take one too: an event write, a receive and
-/// a stream write. [`get_event`](SystemDatabase::get_event) takes a [`GetEventCaller`] instead —
-/// the same thing plus the step its deadline is recorded under — because there the caller is
-/// optional and a wrapped `Option` is what reads. It is named for its one method rather than for
-/// blocking in general: `recv` blocks too, and takes a [`StepCaller`] and its deadline's step
-/// beside it, because its caller is required.
+/// The durable primitives take one too, for the codec a recorded failure is read back through: an
+/// event write, a receive and a stream write. [`get_event`](SystemDatabase::get_event) takes a
+/// [`GetEventCaller`] instead — the same thing plus the step its deadline is recorded under —
+/// because there the caller is optional and a wrapped `Option` is what reads. It is named for its
+/// one method rather than for blocking in general: `recv` blocks too, and takes a [`StepCaller`] and
+/// its deadline's step beside it, because its caller is required.
+///
+/// **Some failures are recorded where the call's success would be**, so a replay returns the same
+/// failure rather than making the call again once its cause is gone:
+///
+/// - **A management call's own failure**, whatever it is.
+/// - **A refusal that depends on another workflow's row**: a send to a workflow that does not
+///   exist, or a child start refused for its id or its deduplication key.
+/// - **A sleep too long to store.**
+///
+/// The record is a write of its own, in the caller's codec, after the failed transaction rolls
+/// back; a failure to record it comes back instead.
+///
+/// **Every other failure is returned with nothing recorded**, and a replay makes the call again:
+/// a database failure in a send, a receive, an event, a stream write, a sleep or a child start,
+/// and, for any call, a failure of the checkpoint around its work (the owner check, the replay
+/// check, the record or the commit). Nor is recorded a signal about the calling execution, such as
+/// its cancellation. A failure that may pass is neither returned nor recorded, but retried: see
+/// [`retry`].
 #[async_trait]
 pub trait SystemDatabase: Send + Sync {
     /// Records a workflow, or finds the row already under that id.
@@ -157,7 +175,7 @@ pub trait SystemDatabase: Send + Sync {
     /// A replaying parent survives that, and it is worth being exact about why: the child's id is
     /// derived from the parent's and this step's, so the replay re-derives it, finds the row owned,
     /// and joins the child it already made rather than starting a second one. What does *not*
-    /// survive is the pair coming apart in the other direction. If the record fails permanently
+    /// survive is the pair coming apart in the other direction. If the record fails for good
     /// where the row succeeded, the caller is told its start failed while the child exists and is
     /// `PENDING` — a workflow that will run, reported as one that never began. And a parent that
     /// never replays, because it finished or because the losing branch of a race dropped the start,
@@ -168,14 +186,12 @@ pub trait SystemDatabase: Send + Sync {
     /// parent is only stored on the child's row: its step is recorded on another connection, so
     /// nothing of the parent's is checked or written here.
     ///
-    /// **A failed start is recorded at the caller's step too**, in a write of its own after the
+    /// **A refused start is recorded at the caller's step too**, in a write of its own after the
     /// failed transaction rolls back, and returned: a replay reads it back rather than trying the
-    /// start again, which another workflow's row may since let through. Which failures, and the
-    /// refusal a caller that joins a key's holder keeps unrecorded, are [`InitWorkflowCaller`]'s
-    /// to say. A failure to record it comes back instead, as does a failure the caller does not
-    /// record. Of those, a failure of the caller's checkpoint — the record, or the transaction
-    /// around the start failing outside the start's own work — comes back as
-    /// [`Error::Unrecorded`] when it would otherwise read as the start's answer.
+    /// start again, which another workflow's row may since let through.
+    /// [`InitWorkflowCaller`](types::InitWorkflowCaller) says which refusals, and which one a caller
+    /// that joins a key's holder keeps unrecorded. A failure to record it comes back instead. Any
+    /// other failure is returned with nothing recorded.
     ///
     /// This is the shape [`fork_workflows`](Self::fork_workflows) and the management calls already
     /// use — the checkpoint committing with the operation it records — reaching the one operation
@@ -266,9 +282,7 @@ pub trait SystemDatabase: Send + Sync {
     /// A recorded outcome wakes the workflows `SUSPENDED` awaiting this one's result, in the same
     /// transaction.
     ///
-    /// **The workflow's last checkpoint**, so a failure of it is never the caller's answer: one
-    /// that would otherwise read as an answer comes back as [`Error::Unrecorded`], a signal, since
-    /// nothing recorded it.
+    /// A failure here leaves the workflow `PENDING`, for a recovery to run again.
     async fn record_workflow_outcome(
         &self,
         workflow_id: &str,
@@ -889,8 +903,8 @@ pub trait SystemDatabase: Send + Sync {
     /// included — see [`send_message`](Self::send_message) for why the name is the method rather
     /// than the count.
     ///
-    /// `caller` is the sending workflow and the step to record against, with the codec a failure
-    /// is recorded in.
+    /// `caller` is the sending workflow and the step to record against, with the codec a refusal
+    /// is recorded in: a destination that does not exist is recorded, and any other failure is not.
     ///
     /// **Two independent kinds of idempotency, for two different callers.** `caller` makes a
     /// whole batch idempotent for a *workflow*: a replay finds the step recorded and sends
@@ -906,15 +920,9 @@ pub trait SystemDatabase: Send + Sync {
     /// Fails with [`Error::NonExistentWorkflow`] if a destination does not exist — the foreign
     /// key catches it, so a message can never be left addressed to nothing.
     ///
-    /// **A failure of the send's own work is the send's answer**: the missing destination, or
-    /// any other failure that is neither transient nor a signal about the execution. With a
-    /// `caller`, it is recorded at the caller's step, in a write of its own after the failed
-    /// transaction rolls back, so a replay returns it rather than sending again once its cause is
-    /// gone. A failure to record it comes back instead. Not recorded: a transient failure, the
-    /// owner check's, the replay check's, the step record's or the commit's, and a key refused
-    /// before anything runs. Of those, a failure of the caller's checkpoint — the record, either
-    /// check, the step record or the commit — comes back as [`Error::Unrecorded`] when it would
-    /// otherwise read as the send's answer.
+    /// **With a `caller`, that refusal is recorded at its step**, since the destination may exist by
+    /// the time of a replay. Any other failure is returned with nothing recorded, and a replay sends
+    /// again.
     async fn send_messages(
         &self,
         messages: &[Message<'_>],
@@ -960,14 +968,8 @@ pub trait SystemDatabase: Send + Sync {
     /// in one transaction, since a message taken but not recorded would be lost outright rather
     /// than merely re-read.
     ///
-    /// **A failure of the receive's own work is its answer**: looking for a message and taking
-    /// it. It is recorded at `caller.step_id`, in `caller.codec`, in a write of its own after the
-    /// failed transaction rolls back, so a replay returns it rather than receiving again. A
-    /// failure to record it comes back instead. A failure of the checkpoint around the work — the
-    /// deadline, the owner and replay checks, the step record and the commit — comes back as
-    /// [`Error::Unrecorded`] when it would otherwise read as the answer, and a transient failure
-    /// comes back as it is. A recorded deadline this build cannot read is the receive's answer
-    /// too, as any step's unreadable record is.
+    /// **A failed receive is returned with nothing recorded** at `caller.step_id`, so a replay
+    /// receives again, until the original deadline if that was recorded.
     async fn recv(
         &self,
         caller: StepCaller<'_>,
@@ -990,15 +992,6 @@ pub trait SystemDatabase: Send + Sync {
     ///
     /// `written_by` decides whether the write is itself a durable step; see [`WrittenBy`]. Either
     /// way `caller.step_id` is the entry's step: the write's own, or the step it is made inside.
-    ///
-    /// **A failure of a workflow-level write's own work is its answer**: the insert. (A workflow
-    /// that does not exist never gets that far: the owner check before the insert refuses it.) It
-    /// is recorded at `caller.step_id`, in `caller.codec`, in a write of its own after the failed
-    /// transaction rolls back, so a replay returns it rather than writing again. A failure to
-    /// record it comes back instead. A failure of the checkpoint around the work — the owner and
-    /// replay checks, the step record and the commit — comes back as [`Error::Unrecorded`] when it
-    /// would otherwise read as the answer, and a transient failure comes back as it is. A write
-    /// inside a step records nothing: its failure is the step's work, and comes back as it is.
     ///
     /// **Writing to a closed stream is allowed here.** Refusing it would cost a query per write. A
     /// reader stops at the sentinel, so an entry appended after it is invisible rather than
@@ -1076,10 +1069,6 @@ pub trait SystemDatabase: Send + Sync {
     ///
     /// A workflow that does not exist raises [`Error::WorkflowConflict`]: the execution asking had
     /// one, so it has been deleted, and is no longer this execution's.
-    ///
-    /// **A checkpoint**, so a failure of it is never the caller's answer: one that would
-    /// otherwise read as an answer comes back as [`Error::Unrecorded`], a signal, since nothing
-    /// recorded it.
     async fn check_step(
         &self,
         workflow_id: &str,
@@ -1100,10 +1089,6 @@ pub trait SystemDatabase: Send + Sync {
     /// timeout's sleep, at the step after its own, before it waits, or when concurrent calls of one
     /// workflow finish out of order. So an empty position with a step past it is a point the old
     /// code got past, and only a history that ends before the position is a first visit.
-    ///
-    /// **A checkpoint**, so a failure of it is never the caller's answer: one that would
-    /// otherwise read as an answer comes back as [`Error::Unrecorded`], a signal, since nothing
-    /// recorded it.
     async fn check_step_at_or_after(
         &self,
         workflow_id: &str,
@@ -1133,10 +1118,6 @@ pub trait SystemDatabase: Send + Sync {
     ///
     /// `owner_xid` is the recording execution's token: the record lands only while the workflow is
     /// still that execution's (see [`WorkflowOwner`]).
-    ///
-    /// **A checkpoint**, so a failure of it is never the caller's answer: one that would
-    /// otherwise read as an answer comes back as [`Error::Unrecorded`], a signal, since nothing
-    /// recorded it.
     #[allow(clippy::too_many_arguments)]
     async fn record_step(
         &self,
@@ -1244,12 +1225,7 @@ pub trait SystemDatabase: Send + Sync {
     /// Setting the same key twice replaces the current value and adds a history row, so the
     /// history is what a fork copies forward and the current value is what a reader sees.
     ///
-    /// **A failure of the write's own work is its answer**: either insert. It is recorded at
-    /// `caller.step_id`, in `caller.codec`, in a write of its own after the failed transaction
-    /// rolls back, so a replay returns it rather than writing again. A failure to record it comes
-    /// back instead. A failure of the checkpoint around the work — the owner and replay checks,
-    /// the step record and the commit — comes back as [`Error::Unrecorded`] when it would
-    /// otherwise read as the answer, and a transient failure comes back as it is.
+    /// **A failed write is returned with nothing recorded**, so a replay writes again.
     async fn set_event(
         &self,
         caller: StepCaller<'_>,
@@ -1292,14 +1268,8 @@ pub trait SystemDatabase: Send + Sync {
     /// Outside a workflow there is neither: the deadline is the wall clock, nothing is recorded,
     /// and the look that ended the wait is the whole answer.
     ///
-    /// **Inside a workflow a failure of the read's own work is its answer**: the looks. It is
-    /// recorded at `caller.step_id`, in `caller.codec`, so a replay returns it rather than reading
-    /// again. A failure to record it comes back instead. A failure of the checkpoint around the
-    /// work — the deadline, the owner and replay checks, the step record and the commit — comes
-    /// back as [`Error::Unrecorded`] when it would otherwise read as the answer, and a transient
-    /// failure comes back as it is. A recorded deadline this build cannot read is the read's
-    /// answer too, as any step's unreadable record is. Outside a workflow every failure comes back
-    /// as it is.
+    /// **A failed read is returned with nothing recorded** at `caller.step_id`, so a replay reads
+    /// again, until the original deadline if that was recorded.
     ///
     /// **Each look takes a connection**, so they run under the polling concurrency cap — the same
     /// one [`await_workflow_result`](Self::await_workflow_result) waits under, and for the same
@@ -1565,15 +1535,19 @@ pub trait SystemDatabase: Send + Sync {
     /// race from the caller that decides how long to wait.
     ///
     /// A deadlock (`40P01`) is returned unreplayed too, but it is not a lost race: nothing in the
-    /// dequeue expects one, so the caller treats it as an error. Connection failures are still
-    /// retried here.
+    /// dequeue expects one, so the caller treats it as an error.
+    ///
+    /// Any other failure is returned too, unless the claim committed before it failed: then the
+    /// rows it took are returned. A lost connection is waited out to find out.
     ///
     /// `application_version` is this executor's. A workflow with no version recorded is eligible
     /// only when this executor is running the *latest* registered version, so a rolling deploy
     /// does not hand unversioned work to the code being replaced.
     ///
     /// `owner_xid` is this claim's token, one per call: every row it claims is owned by it, and
-    /// the executions dispatched from them present it on every write they make.
+    /// the executions dispatched from them present it on every write they make. It is also how a
+    /// claim that committed, but whose answer was lost, finds the rows it took and returns them, so
+    /// two claims must not share one.
     ///
     /// **A limit with no room left is reported, not just obeyed.** The claim then returns before
     /// selecting anything, naming the limit in [`Dequeued::Stopped`]. A caller walking
@@ -1637,9 +1611,11 @@ pub trait SystemDatabase: Send + Sync {
     /// CockroachDB grants every advisory lock, so there a batch takes none and relies on the
     /// `SERIALIZABLE` it runs at.
     ///
-    /// **A batch that fails after earlier ones committed ends the sweep, which returns what they
-    /// claimed**, so it is dispatched; the next poll retries the rest. A failure before anything
-    /// committed is returned.
+    /// **A batch that fails having claimed nothing ends the sweep, which returns what earlier ones
+    /// claimed**, so it is dispatched; the next poll retries the rest. One that committed and lost
+    /// its answer did claim: its rows are found and the sweep goes on. A failure before anything was
+    /// claimed is returned, and so is one in the search for partitions to claim from, which runs
+    /// once too.
     ///
     /// `partition_worker_concurrency` is deliberately not among them: it is at least 1, and a
     /// partition already capped at one workflow across the whole fleet cannot exceed one in any
@@ -1767,17 +1743,10 @@ pub trait SystemDatabase: Send + Sync {
     /// partial index makes `(queue_name, deduplication_id)` unique wherever the key is set, so at
     /// most one row can match. That the index is global rather than per-application is the same
     /// shared-database question queue names raise; it is not this method's to answer.
-    ///
-    /// With a `caller`, the read is part of a child start, so a failure of it that is neither
-    /// transient nor a signal is recorded at the parent's step, as
-    /// [`init_workflow`](Self::init_workflow) records a failed start: under the
-    /// [`CHILD_START_FAILED`](types::CHILD_START_FAILED) key, for a replay to return the same
-    /// failure. A failure to record it is returned instead, and nothing is recorded.
     async fn get_deduplication_key_holder(
         &self,
         queue_name: &str,
         deduplication_id: &str,
-        caller: Option<InitWorkflowCaller<'_>>,
     ) -> Result<Option<String>, Error>;
 
     /// Removes a queue from the registry.
@@ -2035,10 +2004,6 @@ pub trait SystemDatabase: Send + Sync {
     /// would stamp a new one — while the child id it is recording is necessarily the same. A
     /// *different* child at the same position is nondeterminism in the parent, and is reported
     /// as [`Error::StepNondeterminism`].
-    ///
-    /// **A checkpoint**, so a failure of it is never the caller's answer: one that would
-    /// otherwise read as an answer comes back as [`Error::Unrecorded`], a signal, since nothing
-    /// recorded it.
     async fn record_child_workflow(
         &self,
         parent_workflow_id: &str,
@@ -2085,10 +2050,6 @@ pub trait SystemDatabase: Send + Sync {
     /// [`GET_RESULT`](crate::sysdb::types::step_names::GET_RESULT), which is the name
     /// [`check_child_result`](Self::check_child_result) reads back, so a caller that could choose
     /// would only be choosing wrong.
-    ///
-    /// **A checkpoint**, so a failure of it is never the caller's answer: one that would
-    /// otherwise read as an answer comes back as [`Error::Unrecorded`], a signal, since nothing
-    /// recorded it.
     #[allow(clippy::too_many_arguments)]
     async fn record_child_result(
         &self,

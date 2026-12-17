@@ -404,6 +404,9 @@ impl Polled {
 /// claim lock held: a peer is claiming from the whole queue, so every other key is held too. A
 /// partition's own claim lock skips only that partition.
 ///
+/// **A claim that fails ends the walk, and one that lost a race doesn't.** The race was for that
+/// partition alone.
+///
 /// **A claim lock held by a peer is not contention to back off from.** The peer commits in
 /// moments, and its claim says the queue still has work, so the next poll comes at the usual
 /// interval.
@@ -539,9 +542,14 @@ async fn poll_once(
                 );
                 continue;
             }
+            // Anything else is a failure the next partition would likely meet too, such as a missing
+            // grant, so the walk ends and the next poll tries again, from another partition.
             Err(error) => {
-                tracing::warn!(error = %error, partition, "could not dequeue from the partition");
-                continue;
+                tracing::warn!(
+                    error = %error, partition,
+                    "could not dequeue from the partition; ending the partition walk"
+                );
+                break;
             }
         };
         match claimed {
@@ -817,10 +825,9 @@ async fn dispatch(
 
 /// How a dequeue lost a race to a peer, as opposed to failing.
 ///
-/// Both kinds reach the poll loop as they happened: the dequeue replays neither. Both are
-/// [`BackendErrorKind::Conflict`](crate::sysdb::BackendErrorKind::Conflict) to the retry layer,
-/// and the dequeue turns conflict replay off, so each is returned on the first attempt. Asking again later is exactly what this caller does, and it is the caller that knows
-/// how much later.
+/// Both kinds reach the poll loop as they happened, because a claim runs once and is never retried
+/// underneath it, and so does a partitioned sweep's search for partitions to claim from. Asking
+/// again later is exactly what this caller does, and it is the caller that knows how much later.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Contention {
     /// `55P03` `lock_not_available`: the `NOWAIT` lock a rate-limited dequeue takes found a peer
@@ -954,7 +961,7 @@ mod tests {
     /// lengthens the polling interval.
     #[test]
     fn only_a_serialization_failure_backs_off() {
-        let locked = contention(&backend("55P03", BackendErrorKind::Conflict));
+        let locked = contention(&backend("55P03", BackendErrorKind::Other));
         assert_eq!(locked, Some(Contention::LockNotAvailable));
         assert!(!locked.unwrap().backs_off());
 
@@ -971,10 +978,7 @@ mod tests {
             contention(&backend("40P01", BackendErrorKind::Conflict)),
             None
         );
-        assert_eq!(
-            contention(&backend("23505", BackendErrorKind::Permanent)),
-            None
-        );
+        assert_eq!(contention(&backend("23505", BackendErrorKind::Other)), None);
         assert_eq!(
             contention(&sysdb::Error::Malformed("bad row".to_owned())),
             None
@@ -1210,6 +1214,38 @@ mod tests {
         );
         assert_eq!(polled.contention, None);
         dbos.shutdown().await;
+    }
+
+    /// **A claim that fails ends the walk**, since every other partition would likely fail the same
+    /// way, and the next poll tries again. One that lost a race to a peer costs only its own
+    /// partition.
+    #[tokio::test]
+    async fn a_failed_claim_ends_the_walk_and_a_lost_race_does_not() {
+        for (sqlstate, kind, visited) in [
+            ("42501", BackendErrorKind::Other, 1),
+            ("40001", BackendErrorKind::Conflict, 3),
+            ("55P03", BackendErrorKind::Other, 3),
+        ] {
+            // Unique, because hooks are process-wide and tests run side by side.
+            let name = format!("walked-{}", uuid::Uuid::new_v4());
+            let queue = crate::sysdb::types::NewQueue {
+                concurrency: Some(10),
+                partition_concurrency: Some(1),
+                ..crate::sysdb::types::NewQueue::new(&name)
+            };
+            let (dbos, executor, _db, registered) = partitioned_backlog(queue, 3).await;
+            let failing = crate::test_hooks::fail_once(
+                crate::test_hooks::points::QUEUE_CLAIM,
+                &name,
+                backend(sqlstate, kind),
+            );
+
+            let polled = poll_once(&executor, &registered, &Arc::new(Running::default())).await;
+            assert_eq!(polled.claims, visited, "{sqlstate}");
+            assert_eq!(polled.contention, None, "{sqlstate}");
+            assert_eq!(failing.fired(), visited, "{sqlstate}");
+            dbos.shutdown().await;
+        }
     }
 
     /// **A partition at its own limit does not end the walk.** Only a limit counted across the

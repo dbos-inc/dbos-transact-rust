@@ -316,17 +316,19 @@ where
 ///
 /// **A control signal is never retried.** Cancellation, shutdown and a transient system-database
 /// failure — a lost connection or a conflict — end the step immediately with nothing recorded, so
-/// the workflow stays `PENDING` and is recovered — a database blip is not evidence that the body is wrong, and retrying against a database that is
-/// down would burn the whole policy before the first useful attempt. Any other system-database
-/// failure is the step's own error.
+/// the workflow stays `PENDING` and is recovered — a database blip is not evidence that the body is
+/// wrong, and retrying against a database that is down would burn the whole policy before the first
+/// useful attempt. Any other system-database failure the body returns is the step's own error.
 ///
 /// **Nor is a panic.** A body that panics ends the whole workflow with
 /// [`Error::WorkflowPanic`](crate::Error::WorkflowPanic), whatever attempts remain and without
 /// asking [`should_retry`](StepOptions::should_retry), and nothing is recorded at the step.
 ///
-/// **A step whose record cannot be written fails with the record's failure.** When the result
-/// cannot be recorded after the body ran, the step returns what the system database said, and
-/// nothing is recorded at its position.
+/// **A step whose record cannot be read or written fails with that failure.** Before the body, the
+/// step returns it without running the body; after, the result is lost. Either way the step returns
+/// what the system database said, and nothing is recorded at its position. A workflow that returns
+/// that failure ends `ERROR` with it; one that handles it and carries on is replayed by running the
+/// body again.
 ///
 /// The recorded `started_at` covers the **whole sequence**, from before the recorded-result check
 /// to after the final attempt, rather than the last attempt alone.
@@ -676,7 +678,7 @@ pub(crate) async fn observe_cancellation(ctx: &Ctx) {
         // `with_retry` inside it, and that policy has no attempt limit for connection failures
         // or conflicts — a database that is merely unreachable never reaches this arm, because the
         // wait blocks until it comes back. What does reach it is the class `sysdb::retry` returns
-        // immediately: `Permanent` and non-backend errors, which will fail again identically. So
+        // immediately: `Other` and non-backend errors, which asking again is not known to cure. So
         // this parks too, and the step finishes on its own terms — the same outcome as not having
         // asked for preemption. Looping here would re-decide a question the layer below owns, and
         // would turn one unparseable status row into a warning every interval for the life of the
@@ -891,26 +893,24 @@ mod tests {
         dbos.shutdown().await;
     }
 
-    /// **A step whose checkpoint cannot be written fails with the database's failure**, marked as
-    /// unrecorded. It is a signal, not an outcome: a replay reads the step's output, so a workflow
-    /// that returns it is left for recovery rather than ended with it.
-    ///
-    /// The failure is injected after the record's commit, as an ambiguous commit would arrive.
+    /// **A step whose checkpoint cannot be written fails with the database's failure**, and
+    /// nothing is recorded at its position. The failure is an ordinary error, so a workflow that
+    /// returns it ends with it.
     #[tokio::test]
     async fn a_step_whose_record_fails_returns_the_failure() {
         use crate::sysdb::{BackendError, BackendErrorKind};
         use crate::test_hooks::{fail_once, points};
 
         // Unique, because hooks are process-wide and tests run side by side.
-        let id = format!("wf-unrecorded-{}", uuid::Uuid::new_v4());
+        let id = format!("wf-record-fails-{}", uuid::Uuid::new_v4());
         let (dbos, _db) = workflow(&id).await;
         let failing = fail_once(
-            points::STEP_COMMIT,
+            points::STEP_RECORD,
             &id,
             crate::sysdb::Error::Backend(BackendError {
-                message: "injected: statement completion unknown".to_owned(),
-                sqlstate: Some("40003".to_owned()),
-                kind: BackendErrorKind::Permanent,
+                message: "injected: permission denied".to_owned(),
+                sqlstate: Some("42501".to_owned()),
+                kind: BackendErrorKind::Other,
             }),
         );
 
@@ -923,25 +923,19 @@ mod tests {
         assert!(
             matches!(
                 &failed,
-                Error::SystemDatabase(crate::sysdb::Error::Unrecorded(inner))
-                    if matches!(
-                        &**inner,
-                        crate::sysdb::Error::Backend(BackendError { sqlstate, .. })
-                            if sqlstate.as_deref() == Some("40003")
-                    )
+                Error::SystemDatabase(crate::sysdb::Error::Backend(BackendError { sqlstate, .. }))
+                    if sqlstate.as_deref() == Some("42501")
             ),
             "{failed:?}"
         );
-        assert!(
-            failed.control().is_some(),
-            "a failure of the record leaves the workflow that returns it for recovery"
-        );
+        assert!(failed.control().is_none(), "an error, not a signal");
+        assert!(steps(&dbos, &id).await.is_empty());
 
         dbos.shutdown().await;
     }
 
-    /// **A step whose check fails runs nothing** and fails with the check's failure, marked as
-    /// unrecorded, as one whose record fails does.
+    /// **A step whose check fails runs nothing** and fails with the check's failure, unrecorded,
+    /// as one whose record fails does.
     #[tokio::test]
     async fn a_step_whose_check_fails_runs_nothing_and_returns_the_failure() {
         use crate::sysdb::{BackendError, BackendErrorKind};
@@ -956,7 +950,7 @@ mod tests {
             crate::sysdb::Error::Backend(BackendError {
                 message: "injected: canceling statement due to statement timeout".to_owned(),
                 sqlstate: Some("57014".to_owned()),
-                kind: BackendErrorKind::Permanent,
+                kind: BackendErrorKind::Other,
             }),
         );
         let ran = Arc::new(std::sync::atomic::AtomicU32::new(0));
@@ -980,18 +974,117 @@ mod tests {
         assert!(
             matches!(
                 &failed,
-                Error::SystemDatabase(crate::sysdb::Error::Unrecorded(inner))
-                    if matches!(
-                        &**inner,
-                        crate::sysdb::Error::Backend(BackendError { sqlstate, .. })
-                            if sqlstate.as_deref() == Some("57014")
-                    )
+                Error::SystemDatabase(crate::sysdb::Error::Backend(BackendError { sqlstate, .. }))
+                    if sqlstate.as_deref() == Some("57014")
             ),
             "{failed:?}"
         );
-        assert!(failed.control().is_some());
+        assert!(failed.control().is_none());
         assert_eq!(ran.load(std::sync::atomic::Ordering::SeqCst), 0);
         assert!(steps(&dbos, &id).await.is_empty());
+
+        dbos.shutdown().await;
+    }
+
+    /// **A record whose commit acknowledgement is lost is made again**, and finds that the first one
+    /// landed: the step answers with its output, and its body runs once.
+    #[tokio::test]
+    async fn a_step_whose_acknowledgement_is_lost_is_recorded_once() {
+        use crate::sysdb::{BackendError, BackendErrorKind};
+        use crate::test_hooks::{fail_once, points};
+        use std::sync::atomic::{AtomicU32, Ordering};
+
+        // Unique, because hooks are process-wide and tests run side by side.
+        let id = format!("wf-lost-ack-{}", uuid::Uuid::new_v4());
+        let (dbos, _db) = workflow(&id).await;
+        let failing = fail_once(
+            points::STEP_COMMIT,
+            &id,
+            crate::sysdb::Error::Backend(BackendError {
+                message: "injected: acknowledgement lost".to_owned(),
+                sqlstate: Some("08006".to_owned()),
+                kind: BackendErrorKind::Connection,
+            }),
+        );
+        let ran = &AtomicU32::new(0);
+
+        let answer = Ctx::scope(ctx(&dbos, &id), async {
+            step("charge", || async {
+                Ok::<_, crate::Error>(ran.fetch_add(1, Ordering::SeqCst))
+            })
+            .await
+        })
+        .await;
+
+        assert!(failing.fired() >= 2, "the record was made again");
+        assert_eq!(answer.unwrap(), 0);
+        assert_eq!(ran.load(Ordering::SeqCst), 1);
+        assert_eq!(ids(&steps(&dbos, &id).await), [(0, "charge")]);
+
+        dbos.shutdown().await;
+    }
+
+    /// **A workflow whose own pool closes under it is left `PENDING`**: the closed pool is an
+    /// ordinary failure to the step that meets it, and the outcome it would end the workflow with
+    /// has nowhere to be written.
+    #[tokio::test]
+    async fn a_workflow_whose_own_pool_closes_is_left_pending() {
+        use crate::sysdb::types::WorkflowState;
+        use crate::sysdb::{BackendErrorKind, SystemDatabase};
+
+        let db = dbos_test_support::test_database().await;
+        let dbos = DBOS::new(Config {
+            migrate: false,
+            app_version: Some("1.0.0".to_owned()),
+            ..Config::new("step-closed-pool", db.url())
+        });
+        let closing = dbos
+            .register_workflow("closing", {
+                let dbos = dbos.clone();
+                move |()| {
+                    let dbos = dbos.clone();
+                    async move {
+                        // The pool alone: a shutdown would interrupt the workflow first. Not
+                        // awaited, because it waits for the connection the background jobs hold.
+                        let executor = dbos.executor("test")?;
+                        let sysdb = executor.sysdb();
+                        let held = Arc::clone(&executor);
+                        crate::rt::spawn(async move { held.sysdb().close().await });
+                        while sysdb.get_workflow("wf-closing").await.is_ok() {
+                            crate::rt::sleep(Duration::from_millis(10)).await;
+                        }
+                        step("charge", || async { Ok::<_, crate::Error>(7u32) }).await
+                    }
+                }
+            })
+            .unwrap();
+        dbos.launch().await.expect("launch failed");
+
+        let failed = closing
+            .run_with(
+                (),
+                crate::RunOptions {
+                    workflow_id: Some("wf-closing"),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(
+                &failed,
+                Error::SystemDatabase(crate::sysdb::Error::Backend(backend))
+                    if backend.kind == BackendErrorKind::Other
+            ),
+            "{failed:?}"
+        );
+
+        let reader = crate::sysdb::postgres::PostgresSystemDatabase::from_pool(
+            db.pool().await,
+            &crate::sysdb::postgres::Settings::default(),
+        );
+        let row = reader.get_workflow("wf-closing").await.unwrap().unwrap();
+        assert_eq!(row.status, WorkflowState::Pending);
 
         dbos.shutdown().await;
     }

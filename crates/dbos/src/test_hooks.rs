@@ -46,8 +46,8 @@ pub mod points {
     /// In `init_workflow`, inside its transaction, after the parent's owner check and **before**
     /// the insert. Scope: the workflow id.
     ///
-    /// Failing here fails the start's own work, which a child start records at its parent's step
-    /// when the failure is not transient.
+    /// Failing here fails the start. A child start records only a refusal for its id or its
+    /// deduplication key at its parent's step.
     pub const INIT_WORKFLOW: &str = "init_workflow";
 
     /// In `init_workflow`, **after** the transaction that inserts the workflow has committed, and
@@ -61,51 +61,44 @@ pub mod points {
     /// check and the replay check and **before** the insert. Scope: each message's destination
     /// id.
     ///
-    /// Failing here fails the send's own work, which a send from a workflow records at its step
-    /// when the failure is not transient.
+    /// Failing here fails the send. Only a missing destination is recorded at the step of a send
+    /// from a workflow.
     pub const SEND_MESSAGES: &str = "send_messages";
 
     /// In `get_deduplication_key_holder`, before the read. Scope: the deduplication id.
     ///
-    /// Failing here fails a child start that joins the key's holder, which records the failure
-    /// at the parent's step when it is not transient.
+    /// Failing here fails a child start that joins the key's holder, with nothing recorded.
     pub const DEDUPLICATION_KEY_HOLDER: &str = "deduplication_key_holder";
 
     /// In `checkpoint_sleep`, inside the sleep's transaction, after the owner check and **before**
     /// the replay check. Scope: the sleeping workflow's id.
     ///
-    /// Failing here fails the sleep's checkpoint, which is all a sleep does, so a failure that is
-    /// not transient comes back unrecorded. A `recv` or `get_event` from a workflow checkpoints its
-    /// deadline here too.
+    /// Failing here fails the sleep, with nothing recorded. A `recv` or `get_event` from a workflow
+    /// checkpoints its deadline here too, and fails the same way.
     pub const CHECKPOINT_SLEEP: &str = "checkpoint_sleep";
 
     /// In `set_event`, inside the write's transaction, after the owner check and the replay check
     /// and **before** the write. Scope: the publishing workflow's id.
     ///
-    /// Failing here fails the write's own work, so a failure that is neither transient nor a
-    /// signal is recorded at the write's step and comes back as it is.
+    /// Failing here fails the write, with nothing recorded.
     pub const SET_EVENT: &str = "set_event";
 
     /// In `recv`, at each look for a waiting message, **before** the read. Scope: the receiving
     /// workflow's id.
     ///
-    /// Failing here fails the receive's own work, so a failure that is neither transient nor a
-    /// signal is recorded at the receive's step and comes back as it is.
+    /// Failing here fails the receive, with nothing recorded.
     pub const RECV_POLL: &str = "recv_poll";
 
     /// In `recv`, inside the take's transaction, **after** the message is marked consumed and
     /// before the step is recorded. Scope: the receiving workflow's id.
     ///
-    /// Failing here fails the receive's own work and rolls the consume back, so a failure that is
-    /// neither transient nor a signal is recorded at the receive's step and comes back as it is.
+    /// Failing here fails the receive and rolls the consume back, with nothing recorded.
     pub const RECV_TAKE: &str = "recv_take";
 
     /// In `get_event`, at each look for the event, **before** the read. Scope: the id of the
     /// workflow whose event is read.
     ///
-    /// Failing here fails the read's own work, so from a workflow a failure that is neither
-    /// transient nor a signal is recorded at the read's step and comes back as it is; outside one
-    /// nothing is recorded, and it comes back as it is too.
+    /// Failing here fails the read, with nothing recorded.
     pub const GET_EVENT_POLL: &str = "get_event_poll";
 
     /// In `enqueue_workflows`, inside the batch's transaction, **after** it has inserted its rows
@@ -118,6 +111,10 @@ pub mod points {
     /// a batch that landed.
     pub const ENQUEUE_WORKFLOWS_COMMIT: &str = "enqueue_workflows_commit";
 
+    /// In `record_step`, inside the transaction, after the owner check and **before** the record.
+    /// Scope: the workflow id. Failing here rolls the record back.
+    pub const STEP_RECORD: &str = "step_record";
+
     /// In `record_step`, **after** the transaction that records the step has committed, and before
     /// the call returns. Scope: the workflow id.
     ///
@@ -127,15 +124,23 @@ pub mod points {
 
     /// In `set_event`, the receive's take, `get_event`'s record and a workflow-level
     /// `write_stream` or `close_stream`, **after** the primitive's work and **before** its step
-    /// record and commit. Scope: the calling workflow's id. Failing here stands in for the
-    /// checkpoint around the work failing: the transaction rolls back and the failure comes back
-    /// as `Error::Unrecorded` rather than being recorded as the primitive's answer.
+    /// record and commit. Scope: the calling workflow's id. Failing here rolls the work back.
     pub const PRIMITIVE_RECORD: &str = "primitive_record";
+
+    /// In the send, the receive's take and `write_stream` or `close_stream`, **after** the
+    /// transaction has committed, and before the call returns. Scope: the calling workflow's id.
+    /// Failing here stands in for a lost or ambiguous commit acknowledgement.
+    pub const PRIMITIVE_COMMIT: &str = "primitive_commit";
 
     /// In `record_workflow_outcome`, **after** the outcome is written and **before** its
     /// transaction commits. Scope: the workflow id. Failing here rolls the outcome back, so the
     /// workflow stays `PENDING`.
     pub const WORKFLOW_OUTCOME: &str = "workflow_outcome";
+
+    /// In `record_workflow_outcome`, **after** the transaction that records the outcome has
+    /// committed, and before the call returns. Scope: the workflow id. Failing here stands in for a
+    /// lost or ambiguous commit acknowledgement.
+    pub const WORKFLOW_OUTCOME_COMMIT: &str = "workflow_outcome_commit";
 
     /// In `check_step` and the step runners (`run_transactional_step`,
     /// `run_single_statement_step`), **after** the step check and **before** anything else runs.
@@ -154,8 +159,7 @@ pub mod points {
 
     /// In `write_stream`, inside its transaction, **after** the owner check and the replay check
     /// and **before** the write. Scope: the writing workflow's id. Failing here rolls the write
-    /// back; from the workflow body, a failure that is neither transient nor a signal is recorded
-    /// at the write's step.
+    /// back, with nothing recorded.
     pub const WRITE_STREAM: &str = "write_stream";
 
     /// In `await_workflow_result`, **before** each poll of the awaited workflow's row. Scope: the
@@ -181,6 +185,21 @@ pub mod points {
     /// The claim's transaction is open here and holds a pool connection, its row locks, and the
     /// claim lock when it took one, so a hook must not manage the rows it selected.
     pub const QUEUE_CLAIM: &str = "queue_claim";
+
+    /// In `start_queued_workflows` and in each batch of the partitioned sweep, **after** the claim
+    /// that marked its rows `PENDING` has committed. Scope: the queue name.
+    ///
+    /// Failing here, with anything but a conflict, loses the acknowledgement of a claim that landed,
+    /// and the call must return the rows it took.
+    pub const QUEUE_CLAIM_COMMIT: &str = "queue_claim_commit";
+
+    /// In the partitioned sweep, inside the transaction that finds the partitions to claim from and
+    /// **before** it reads any. Scope: the queue name.
+    ///
+    /// Failing here fails the sweep, which runs this once and has claimed nothing.
+    ///
+    /// The transaction is open and holds a pool connection, and nothing else.
+    pub const PARTITION_WALK: &str = "partition_walk";
 
     /// In the partitioned sweep, inside a batch's transaction and **before** it takes the batch's
     /// partition locks (on CockroachDB, which takes none, before it picks the heads). Scope: the

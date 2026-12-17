@@ -1,7 +1,8 @@
 //! DBOS Transact for Rust: lightweight durable workflows on Postgres.
 //!
-//! **Pre-production release.** DBOS Transact for Rust 0.6 is a pre-production release, and isn't
-//! yet supported for production use. Its API may still change in breaking ways between releases.
+//! **DBOS Transact for Rust 0.7 is expected to be the final release before 1.0.** We don't
+//! expect further breaking changes before 1.0, after which DBOS for Rust will follow a
+//! [standard SemVer deprecation policy](https://semver.org/#how-should-i-handle-deprecating-functionality).
 //!
 //! DBOS checkpoints each step of a workflow in a Postgres database. When a process stops, for
 //! whatever reason, its workflows recover from those checkpoints and continue from the last
@@ -38,8 +39,10 @@
 //!
 //! #[tokio::main]
 //! async fn main() -> dbos::Result<()> {
-//!     let mut config = Config::from_env("dbos-starter");
-//!     config.app_version = Some("0.1.0".to_owned());
+//!     let config = Config {
+//!         app_version: Some("0.1.0".to_owned()),
+//!         ..Config::from_env("dbos-starter")
+//!     };
 //!     let dbos = DBOS::new(config);
 //!
 //!     // Register workflows before launching, so that recovery can find them.
@@ -552,7 +555,11 @@ pub use wait::{join_workflows, select_workflow, select_workflow_suspend};
 /// branch as the winner would pin every recovery to one that never ran its body. A branch that
 /// meets an unexpected step is returned the same way, unrecorded, and ends the workflow `ERROR`. An
 /// application error is the branch's own recorded outcome, and winning with one is recorded and
-/// replayed like any other win.
+/// replayed like any other win. So is winning with a database failure, except that one the branch
+/// did not record (a receive's, say, or one that kept a step from writing its record) leaves
+/// nothing for a replay to read: the replay runs that branch again, without the others. It may
+/// answer differently, and nothing bounds it: a branch that raced a [`sleep`](sleep()) for its
+/// timeout can wait forever, so give a call that can wait a timeout of its own.
 ///
 /// **Every branch fails the same way, and is made to say so before the race.** The branches are
 /// tied to one error type when they are pushed, which is at the build — so `map_err` on an arm's

@@ -2916,11 +2916,10 @@ fn is_injected_timeout<T, E>(result: &Result<T, Error<E>>) -> bool {
     )
 }
 
-/// **A child start whose own work fails permanently records the failure at the parent's step**, so
-/// a replay returns the same error rather than trying the start again. Nothing of the start is
-/// written: no child, and no child id at the step.
+/// **A child start that meets a database failure returns it and records nothing**: the parent that
+/// returns it ends `ERROR`, with no child and no step, and a replay tries the start again.
 #[tokio::test]
-async fn a_child_start_whose_work_fails_records_the_failure() {
+async fn a_child_start_whose_work_fails_records_nothing() {
     use dbos::__test_hooks::{fail_once, points};
     use dbos::sysdb::{BackendError, BackendErrorKind};
 
@@ -2945,7 +2944,7 @@ async fn a_child_start_whose_work_fails_records_the_failure() {
         dbos::sysdb::Error::Backend(BackendError {
             message: "injected: canceling statement due to statement timeout".to_owned(),
             sqlstate: Some("57014".to_owned()),
-            kind: BackendErrorKind::Permanent,
+            kind: BackendErrorKind::Other,
         }),
     );
 
@@ -2972,13 +2971,7 @@ async fn a_child_start_whose_work_fails_records_the_failure() {
         .list_workflow_steps(&id, true, None, None, None)
         .await
         .expect("read failed");
-    assert_eq!(steps.len(), 1, "{steps:?}");
-    assert_eq!(steps[0].step_name, "child");
-    assert!(
-        steps[0].error.is_some() && steps[0].child_workflow_id.is_none(),
-        "the failure is recorded as the start's, with no child: {:?}",
-        steps[0]
-    );
+    assert!(steps.is_empty(), "{steps:?}");
     assert!(
         reader
             .get_workflow(&child_id)
@@ -2988,37 +2981,26 @@ async fn a_child_start_whose_work_fails_records_the_failure() {
         "the failed start wrote the child"
     );
 
-    // The fork's child id is its own, so nothing is injected into it: only the record keeps the
-    // replay from starting the child.
-    let replayed = dbos.fork::<u32, Error>(&id, 1).await.expect("fork failed");
-    let replayed_id = replayed.workflow_id().to_owned();
+    // The fork's child id is its own, so nothing is injected into it.
+    let replayed = dbos.fork::<u32, Error>(&id, 0).await.expect("fork failed");
     let replay = tokio::time::timeout(Duration::from_secs(10), replayed.result())
         .await
         .expect("the replay did not finish");
-    assert!(is_injected_timeout(&replay), "{replay:?}");
-    assert!(
-        reader
-            .get_workflow(&format!("{replayed_id}-0"))
-            .await
-            .expect("read failed")
-            .is_none(),
-        "the replay started the child"
-    );
+    assert_eq!(replay.unwrap(), 2, "the replay started the child");
 
     dbos.shutdown().await;
 }
 
-/// **A child start whose commit fails leaves the parent for recovery**: here a commit whose
-/// acknowledgement was lost. The commit is the parent's checkpoint, not the start's work, so the
-/// failure is not recorded at the parent's step, and it reaches the parent marked as unrecorded.
-/// A parent that returns it stays `PENDING`, for a recovery that finds the child it started.
+/// **A child start whose acknowledgement is lost starts one child.** The commit lands and is reported
+/// as a lost connection, so the start is tried again, and finds the child and the parent's record of
+/// it.
 #[tokio::test]
-async fn a_child_start_whose_commit_fails_leaves_the_parent_for_recovery() {
+async fn a_child_start_whose_acknowledgement_is_lost_starts_one_child() {
     use dbos::__test_hooks::{fail_once, points};
     use dbos::sysdb::{BackendError, BackendErrorKind};
 
     let db = test_database().await;
-    let dbos = DBOS::new(config("unstarted-child-app", &db));
+    let dbos = DBOS::new(config("lost-ack-start-app", &db));
     let child = dbos
         .register_workflow("child", |n: u32| async move { Ok::<u32, Error>(n + 1) })
         .unwrap();
@@ -3030,19 +3012,19 @@ async fn a_child_start_whose_commit_fails_leaves_the_parent_for_recovery() {
         .unwrap();
     dbos.launch().await.expect("launch failed");
 
-    let id = format!("unstarted-parent-{}", uuid::Uuid::new_v4());
+    let id = format!("lost-ack-start-parent-{}", uuid::Uuid::new_v4());
     let child_id = format!("{id}-0");
     let failing = fail_once(
         points::INIT_WORKFLOW_COMMIT,
         &child_id,
         dbos::sysdb::Error::Backend(BackendError {
-            message: "injected: statement completion unknown".to_owned(),
-            sqlstate: Some("40003".to_owned()),
-            kind: BackendErrorKind::Permanent,
+            message: "injected: acknowledgement lost".to_owned(),
+            sqlstate: Some("08006".to_owned()),
+            kind: BackendErrorKind::Connection,
         }),
     );
 
-    let failed = parent
+    let answer = parent
         .run_with(
             (),
             RunOptions {
@@ -3050,39 +3032,28 @@ async fn a_child_start_whose_commit_fails_leaves_the_parent_for_recovery() {
                 ..RunOptions::default()
             },
         )
-        .await
-        .unwrap_err();
-    assert_eq!(failing.fired(), 1);
-    assert!(
-        matches!(
-            &failed,
-            Error::SystemDatabase(dbos::sysdb::Error::Unrecorded(inner))
-                if matches!(
-                    &**inner,
-                    dbos::sysdb::Error::Backend(BackendError { sqlstate, .. })
-                        if sqlstate.as_deref() == Some("40003")
-                )
-        ),
-        "{failed:?}"
-    );
+        .await;
+    assert!(failing.fired() >= 2, "the start was made again");
+    assert_eq!(answer.unwrap(), 2);
 
-    let row = reader(&db)
-        .await
-        .get_workflow(&id)
+    let reader = reader(&db).await;
+    let children = reader
+        .list_workflow_steps(&id, false, None, None, None)
         .await
         .expect("read failed")
-        .expect("the parent exists");
-    assert_eq!(row.status, WorkflowState::Pending);
+        .into_iter()
+        .filter(|step| step.step_name == "child")
+        .map(|step| (step.step_id, step.child_workflow_id))
+        .collect::<Vec<_>>();
+    assert_eq!(children, [(0, Some(child_id))]);
 
     dbos.shutdown().await;
 }
 
 /// **A retried child start that fails after an earlier attempt committed records nothing more.**
 /// The first attempt commits the child and the parent's record of it, and loses the
-/// acknowledgement; the retry then fails permanently in its own work. The parent's step already
-/// says the child started, so the failure is not recorded over it, nor reported as the parent's
-/// nondeterminism: it reaches the parent unrecorded, and the parent stays `PENDING` for a
-/// recovery that adopts the child.
+/// acknowledgement; the retry then fails for good in its own work. The failure reaches the parent as
+/// it is, and the parent that returns it ends `ERROR`, while its step still says the child started.
 #[tokio::test]
 async fn a_retried_child_start_that_fails_after_its_commit_keeps_the_record() {
     use dbos::__test_hooks::{fail_once, on, points};
@@ -3123,7 +3094,7 @@ async fn a_retried_child_start_that_fails_after_its_commit_keeps_the_record() {
                     Err(dbos::sysdb::Error::Backend(BackendError {
                         message: "injected: statement timeout".to_owned(),
                         sqlstate: Some("57014".to_owned()),
-                        kind: BackendErrorKind::Permanent,
+                        kind: BackendErrorKind::Other,
                     }))
                 } else {
                     Ok(())
@@ -3147,12 +3118,8 @@ async fn a_retried_child_start_that_fails_after_its_commit_keeps_the_record() {
     assert!(
         matches!(
             &failed,
-            Error::SystemDatabase(dbos::sysdb::Error::Unrecorded(inner))
-                if matches!(
-                    &**inner,
-                    dbos::sysdb::Error::Backend(BackendError { sqlstate, .. })
-                        if sqlstate.as_deref() == Some("57014")
-                )
+            Error::SystemDatabase(dbos::sysdb::Error::Backend(BackendError { sqlstate, .. }))
+                if sqlstate.as_deref() == Some("57014")
         ),
         "{failed:?}"
     );
@@ -3163,7 +3130,7 @@ async fn a_retried_child_start_that_fails_after_its_commit_keeps_the_record() {
         .await
         .expect("read failed")
         .expect("the parent exists");
-    assert_eq!(row.status, WorkflowState::Pending);
+    assert_eq!(row.status, WorkflowState::Error);
     let steps = reader
         .list_workflow_steps(&id, false, None, None, None)
         .await
@@ -3187,7 +3154,7 @@ async fn a_retried_child_start_that_fails_after_its_commit_keeps_the_record() {
     dbos.shutdown().await;
 }
 
-/// **An await whose poll fails permanently records the failure at the await**, and the parent that
+/// **An await whose poll fails for good records the failure at the await**, and the parent that
 /// returns the failure ends `ERROR` with it. A replay returns the same failure rather than waiting
 /// again. A handle on a workflow this process is not running polls its row.
 #[tokio::test]
@@ -3221,7 +3188,7 @@ async fn an_await_whose_poll_fails_records_the_failure() {
         dbos::sysdb::Error::Backend(BackendError {
             message: "injected: canceling statement due to statement timeout".to_owned(),
             sqlstate: Some("57014".to_owned()),
-            kind: BackendErrorKind::Permanent,
+            kind: BackendErrorKind::Other,
         }),
     );
 
@@ -3268,12 +3235,12 @@ async fn an_await_whose_poll_fails_records_the_failure() {
     dbos.shutdown().await;
 }
 
-/// **A child that cannot record its outcome stays `PENDING`, and so does its parent.** The child's
-/// outcome write fails permanently and rolls back. The parent awaiting it in the same process gets
-/// the write's failure marked as unrecorded, records nothing at its await, and is left for a
-/// recovery that reads the child's outcome afresh.
+/// **A child that cannot record its outcome stays `PENDING`, and its parent gets the failure.** The
+/// child's outcome write fails for good and rolls back. The parent awaiting it in the same
+/// process gets the write's failure at once, rather than waiting on the child's row, and records it
+/// at its await, so a replay of the parent returns it too.
 #[tokio::test]
-async fn a_child_that_cannot_record_its_outcome_leaves_its_parent_for_recovery() {
+async fn a_child_that_cannot_record_its_outcome_fails_its_parents_await() {
     use dbos::__test_hooks::{fail_once, points};
     use dbos::sysdb::{BackendError, BackendErrorKind};
 
@@ -3298,37 +3265,34 @@ async fn a_child_that_cannot_record_its_outcome_leaves_its_parent_for_recovery()
         dbos::sysdb::Error::Backend(BackendError {
             message: "injected: canceling statement due to statement timeout".to_owned(),
             sqlstate: Some("57014".to_owned()),
-            kind: BackendErrorKind::Permanent,
+            kind: BackendErrorKind::Other,
         }),
     );
 
-    let failed = parent
-        .run_with(
-            (),
-            RunOptions {
-                workflow_id: Some(&id),
-                ..RunOptions::default()
-            },
-        )
+    let running = parent.run_with(
+        (),
+        RunOptions {
+            workflow_id: Some(&id),
+            ..RunOptions::default()
+        },
+    );
+    let failed = tokio::time::timeout(Duration::from_secs(10), running)
         .await
+        .expect("the await waited on the child's row")
         .unwrap_err();
     assert_eq!(failing.fired(), 1);
     assert!(
         matches!(
             &failed,
-            Error::SystemDatabase(dbos::sysdb::Error::Unrecorded(inner))
-                if matches!(
-                    &**inner,
-                    dbos::sysdb::Error::Backend(BackendError { sqlstate, .. })
-                        if sqlstate.as_deref() == Some("57014")
-                )
+            Error::SystemDatabase(dbos::sysdb::Error::Backend(BackendError { sqlstate, .. }))
+                if sqlstate.as_deref() == Some("57014")
         ),
         "{failed:?}"
     );
 
     let reader = reader(&db).await;
     for (workflow, status) in [
-        (&id, WorkflowState::Pending),
+        (&id, WorkflowState::Error),
         (&child_id, WorkflowState::Pending),
     ] {
         let row = reader
@@ -3342,17 +3306,35 @@ async fn a_child_that_cannot_record_its_outcome_leaves_its_parent_for_recovery()
         .list_workflow_steps(&id, true, None, None, None)
         .await
         .expect("read failed");
-    assert!(
-        steps.iter().all(|step| step.error.is_none()),
-        "nothing recorded the child's failed write at the await: {steps:?}"
+    let recorded: Vec<(Option<&str>, bool)> = steps
+        .iter()
+        .map(|step| (step.child_workflow_id.as_deref(), step.error.is_some()))
+        .collect();
+    assert_eq!(
+        recorded,
+        [
+            (Some(child_id.as_str()), false),
+            (Some(child_id.as_str()), true)
+        ],
+        "the start, then the await with the child's failed write"
     );
+
+    let checkpoints = i32::try_from(steps.len()).unwrap();
+    let replayed = dbos
+        .fork::<u32, Error>(&id, checkpoints)
+        .await
+        .expect("fork failed");
+    let replay = tokio::time::timeout(Duration::from_secs(10), replayed.result())
+        .await
+        .expect("the replay waited for the child");
+    assert!(is_injected_timeout(&replay), "{replay:?}");
 
     dbos.shutdown().await;
 }
 
 /// **A child in this process that cannot read its own outcome leaves the parent to read it.** The
 /// child runs past its timeout and is cancelled, and its first read of its own row fails
-/// permanently. Its task hands that failure back, and the parent's await reads the child's row
+/// for good. Its task hands that failure back, and the parent's await reads the child's row
 /// itself rather than returning a failure nothing records: it finds the cancellation, and records
 /// that at the await.
 #[tokio::test]
@@ -3394,7 +3376,7 @@ async fn a_child_whose_own_read_fails_is_read_by_its_parent() {
         dbos::sysdb::Error::Backend(BackendError {
             message: "injected: canceling statement due to statement timeout".to_owned(),
             sqlstate: Some("57014".to_owned()),
-            kind: BackendErrorKind::Permanent,
+            kind: BackendErrorKind::Other,
         }),
     );
 
@@ -3902,13 +3884,12 @@ async fn a_deduplicated_enqueue_by_name_replays_the_way_it_went() {
     dbos.shutdown().await;
 }
 
-/// **A deduplicated enqueue whose read of the key's holder fails replays the failure.** Under
+/// **A deduplicated enqueue whose read of the key's holder fails records nothing.** Under
 /// `ReturnExisting` the refused insert is followed by a read of who holds the key, to join it. A
-/// statement timeout on that read is recorded at the parent's step as the enqueue's answer, so a
-/// replay returns the same failure rather than reading again and joining the holder, which is
-/// still there to join.
+/// statement timeout on that read fails the enqueue, and a replay enqueues again and joins the
+/// holder, which is still there to join.
 #[tokio::test]
-async fn a_failed_read_of_a_keys_holder_replays_as_the_same_failure() {
+async fn a_failed_read_of_a_keys_holder_is_made_again_by_a_replay() {
     use dbos::__test_hooks::{fail_once, points};
     use dbos::sysdb::{BackendError, BackendErrorKind};
 
@@ -3934,7 +3915,6 @@ async fn a_failed_read_of_a_keys_holder_replays_as_the_same_failure() {
                         },
                     )
                     .await;
-                // Caught, so the parent takes a branch on it, which the replay must take too.
                 match enqueued {
                     Ok(handle) => Ok::<_, Error>(format!("joined {}", handle.workflow_id())),
                     failed if is_injected_timeout(&failed) => Ok("the read failed".to_owned()),
@@ -3968,7 +3948,7 @@ async fn a_failed_read_of_a_keys_holder_replays_as_the_same_failure() {
         dbos::sysdb::Error::Backend(BackendError {
             message: "injected: canceling statement due to statement timeout".to_owned(),
             sqlstate: Some("57014".to_owned()),
-            kind: BackendErrorKind::Permanent,
+            kind: BackendErrorKind::Other,
         }),
     );
     let first = parent
@@ -3990,18 +3970,12 @@ async fn a_failed_read_of_a_keys_holder_replays_as_the_same_failure() {
         .list_workflow_steps(&id, true, None, None, None)
         .await
         .expect("read failed");
-    assert_eq!(steps.len(), 1, "{steps:?}");
-    assert!(
-        steps[0].error.is_some() && steps[0].child_workflow_id.is_none(),
-        "the failure is recorded as the enqueue's, joining nothing: {:?}",
-        steps[0]
-    );
+    assert!(steps.is_empty(), "{steps:?}");
 
-    // Nothing is injected now and the holder still holds the key, so a replay that read again
-    // would join it.
+    // Nothing is injected now and the holder still holds the key.
     let replay = tokio::time::timeout(
         Duration::from_secs(10),
-        dbos.fork::<String, Error>(&id, 1)
+        dbos.fork::<String, Error>(&id, 0)
             .await
             .expect("fork failed")
             .result(),
@@ -4009,7 +3983,7 @@ async fn a_failed_read_of_a_keys_holder_replays_as_the_same_failure() {
     .await
     .expect("the replay did not finish")
     .expect("the replay failed");
-    assert_eq!(replay, "the read failed");
+    assert_eq!(replay, format!("joined {holder}"));
 
     dbos.shutdown().await;
 }

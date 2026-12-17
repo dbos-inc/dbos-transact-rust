@@ -1370,7 +1370,7 @@ async fn an_await_failure_the_custom_serializer_refuses_answers_with_its_stand_i
         dbos::sysdb::Error::Backend(BackendError {
             message: "injected: canceling statement due to statement timeout".to_owned(),
             sqlstate: Some("57014".to_owned()),
-            kind: BackendErrorKind::Permanent,
+            kind: BackendErrorKind::Other,
         }),
     );
     let handle = parent.start(()).await.unwrap();

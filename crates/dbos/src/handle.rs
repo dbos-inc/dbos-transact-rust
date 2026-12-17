@@ -460,8 +460,10 @@ where
         // start, such as on an input tag this build cannot read. That answer is the task's, not
         // the await's, and nothing records it. So the await reads the child's row itself, as a
         // replay does, and what that read finds is the await's answer, recorded below. A signal
-        // is left as it is: an interrupted task, or an outcome write that failed, leaves the
-        // parent for recovery. The row was created by this process, so a missing one was deleted.
+        // is left as it is: an interrupted task leaves the parent for recovery. An outcome that could
+        // not be saved (`Failure::Unsaved`) is the await's answer already: the row stays `PENDING`,
+        // so reading it would wait for a recovery. The row was created by this process, so a missing
+        // one was deleted.
         //
         // A suspended child's task ended early too, and the child has no outcome yet: the read
         // waits for the one a later execution records.
@@ -512,7 +514,7 @@ where
             {
                 Err(Error::AwaitedWorkflowCancelled { workflow_id })
             }
-            Err(Failure::Control(control)) => Err(control.lift()),
+            Err(Failure::Control(error) | Failure::Unsaved(error)) => Err(error.lift()),
         }
     }
 
@@ -666,37 +668,27 @@ impl ChildResultPlacement {
 
     /// Records the await's answer, and only that.
     ///
-    /// A success, a failure and a cancellation are all things the child is finished doing and
-    /// cannot take back, so the parent may safely be replayed straight past them. So is a failure
-    /// to read the outcome that asking again would not change, such as a permanent database error,
-    /// a deleted row, or a tag this build cannot read, when `polled` says the await read the
-    /// child's row: that failure is the await's answer, as a step's would be. What an await leaves
-    /// unrecorded is whatever a replay must not be pinned to:
+    /// A success, a failure, a cancellation and a child parked past its recovery limit are all
+    /// answers about the child, so a replay gives the parent the same one, even if a cancelled or
+    /// parked child has been resumed since. So is a failure to read the outcome that asking again
+    /// is not known to change, such as a refused statement, a deleted row, or a tag this build
+    /// cannot read, when `polled` says the await read the child's row: that failure is the await's
+    /// answer, as a step's would be. What an await leaves unrecorded is whatever a replay must not
+    /// be pinned to:
     ///
     /// - **the parent being interrupted** — shutdown aborted the task, nothing is decided, and a
     ///   recovered parent must await again, since nothing was checkpointed;
     /// - **a transient system-database failure**, which a replay should meet afresh;
-    /// - **a signal from a child that ran in this process**, other than its own outcome: the task
-    ///   hands back what went wrong with running it here, such as a failed write of its outcome,
-    ///   which is the child's trouble and not an answer about it. Any other failure the task hands
-    ///   back is replaced by a read of the child's row before it gets here, and `polled` is then
-    ///   set;
-    /// - **the child being parked** at `MAX_RECOVERY_ATTEMPTS_EXCEEDED`, which is the one that
-    ///   needs an argument, below.
+    /// - **a signal from a child that ran in this process**: the task hands back what stopped it
+    ///   here, which is the child's trouble and not an answer about it. A failure to save the
+    ///   child's outcome is an answer, and is recorded: the child ran and the parent learned it
+    ///   could not be saved, though a recovery may yet finish the child. Any other failure the task
+    ///   hands back is replaced by a read of the child's row before it gets here, and `polled` is
+    ///   then set.
     ///
-    /// **A parked child still fails its parent** — the error leaves the await, and a parent does
-    /// not wait it out. What is withheld is only the *checkpoint*: parking is the one non-terminal
-    /// verdict a workflow can carry, so freezing it into the parent's replay would outlive its own
-    /// truth. A parent resumed after its child was resumed re-asks the child's row and sees what
-    /// the child actually did; a parent holding a recorded "parked" would replay that answer
-    /// forever. It is the same argument as the interrupted-await bullet above, one step further
-    /// out.
-    ///
-    /// Whether a parked child's verdict belongs in the parent's replay is an open question shared
-    /// with the other SDKs on the same database, and the answer changes what a resumed parent
-    /// sees. So is the error itself: a parked child surfaces as
-    /// [`Error::MaxRecoveryAttemptsExceeded`], the same error a workflow gets for its own parking,
-    /// whereas a cancelled child has an error of its own, [`Error::AwaitedWorkflowCancelled`].
+    /// A parked child surfaces as [`Error::MaxRecoveryAttemptsExceeded`], the same error a workflow
+    /// gets for its own parking, whereas a cancelled child has an error of its own,
+    /// [`Error::AwaitedWorkflowCancelled`].
     ///
     /// An error of this await's own is encoded by the connection that records it, the calling
     /// workflow's. One that encoding refuses is recorded as
@@ -741,15 +733,15 @@ impl ChildResultPlacement {
                 );
                 (Outcome::Error(&failed.encoded), &failed.encoding)
             }
-            Err(Failure::Control(failure))
-                if polled
-                    && failure.control().is_none()
-                    && !matches!(failure, Error::MaxRecoveryAttemptsExceeded { .. }) =>
-            {
+            Err(Failure::Control(failure)) if polled && failure.control().is_none() => {
                 (failed, stand_in) = encode_failure(failure, recorder.serializer());
                 (Outcome::Error(&failed.encoded), &failed.encoding)
             }
-            Err(Failure::Control(_)) => return Ok(None),
+            Err(Failure::Unsaved(failure)) if failure.control().is_none() => {
+                (failed, stand_in) = encode_failure(failure, recorder.serializer());
+                (Outcome::Error(&failed.encoded), &failed.encoding)
+            }
+            Err(Failure::Control(_) | Failure::Unsaved(_)) => return Ok(None),
         };
         let timing = Some(StepTiming {
             started_at,

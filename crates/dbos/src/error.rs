@@ -444,6 +444,10 @@ pub enum Error<E = EngineOnly> {
     },
 
     /// The workflow was recovered too many times and is parked.
+    ///
+    /// A workflow awaiting a parked one gets this too. Like any other outcome of the awaited
+    /// workflow it is recorded, so a replay is told the same even if the parked workflow has been
+    /// resumed since.
     #[error(
         "the workflow {workflow_id} was parked on attempt {recovery_attempts}, past its recovery limit"
     )]
@@ -951,20 +955,6 @@ impl<E> Error<E> {
         }
     }
 
-    /// Whether this is a failure of a durable call's checkpoint, which nothing recorded:
-    /// [`sysdb::Error::Unrecorded`](crate::sysdb::Error::Unrecorded).
-    ///
-    /// **Propagate it with `?` rather than handling it.** It is not the call's answer, which is
-    /// unknown: a replay may find one recorded, or run the call and get another. A workflow that
-    /// returns it is left for recovery, which replays it from what was recorded; one that catches
-    /// it and carries on may take a branch its replay will not.
-    pub fn is_unrecorded(&self) -> bool {
-        matches!(
-            self,
-            Error::SystemDatabase(crate::sysdb::Error::Unrecorded(_))
-        )
-    }
-
     /// Whether this is code that no longer matches a workflow's history: a recovery reaching a
     /// different step than the one recorded, or an execution recording a step twice.
     ///
@@ -1033,12 +1023,7 @@ impl<E> Error<E> {
             // computed, and recording it as the outcome would permanently fail a workflow that had
             // not failed. Recovery runs it again instead.
             //
-            // A failure of a call's checkpoint, which nothing recorded, is one of these too: it
-            // arrives wrapped as `Unrecorded`, which `should_record` refuses. A replay may find
-            // an answer recorded, or run the call and get another, so it is no more the
-            // workflow's outcome than a connection loss is.
-            //
-            // What a step records — a typed refusal, a permanent backend failure, a value this
+            // What a step records — a typed refusal, any other backend failure, a value this
             // build cannot read — is the opposite case: an answer the call gave, which every
             // replay gives back, so a workflow that returns one has failed with it, as it would
             // with any step's error.
@@ -1087,9 +1072,9 @@ impl Error<EngineOnly> {
 
 /// How an erased workflow failed.
 ///
-/// Two cases, and keeping them apart is the point: what the workflow itself returned, which is its
-/// outcome and gets recorded, and a signal from the engine, which is not. A cancelled workflow
-/// recorded as having *failed* would come back permanently failed, having lost that it was
+/// Keeping the cases apart is the point: what the workflow itself returned is its outcome and gets
+/// recorded, and a signal from the engine, or a failure to save the outcome, is not. A cancelled
+/// workflow recorded as having *failed* would come back permanently failed, having lost that it was
 /// interrupted rather than wrong.
 #[derive(Debug)]
 pub(crate) enum Failure {
@@ -1098,6 +1083,12 @@ pub(crate) enum Failure {
     Recorded(EncodedError),
     /// One of ours. Never recorded as the workflow's outcome.
     Control(Error<EngineOnly>),
+    /// The workflow finished, and its outcome could not be saved: the row stays `PENDING`, for a
+    /// recovery that runs it again.
+    ///
+    /// Apart from [`Control`](Self::Control) because an await must not read the row instead, which
+    /// would wait for that recovery. The failure is the await's answer, and a parent records it.
+    Unsaved(Error<EngineOnly>),
 }
 
 /// What a row records as a workflow's or a step's error when its custom serializer refuses even the
@@ -1277,23 +1268,6 @@ mod tests {
     }
 
     #[test]
-    fn only_a_wrapped_checkpoint_failure_reports_itself_as_unrecorded() {
-        let inner = crate::sysdb::Error::NonExistentWorkflow {
-            workflow_ids: vec!["wf-1".to_owned()],
-        };
-        let unrecorded: Error<CardDeclined> = Error::SystemDatabase(inner.clone().unrecorded());
-        assert!(unrecorded.is_unrecorded());
-
-        let bare: Error<CardDeclined> = Error::SystemDatabase(inner);
-        assert!(
-            !bare.is_unrecorded(),
-            "the same failure, recorded, is an answer"
-        );
-        let failed: Error<CardDeclined> = CardDeclined { attempts: 1 }.into();
-        assert!(!failed.is_unrecorded());
-    }
-
-    #[test]
     fn only_control_errors_report_themselves_as_control() {
         let cancelled: Error<CardDeclined> = Error::WorkflowCancelled {
             workflow_id: "wf-1".to_owned(),
@@ -1308,16 +1282,15 @@ mod tests {
     }
 
     /// What a step records is the call's answer, so a workflow returning it has failed with it,
-    /// as it has with code that no longer matches its history; a transient failure, a failure of
-    /// a checkpoint that nothing recorded, or a signal about the execution leaves the workflow for
-    /// recovery.
+    /// as it has with code that no longer matches its history; a transient failure or a signal about
+    /// the execution leaves the workflow for recovery.
     #[test]
     fn a_recorded_failure_is_an_outcome_and_an_unrecorded_one_a_signal() {
-        let permanent = || {
+        let backend = |kind| {
             crate::sysdb::Error::Backend(crate::sysdb::BackendError {
-                message: "duplicate key value violates unique constraint".to_owned(),
-                sqlstate: Some("23505".to_owned()),
-                kind: crate::sysdb::BackendErrorKind::Permanent,
+                message: "injected".to_owned(),
+                sqlstate: None,
+                kind,
             })
         };
         let outcomes = [
@@ -1325,7 +1298,7 @@ mod tests {
                 kind: "Schedule".into(),
                 name: "nightly".to_owned(),
             },
-            permanent(),
+            backend(crate::sysdb::BackendErrorKind::Other),
             crate::sysdb::Error::Malformed("unreadable".to_owned()),
             crate::sysdb::Error::UnknownSerialization {
                 name: "pickle".to_owned(),
@@ -1355,32 +1328,18 @@ mod tests {
         );
 
         let signals = [
-            crate::sysdb::Error::Backend(crate::sysdb::BackendError {
-                message: "connection reset".to_owned(),
-                sqlstate: None,
-                kind: crate::sysdb::BackendErrorKind::Connection,
-            }),
+            backend(crate::sysdb::BackendErrorKind::Connection),
             crate::sysdb::Error::WorkflowCancelled {
                 workflow_id: "wf-1".to_owned(),
             },
             crate::sysdb::Error::WorkflowConflict {
                 workflow_id: "wf-1".to_owned(),
             },
-            permanent().unrecorded(),
-            crate::sysdb::Error::Malformed("unreadable".to_owned()).unrecorded(),
         ];
         for signal in signals {
             let error: Error = Error::SystemDatabase(signal);
             assert!(error.control().is_some(), "{error} is a signal");
         }
-
-        // A checkpoint failure that is a signal already is left as it is, not wrapped.
-        let lost = crate::sysdb::Error::Backend(crate::sysdb::BackendError {
-            message: "connection reset".to_owned(),
-            sqlstate: None,
-            kind: crate::sysdb::BackendErrorKind::Connection,
-        });
-        assert_eq!(lost.clone().unrecorded(), lost);
     }
 
     /// An application error that cannot be written as JSON: `serde_json` has no spelling for a

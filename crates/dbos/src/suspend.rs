@@ -130,8 +130,8 @@ pub(crate) async fn suspend<E>(
                 workflow_id: ctx.workflow_id().to_owned(),
             }));
         }
-        // Not the call's answer: the wait is unfinished, and a replay suspends or waits again.
-        Err(error) => return Err(Error::from_sysdb(error.unrecorded())),
+        // The backend has already retried a failure that may pass.
+        Err(error) => return Err(Error::from_sysdb(error)),
     };
     Ok(suspended.then(|| {
         ctx.set_suspended();
