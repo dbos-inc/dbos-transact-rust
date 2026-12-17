@@ -684,6 +684,93 @@ async fn a_panicking_workflow_is_recorded_as_failed() {
     dbos.shutdown().await;
 }
 
+/// **A body that unwraps a checkpoint's failure ends `ERROR`**, as one that returns it does: the
+/// panic carries the failure, and the workflow isn't left to be recovered.
+#[dbos_test_support::test]
+async fn a_body_that_unwraps_a_failed_checkpoint_ends_in_error() {
+    use dbos::__test_hooks::{fail_once, points};
+
+    let db = test_database().await;
+    let dbos = DBOS::new(config("unwrapped-checkpoint-app", &db));
+    let wf = dbos
+        .register_workflow("unwraps", |_: ()| async {
+            dbos::step("saves", || async { Ok::<_, Error>(()) })
+                .await
+                .unwrap();
+            Ok::<(), Error>(())
+        })
+        .unwrap();
+    dbos.launch().await.expect("launch failed");
+
+    let id = format!("unwrapped-checkpoint-{}", uuid::Uuid::new_v4());
+    let failing = fail_once(points::STEP_RECORD, &id, statement_timeout());
+    let options = RunOptions {
+        workflow_id: Some(&id),
+        ..RunOptions::default()
+    };
+    let result = wf.run_with((), options).await;
+    assert_eq!(failing.fired(), 1);
+    assert!(
+        matches!(
+            &result,
+            Err(Error::WorkflowPanic { workflow_id, message })
+                if *workflow_id == id && message.contains("injected: statement timeout")
+        ),
+        "{result:?}"
+    );
+    let row = reader(&db).await.get_workflow(&id).await.unwrap().unwrap();
+    assert_eq!(row.status, WorkflowState::Error);
+
+    dbos.shutdown().await;
+}
+
+/// **A panic that cannot be saved as the outcome leaves the row `PENDING`**, as a result that
+/// cannot be does, and the caller gets the failure to save it.
+#[dbos_test_support::test]
+async fn a_panic_that_cannot_be_saved_leaves_the_workflow_pending() {
+    use dbos::__test_hooks::{fail_once, points};
+
+    let db = test_database().await;
+    let dbos = DBOS::new(config("unsaved-panic-app", &db));
+    let wf = dbos
+        .register_workflow("panics", |fails: bool| async move {
+            assert!(!fails, "a bug");
+            Ok::<(), Error>(())
+        })
+        .unwrap();
+    dbos.launch().await.expect("launch failed");
+
+    let id = format!("unsaved-panic-{}", uuid::Uuid::new_v4());
+    let failing = fail_once(points::WORKFLOW_OUTCOME, &id, statement_timeout());
+    let options = RunOptions {
+        workflow_id: Some(&id),
+        ..RunOptions::default()
+    };
+    let result = wf.run_with(true, options).await;
+    assert_eq!(failing.fired(), 1);
+    assert!(
+        matches!(
+            &result,
+            Err(Error::SystemDatabase(SysdbError::Backend(BackendError { sqlstate, .. })))
+                if sqlstate.as_deref() == Some("57014")
+        ),
+        "{result:?}"
+    );
+    let row = reader(&db).await.get_workflow(&id).await.unwrap().unwrap();
+    assert_eq!(row.status, WorkflowState::Pending);
+
+    dbos.shutdown().await;
+}
+
+/// A failure the engine returns rather than retries.
+fn statement_timeout() -> SysdbError {
+    SysdbError::Backend(BackendError {
+        message: "injected: statement timeout".to_owned(),
+        sqlstate: Some("57014".to_owned()),
+        kind: BackendErrorKind::Other,
+    })
+}
+
 /// **A panic gives its queue slot back**: on a queue that runs one workflow at a time, the one
 /// behind a panicking workflow runs.
 #[dbos_test_support::test]
