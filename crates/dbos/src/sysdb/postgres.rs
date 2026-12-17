@@ -161,9 +161,11 @@ fn empty_to_none<S: AsRef<str>>(value: Option<S>) -> Option<S> {
 /// | `28…`, `3D000` | login refused, no such database | connection |
 /// | `40001`, `40P01` | serialization failure, deadlock detected | conflict |
 /// | `25P03` | the session sat idle in a transaction too long, and was ended | connection |
-/// | `08P01` at `ERROR` | protocol violation — a malformed request | other |
 /// | `57014` | statement cancelled — but see CockroachDB's drain below | other |
 /// | `57P04` | database dropped | other |
+/// | `25P04` | the transaction ran longer than `transaction_timeout` | other |
+/// | any other code at `FATAL` | login refused, or the session was ended | connection |
+/// | `08P01` at `ERROR` | protocol violation — a malformed request | other |
 /// | anything else | the request reached the database and was rejected | other |
 ///
 /// Why, where the code alone doesn't say:
@@ -172,6 +174,10 @@ fn empty_to_none<S: AsRef<str>>(value: Option<S>) -> Option<S> {
 ///   database in use, that is a password being rotated or a database being restored, and failing
 ///   would end the workflows that met it. A password that stays wrong is retried for as long as it
 ///   does, except at launch, which connects outside the retry.
+/// - **`FATAL`** means there is no session: the server refused the login or ended the session, so
+///   the next attempt connects again. It catches the refusals whose codes mean something else at
+///   `ERROR`: `42501` is a missing grant on a table, but at `FATAL` a role that may not connect to
+///   the database, and `55000` there is a database closed to connections.
 /// - **Class `40` goes by exact code.** Only `40001` and `40P01` say the transaction was rolled
 ///   back, which is what makes a replay safe. `40002` broke a constraint, and after `40003` the
 ///   transaction may have committed.
@@ -183,6 +189,8 @@ fn empty_to_none<S: AsRef<str>>(value: Option<S>) -> Option<S> {
 ///   the same, and is retried.
 /// - **`57P04`** is a dropped database, which no wait brings back. Only the call it interrupts
 ///   fails with it: a later one meets `3D000` as it reconnects, and waits.
+/// - **`25P04`** ends the session, but the same transaction would run as long again, as with
+///   `57014`.
 /// - **`08P01`** at `ERROR` is a malformed request, the same on every attempt. At `FATAL` it is
 ///   PgBouncer closing the connection: a pool wait that timed out, a shutdown, a client limit.
 ///   Its lasting refusals look the same, and are retried too.
@@ -228,7 +236,7 @@ fn classify_sqlstate(
     if matches!(code, "40001" | "40P01") {
         return BackendErrorKind::Conflict;
     }
-    if code == "57P04" {
+    if matches!(code, "57P04" | "25P04") {
         return BackendErrorKind::Other;
     }
     if code == "57014" {
@@ -239,11 +247,12 @@ fn classify_sqlstate(
             _ => BackendErrorKind::Other,
         };
     }
+    // Either way the session is gone.
+    if matches!(severity, Some(PgSeverity::Fatal | PgSeverity::Panic)) {
+        return BackendErrorKind::Connection;
+    }
     if code == "08P01" {
-        return match severity {
-            Some(PgSeverity::Fatal | PgSeverity::Panic) => BackendErrorKind::Connection,
-            _ => BackendErrorKind::Other,
-        };
+        return BackendErrorKind::Other;
     }
     if matches!(code, "25P03" | "3D000") {
         return BackendErrorKind::Connection;
@@ -10146,8 +10155,9 @@ mod tests {
         }
     }
 
-    /// A cancelled statement and a dropped database sit in connection classes, but a new connection
-    /// cannot help, so they are not connection failures, whatever the severity.
+    /// A cancelled statement, a dropped database and a transaction that ran too long can each end
+    /// the session, but a new connection cannot help, so they are not connection failures, whatever
+    /// the severity.
     #[test]
     fn the_connection_class_exceptions_are_not_connection_failures() {
         let cancellations = [
@@ -10164,11 +10174,13 @@ mod tests {
                     "{severity:?} {message:?}"
                 );
             }
-            assert_eq!(
-                classify_sqlstate("57P04", severity, None),
-                BackendErrorKind::Other,
-                "{severity:?}"
-            );
+            for code in ["57P04", "25P04"] {
+                assert_eq!(
+                    classify_sqlstate(code, severity, None),
+                    BackendErrorKind::Other,
+                    "{code} {severity:?}"
+                );
+            }
         }
     }
 
@@ -10204,6 +10216,32 @@ mod tests {
                 "{code}"
             );
         }
+    }
+
+    /// A login can be refused under a code that means something else of a request: `42501` for a
+    /// role that may not connect, `55000` for a database closed to connections. `FATAL` tells them
+    /// apart.
+    #[test]
+    fn a_failure_that_ends_the_session_is_a_connection_failure() {
+        for code in ["42501", "55000", "XX000"] {
+            for severity in [PgSeverity::Fatal, PgSeverity::Panic] {
+                assert_eq!(
+                    classify_sqlstate(code, Some(severity), None),
+                    BackendErrorKind::Connection,
+                    "{code} {severity:?}"
+                );
+            }
+            assert_eq!(
+                classify_sqlstate(code, Some(PgSeverity::Error), None),
+                BackendErrorKind::Other,
+                "{code}"
+            );
+        }
+        // A lost race is still replayed on its own schedule.
+        assert_eq!(
+            classify_sqlstate("40001", Some(PgSeverity::Fatal), None),
+            BackendErrorKind::Conflict
+        );
     }
 
     /// A protocol violation the server raises as an error is a malformed request; one that ends

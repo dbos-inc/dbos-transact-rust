@@ -1583,6 +1583,67 @@ async fn a_refused_login_is_waited_out() {
         .unwrap();
 }
 
+/// **So is a login refused under a code that means something else of a statement**, here `55000`
+/// from a database closed to connections.
+#[tokio::test]
+async fn a_database_closed_to_connections_is_waited_out() {
+    use sqlx::{Connection, Executor};
+
+    let db = test_database().await;
+    if matches!(db.backend(), Backend::Cockroach) {
+        eprintln!("skipped on CockroachDB: a database cannot be closed to connections there");
+        return;
+    }
+    let options = db.options();
+    let name = options.get_database().unwrap().to_owned();
+    // From another database, because a session cannot close its own.
+    let mut admin = sqlx::PgConnection::connect_with(&options.clone().database("postgres"))
+        .await
+        .unwrap();
+    let allow = |allowed: bool| {
+        sqlx::AssertSqlSafe(format!(
+            "ALTER DATABASE \"{name}\" ALLOW_CONNECTIONS {allowed}"
+        ))
+    };
+    admin.execute(allow(false)).await.unwrap();
+    let pool = db.pool_options().connect_lazy_with(options);
+
+    let refused = sqlx::query("SELECT 1").execute(&pool).await;
+    let refused = Error::from(refused.expect_err("the server accepted a connection"));
+    assert!(
+        matches!(
+            &refused,
+            Error::Backend(BackendError { sqlstate, kind: BackendErrorKind::Connection, .. })
+                if sqlstate.as_deref() == Some("55000")
+        ),
+        "{refused:?}"
+    );
+
+    let sys = PostgresSystemDatabase::from_pool(
+        pool.clone(),
+        &Settings {
+            backoff: BackoffSettings {
+                initial_backoff: std::time::Duration::from_millis(50),
+                max_backoff: std::time::Duration::from_millis(200),
+                ..BackoffSettings::default()
+            },
+            ..Settings::default()
+        },
+    );
+    let wf = workflow("wf-closed");
+    let mut call =
+        std::pin::pin!(sys.init_workflow(&wf, None, WorkflowIdReusePolicy::ReturnExisting));
+    tokio::time::timeout(std::time::Duration::from_millis(500), call.as_mut())
+        .await
+        .expect_err("the call didn't wait for the database to accept connections");
+    admin.execute(allow(true)).await.unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(20), call)
+        .await
+        .expect("the call didn't return once the database accepted connections")
+        .expect("the call should have succeeded");
+    pool.close().await;
+}
+
 /// Seeds a fixed set of workflows for the filter tests, and returns the database holding them.
 ///
 /// Five workflows chosen so that every filter has both a match and a non-match. Some columns are
