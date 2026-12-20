@@ -6,6 +6,11 @@ name: Nightly databases
 # CockroachDB line refuses, and it is why the matrix runs the whole suite rather than chosen tests:
 # a failure in the migrations is one no feature test points at. Not a required check.
 #
+# A scheduled run tests nothing when the run before it passed and no code has changed since, as it
+# would only repeat that one. Markdown, the license and `.gitignore` aren't code. After a run that
+# didn't pass, the next one tests whatever changed, so a failing version is tried again each night
+# until it passes. A manual run always tests.
+#
 # The `build` job compiles every test target first, so a break that isn't about any database, such
 # as a new toolchain lint, is one issue rather than one per version. Then each failing version gets
 # an issue of its own, assigned to the owner below, and a Slack post when it opens or closes
@@ -42,8 +47,48 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  changes:
+    name: Check for code changes
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      test: ${{ steps.compare.outputs.test }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # The commit to compare with may be any distance back.
+          fetch-depth: 0
+      # Anything that goes wrong here leaves `test` true: a run too many costs less than a skip
+      # nothing should have made.
+      - id: compare
+        env:
+          EVENT: ${{ github.event_name }}
+          GH_REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          test=true
+          if [ "$EVENT" = schedule ]; then
+            # The latest run, and its commit only if it passed: a commit that passed once and has
+            # failed since is still to be tested. A run that skipped its tests passes too.
+            last=$(gh run list --workflow nightly.yml --branch main --status completed --limit 1 \
+              --json headSha,conclusion \
+              --jq '.[] | select(.conclusion == "success") | .headSha') || last=
+            if [ -n "$last" ] &&
+              git diff --quiet "$last" HEAD -- . ':(exclude)*.md' ':(exclude)LICENSE' \
+                ':(exclude).gitignore'; then
+              test=false
+              echo "::notice::No code changes since $last, which passed; not testing."
+            fi
+          fi
+          echo "test=$test" >> "$GITHUB_OUTPUT"
+
   build:
     name: Build the tests
+    needs: changes
+    # Also when the comparison failed, which says nothing about whether the code changed.
+    if: ${{ !cancelled() && needs.changes.outputs.test != 'false' }}
     runs-on: ubuntu-24.04
     outputs:
       include: ${{ steps.matrix.outputs.include }}
@@ -95,6 +140,8 @@ jobs:
   test:
     name: Test (${{ matrix.label }}, ${{ matrix.tests }})
     needs: build
+    # Without a status function, a failed `changes` job would skip this even with the build passed.
+    if: ${{ !cancelled() && needs.build.result == 'success' }}
     runs-on: ubuntu-24.04
     # A backstop. The hang guard is the test step's own timeout below, which fails the step rather
     # than cancelling the job, so the leg still records a failure.
@@ -163,8 +210,9 @@ jobs:
   report:
     name: Report failures
     needs: [build, test]
-    # Also when tests failed, which is the point, but not when the run was cancelled.
-    if: ${{ !cancelled() && github.ref == 'refs/heads/main' }}
+    # Also when tests failed, which is the point, but not when the run was cancelled, or when
+    # nothing was tested.
+    if: ${{ !cancelled() && needs.build.result != 'skipped' && github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-24.04
     permissions:
       contents: read

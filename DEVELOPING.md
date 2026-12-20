@@ -110,6 +110,10 @@ listed in `.github/database-versions.json`: PostgreSQL 15 to 19 and CockroachDB 
 DBOS requires CockroachDB v25.2 or later; v24.3 cannot run migration 36. dbos-enterprise-rust's
 nightly reads the same file.
 
+A scheduled nightly skips the tests when the run before it passed and no code has changed since
+(Markdown, the license and `.gitignore` don't count). Run the workflow by hand to test anyway, for
+instance after a database patch release or a new Rust toolchain.
+
 A failing version gets a GitHub issue labelled `nightly`, closed by the first run where it passes.
 A failure that isn't about any one database gets a single issue instead: the build, compiled once
 before any database runs, or every version failing at once.
