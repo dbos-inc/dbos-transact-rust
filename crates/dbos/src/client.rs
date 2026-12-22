@@ -580,6 +580,27 @@ impl Client {
         );
     }
 
+    /// Sets the password new connections to the system database log in with.
+    ///
+    /// For credentials that expire, as [`DBOS::set_system_database_password`](crate::DBOS::set_system_database_password)
+    /// describes: connect with the current one in the URL, then call this with each fresh one
+    /// before the last expires. Connections already open are kept.
+    ///
+    /// Fails with [`Error::Config`] on a client connected through DBOS Conductor, which holds no
+    /// database connection to log in with.
+    pub fn set_system_database_password(&self, password: &str) -> Result<()> {
+        match &self.0 {
+            Transport::Database(db_conn) => {
+                db_conn.set_password(password);
+                Ok(())
+            }
+            Transport::Conductor(_) => Err(Error::Config(
+                "a client connected through DBOS Conductor has no system database password to set"
+                    .to_owned(),
+            )),
+        }
+    }
+
     /// The application this client acts for, or `None` if it is nameless.
     pub fn app_name(&self) -> Option<&str> {
         match &self.0 {
