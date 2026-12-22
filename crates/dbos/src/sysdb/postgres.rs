@@ -8646,166 +8646,192 @@ impl SystemDatabase for PostgresSystemDatabase {
             let (version_predicate, lock_ids) = (version_predicate.as_str(), lock_ids.as_slice());
             let claim = async move {
                 let mut tx = pool.begin_with(begin_batch).await?;
-                test_hook!(crate::test_hooks::points::PARTITION_LOCKS, &queue.name)?;
 
-                // The partitions of this batch no peer is claiming from. One a peer holds is
-                // left to it, or to the next poll.
-                let held: Vec<String> = match partition_locks {
-                    Some(queue_id) => {
-                        sqlx::query_scalar(
-                            "SELECT coalesce(array_agg(p.pk), '{}') \
-                                 FROM unnest($1::text[], $2::int4[]) AS p(pk, lock_id) \
-                                 WHERE pg_try_advisory_xact_lock($3, p.lock_id)",
-                        )
-                        .bind(batch)
-                        .bind(lock_ids)
-                        .bind(queue_id)
-                        .fetch_one(&mut *tx)
-                        .await?
+                // What the batch does inside the transaction, which is committed or rolled back
+                // below.
+                let outcome: Result<Option<Vec<String>>, Error> = async {
+                    test_hook!(crate::test_hooks::points::PARTITION_LOCKS, &queue.name)?;
+
+                    // The partitions of this batch no peer is claiming from. One a peer holds is
+                    // left to it, or to the next poll.
+                    let held: Vec<String> = match partition_locks {
+                        Some(queue_id) => {
+                            sqlx::query_scalar(
+                                "SELECT coalesce(array_agg(p.pk), '{}') \
+                                     FROM unnest($1::text[], $2::int4[]) AS p(pk, lock_id) \
+                                     WHERE pg_try_advisory_xact_lock($3, p.lock_id)",
+                            )
+                            .bind(batch)
+                            .bind(lock_ids)
+                            .bind(queue_id)
+                            .fetch_one(&mut *tx)
+                            .await?
+                        }
+                        None => batch.to_vec(),
+                    };
+                    if held.len() < batch.len() {
+                        tracing::debug!(
+                            queue = %queue.name,
+                            skipped = batch.len() - held.len(),
+                            "peers hold some partitions' claim locks; passing them by"
+                        );
                     }
-                    None => batch.to_vec(),
+                    if held.is_empty() {
+                        return Ok(None);
+                    }
+
+                    // **The heads are picked again under the locks**, which is what the locks are
+                    // for: this sees what the locks' previous holders committed, and any head that
+                    // has arrived since the walk. $1 queue, $2 application, $3 version, $4 the
+                    // partitions held.
+                    let candidates: Vec<(String, String)> = sqlx::query_as(AssertSqlSafe(format!(
+                        "SELECT head.workflow_uuid, batch.pk \
+                                 FROM unnest($4::text[]) AS batch(pk) {} \
+                                 WHERE NOT EXISTS ( \
+                                   SELECT 1 FROM {workflow_table} \
+                                    WHERE queue_name = $1 AND status = 'PENDING' \
+                                      AND queue_partition_key IS NOT NULL \
+                                      AND queue_partition_key = batch.pk \
+                                 ) \
+                                 ORDER BY batch.pk ASC",
+                        head_of("batch.pk", version_predicate)
+                    )))
+                    .bind(&queue.name)
+                    .bind(application_name)
+                    .bind(application_version)
+                    .bind(&held)
+                    .fetch_all(&mut *tx)
+                    .await?;
+                    if candidates.is_empty() {
+                        return Ok(None);
+                    }
+                    test_hook!(crate::test_hooks::points::PARTITION_CLAIM, &queue.name)?;
+
+                    // Re-checks queue, partition and version alongside status, so a row that
+                    // `resume_workflows` moved to another queue or partition since its head was
+                    // picked is dropped rather than hijacked. $1 ids, $2 queue, $3 version, $4
+                    // application, and the partition keys the heads were picked under at `{keys}`.
+                    //
+                    // **The key is checked against the one the head was picked under, not just for
+                    // being present.** A resume can change the key of an `ENQUEUED` row, and takes
+                    // no partition lock to do it, so one that landed between the pick and this
+                    // claim would pass a bare `IS NOT NULL`: the row would start in a partition
+                    // whose running check never saw it, beside that partition's own `PENDING` row.
+                    let claim_predicate = |keys: u8| {
+                        format!(
+                            "(workflow_uuid, queue_partition_key) IN \
+                                   (SELECT * FROM unnest($1::text[], ${keys}::text[])) \
+                                   AND status = 'ENQUEUED' AND queue_name = $2 \
+                                   AND {version_predicate} \
+                                   AND {application_scope}",
+                            application_scope = application_scope_sql(4),
+                        )
+                    };
+                    let (candidate_ids, candidate_keys): (Vec<&str>, Vec<&str>) = candidates
+                        .iter()
+                        .map(|(id, key)| (id.as_str(), key.as_str()))
+                        .unzip();
+
+                    // This `SKIP LOCKED` under-delivers on CockroachDB for the reason given in
+                    // `start_queued_workflows`: a head enqueued moments ago is skipped and its
+                    // partition idles until the next sweep.
+                    //
+                    // Locks the fixed candidate set rather than re-selecting with a `LIMIT`, whose
+                    // `SKIP LOCKED` could slide past a locked head and admit a partition's second
+                    // row ahead of its first.
+                    let locked: Vec<String> = sqlx::query_scalar(AssertSqlSafe(format!(
+                        "SELECT workflow_uuid FROM {workflow_table} WHERE {} \
+                             FOR UPDATE SKIP LOCKED",
+                        claim_predicate(5)
+                    )))
+                    .bind(&candidate_ids)
+                    .bind(&queue.name)
+                    .bind(application_version)
+                    .bind(application_name)
+                    .bind(&candidate_keys)
+                    .fetch_all(&mut *tx)
+                    .await?;
+                    let locked: HashSet<&str> = locked.iter().map(String::as_str).collect();
+                    // Partition order, so submission follows the sweep rather than the lock order.
+                    let (claiming, claiming_keys): (Vec<&str>, Vec<&str>) = candidate_ids
+                        .iter()
+                        .zip(&candidate_keys)
+                        .filter(|(id, _)| locked.contains(**id))
+                        .map(|(id, key)| (*id, *key))
+                        .unzip();
+                    if claiming.is_empty() {
+                        return Ok(None);
+                    }
+
+                    // `RETURNING` reports exactly the rows this statement flipped, which is what
+                    // makes the guard the admission control rather than a check before one.
+                    //
+                    // Counts `recovery_attempts` for the reason the unpartitioned sweep gives: both
+                    // are claims.
+                    //
+                    // The deadline saturates, as in the unpartitioned claim; see
+                    // `now_ms_plus_sql`.
+                    let deadline_from_timeout = now_ms_plus_sql("workflow_timeout_ms");
+                    let flipped: Vec<String> = sqlx::query_scalar(AssertSqlSafe(format!(
+                        "UPDATE {workflow_table} \
+                             SET status = 'PENDING', executor_id = $5, application_version = $3, \
+                                 owner_xid = $6, \
+                                 started_at_epoch_ms = {NOW_MS_SQL}, rate_limited = FALSE, \
+                                 updated_at = {NOW_MS_SQL}, \
+                                 application_name = COALESCE(application_name, $4), \
+                                 recovery_attempts = recovery_attempts + 1, \
+                                 workflow_deadline_epoch_ms = CASE \
+                                     WHEN workflow_timeout_ms IS NOT NULL \
+                                      AND workflow_deadline_epoch_ms IS NULL \
+                                     THEN {deadline_from_timeout} \
+                                     ELSE workflow_deadline_epoch_ms \
+                                 END \
+                             WHERE {} RETURNING workflow_uuid",
+                        claim_predicate(7)
+                    )))
+                    .bind(&claiming)
+                    .bind(&queue.name)
+                    .bind(application_version)
+                    .bind(application_name)
+                    .bind(executor_id)
+                    .bind(owner_xid)
+                    .bind(&claiming_keys)
+                    .fetch_all(&mut *tx)
+                    .await?;
+
+                    let flipped: HashSet<&str> = flipped.iter().map(String::as_str).collect();
+                    Ok(Some(
+                        claiming
+                            .into_iter()
+                            .filter(|id| flipped.contains(id))
+                            .map(str::to_owned)
+                            .collect::<Vec<String>>(),
+                    ))
+                }
+                .await;
+
+                let claimed = match outcome {
+                    Ok(claimed) => claimed,
+                    Err(error) => {
+                        // Awaited, not left to the transaction's drop, which only queues the
+                        // `ROLLBACK` to be sent in the background: until it arrives the batch's
+                        // partition locks are still held, and a peer would pass those partitions by.
+                        if let Err(rollback) = tx.rollback().await {
+                            tracing::debug!(
+                                queue = %queue.name,
+                                error = %rollback,
+                                "could not roll back a failed partition batch"
+                            );
+                        }
+                        return Err(error);
+                    }
                 };
-                if held.len() < batch.len() {
-                    tracing::debug!(
-                        queue = %queue.name,
-                        skipped = batch.len() - held.len(),
-                        "peers hold some partitions' claim locks; passing them by"
-                    );
-                }
-                if held.is_empty() {
-                    tx.commit().await?;
-                    return Ok(Vec::new());
-                }
-
-                // **The heads are picked again under the locks**, which is what the locks are
-                // for: this sees what the locks' previous holders committed, and any head that
-                // has arrived since the walk. $1 queue, $2 application, $3 version, $4 the
-                // partitions held.
-                let candidates: Vec<(String, String)> = sqlx::query_as(AssertSqlSafe(format!(
-                    "SELECT head.workflow_uuid, batch.pk \
-                             FROM unnest($4::text[]) AS batch(pk) {} \
-                             WHERE NOT EXISTS ( \
-                               SELECT 1 FROM {workflow_table} \
-                                WHERE queue_name = $1 AND status = 'PENDING' \
-                                  AND queue_partition_key IS NOT NULL \
-                                  AND queue_partition_key = batch.pk \
-                             ) \
-                             ORDER BY batch.pk ASC",
-                    head_of("batch.pk", version_predicate)
-                )))
-                .bind(&queue.name)
-                .bind(application_name)
-                .bind(application_version)
-                .bind(&held)
-                .fetch_all(&mut *tx)
-                .await?;
-                if candidates.is_empty() {
-                    tx.commit().await?;
-                    return Ok(Vec::new());
-                }
-                test_hook!(crate::test_hooks::points::PARTITION_CLAIM, &queue.name)?;
-
-                // Re-checks queue, partition and version alongside status, so a row that
-                // `resume_workflows` moved to another queue or partition since its head was
-                // picked is dropped rather than hijacked. $1 ids, $2 queue, $3 version, $4
-                // application, and the partition keys the heads were picked under at `{keys}`.
-                //
-                // **The key is checked against the one the head was picked under, not just for
-                // being present.** A resume can change the key of an `ENQUEUED` row, and takes
-                // no partition lock to do it, so one that landed between the pick and this
-                // claim would pass a bare `IS NOT NULL`: the row would start in a partition
-                // whose running check never saw it, beside that partition's own `PENDING` row.
-                let claim_predicate = |keys: u8| {
-                    format!(
-                        "(workflow_uuid, queue_partition_key) IN \
-                               (SELECT * FROM unnest($1::text[], ${keys}::text[])) \
-                               AND status = 'ENQUEUED' AND queue_name = $2 \
-                               AND {version_predicate} \
-                               AND {application_scope}",
-                        application_scope = application_scope_sql(4),
-                    )
-                };
-                let (candidate_ids, candidate_keys): (Vec<&str>, Vec<&str>) = candidates
-                    .iter()
-                    .map(|(id, key)| (id.as_str(), key.as_str()))
-                    .unzip();
-
-                // This `SKIP LOCKED` under-delivers on CockroachDB for the reason given in
-                // `start_queued_workflows`: a head enqueued moments ago is skipped and its
-                // partition idles until the next sweep.
-                //
-                // Locks the fixed candidate set rather than re-selecting with a `LIMIT`, whose
-                // `SKIP LOCKED` could slide past a locked head and admit a partition's second
-                // row ahead of its first.
-                let locked: Vec<String> = sqlx::query_scalar(AssertSqlSafe(format!(
-                    "SELECT workflow_uuid FROM {workflow_table} WHERE {} \
-                         FOR UPDATE SKIP LOCKED",
-                    claim_predicate(5)
-                )))
-                .bind(&candidate_ids)
-                .bind(&queue.name)
-                .bind(application_version)
-                .bind(application_name)
-                .bind(&candidate_keys)
-                .fetch_all(&mut *tx)
-                .await?;
-                let locked: HashSet<&str> = locked.iter().map(String::as_str).collect();
-                // Partition order, so submission follows the sweep rather than the lock order.
-                let (claiming, claiming_keys): (Vec<&str>, Vec<&str>) = candidate_ids
-                    .iter()
-                    .zip(&candidate_keys)
-                    .filter(|(id, _)| locked.contains(**id))
-                    .map(|(id, key)| (*id, *key))
-                    .unzip();
-                if claiming.is_empty() {
-                    tx.commit().await?;
-                    return Ok(Vec::new());
-                }
-
-                // `RETURNING` reports exactly the rows this statement flipped, which is what
-                // makes the guard the admission control rather than a check before one.
-                //
-                // Counts `recovery_attempts` for the reason the unpartitioned sweep gives: both
-                // are claims.
-                //
-                // The deadline saturates, as in the unpartitioned claim; see
-                // `now_ms_plus_sql`.
-                let deadline_from_timeout = now_ms_plus_sql("workflow_timeout_ms");
-                let flipped: Vec<String> = sqlx::query_scalar(AssertSqlSafe(format!(
-                    "UPDATE {workflow_table} \
-                         SET status = 'PENDING', executor_id = $5, application_version = $3, \
-                             owner_xid = $6, \
-                             started_at_epoch_ms = {NOW_MS_SQL}, rate_limited = FALSE, \
-                             updated_at = {NOW_MS_SQL}, \
-                             application_name = COALESCE(application_name, $4), \
-                             recovery_attempts = recovery_attempts + 1, \
-                             workflow_deadline_epoch_ms = CASE \
-                                 WHEN workflow_timeout_ms IS NOT NULL \
-                                  AND workflow_deadline_epoch_ms IS NULL \
-                                 THEN {deadline_from_timeout} \
-                                 ELSE workflow_deadline_epoch_ms \
-                             END \
-                         WHERE {} RETURNING workflow_uuid",
-                    claim_predicate(7)
-                )))
-                .bind(&claiming)
-                .bind(&queue.name)
-                .bind(application_version)
-                .bind(application_name)
-                .bind(executor_id)
-                .bind(owner_xid)
-                .bind(&claiming_keys)
-                .fetch_all(&mut *tx)
-                .await?;
-
                 tx.commit().await?;
-                test_hook!(crate::test_hooks::points::QUEUE_CLAIM_COMMIT, &queue.name)?;
-                let flipped: HashSet<&str> = flipped.iter().map(String::as_str).collect();
-                Ok(claiming
-                    .into_iter()
-                    .filter(|id| flipped.contains(id))
-                    .map(str::to_owned)
-                    .collect::<Vec<String>>())
+                // Only a batch that reached the `UPDATE` has a claim to announce.
+                if claimed.is_some() {
+                    test_hook!(crate::test_hooks::points::QUEUE_CLAIM_COMMIT, &queue.name)?;
+                }
+                Ok(claimed.unwrap_or_default())
             };
             let claimed = match claim.await {
                 Err(error) => {

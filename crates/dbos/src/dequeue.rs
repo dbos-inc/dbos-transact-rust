@@ -1248,6 +1248,151 @@ mod tests {
         }
     }
 
+    /// Takes and releases the claim lock in one statement, `true` if it was free.
+    const TRY_CLAIM_LOCK: &str =
+        "SELECT CASE WHEN pg_try_advisory_lock($1) THEN pg_advisory_unlock($1) ELSE FALSE END";
+
+    /// Takes and releases a partition's lock in one statement, `true` if it was free.
+    const TRY_PARTITION_LOCK: &str = "SELECT CASE \
+         WHEN pg_try_advisory_lock($1::bigint::int4, $2::bigint::int4) \
+         THEN pg_advisory_unlock($1::bigint::int4, $2::bigint::int4) ELSE FALSE END";
+
+    /// Whether `observer`, a connection of its own, can take the advisory lock that `try_take`
+    /// names, right now. A lock taken is let go again in the same statement.
+    ///
+    /// **The observer is opened before the claim, and asked at once.** A dropped transaction's
+    /// `ROLLBACK` goes out from a task that only runs once the caller yields, so a question put on
+    /// the wire first is answered while a lock the claim never rolled back is still held.
+    async fn lock_is_free(
+        observer: &mut sqlx::PgConnection,
+        try_take: &'static str,
+        keys: &[i64],
+    ) -> bool {
+        let mut query = sqlx::query_scalar::<_, bool>(try_take);
+        for key in keys {
+            query = query.bind(*key);
+        }
+        query.fetch_one(observer).await.unwrap()
+    }
+
+    /// **A claim that fails has let go of its lock by the time it reports the failure.** Dropping
+    /// the transaction only queues the `ROLLBACK` to be sent in the background, so until it
+    /// arrives a peer, or the next claim of the same poll, finds the lock held.
+    ///
+    /// It fails as a lost race, which is returned at once. Any other failure goes on to look for
+    /// the rows it may have taken, and that wait is long enough to hide the background `ROLLBACK`.
+    /// The window is a moment wide, so the claim fails many times over.
+    #[tokio::test]
+    async fn a_failed_claim_has_released_its_lock_when_it_returns() {
+        let name = format!("claim-rollback-{}", uuid::Uuid::new_v4());
+        // A queue-wide concurrency is a shared budget, which is what makes a claim take its lock.
+        let queue = crate::sysdb::types::NewQueue {
+            concurrency: Some(2),
+            ..crate::sysdb::types::NewQueue::new(&name)
+        };
+        let (dbos, executor, db, registered) = partitioned_backlog(queue, 0).await;
+        if matches!(db.backend(), dbos_test_support::Backend::Cockroach) {
+            eprintln!("skipped on CockroachDB: it takes no claim locks");
+            dbos.shutdown().await;
+            return;
+        }
+        let key = crate::sysdb::lock_keys::queue_claim_lock_key("dbos", &name, None);
+
+        let mut observer = db.pool().await.acquire().await.unwrap();
+        for attempt in 0..50 {
+            let held_inside = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let failing = {
+                let (pool, held_inside) = (db.pool().await, Arc::clone(&held_inside));
+                crate::test_hooks::on(crate::test_hooks::points::QUEUE_CLAIM, &name, move || {
+                    let (pool, held_inside) = (pool.clone(), Arc::clone(&held_inside));
+                    async move {
+                        let free: bool = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock($1)")
+                            .bind(key)
+                            .fetch_one(&pool)
+                            .await
+                            .unwrap();
+                        held_inside.store(!free, std::sync::atomic::Ordering::SeqCst);
+                        Err(backend("40001", BackendErrorKind::Conflict))
+                    }
+                })
+            };
+            let claimed = executor
+                .sysdb()
+                .start_queued_workflows(
+                    &registered,
+                    executor.executor_id(),
+                    executor.app_version(),
+                    "claim-xid",
+                    None,
+                    0,
+                    0,
+                )
+                .await;
+            assert!(claimed.is_err(), "attempt {attempt} should have failed");
+            assert_eq!(failing.fired(), 1);
+            assert!(
+                held_inside.load(std::sync::atomic::Ordering::SeqCst),
+                "the claim should hold its lock while it works"
+            );
+            assert!(
+                lock_is_free(&mut observer, TRY_CLAIM_LOCK, &[key]).await,
+                "attempt {attempt}: the failed claim still held its lock"
+            );
+        }
+        dbos.shutdown().await;
+    }
+
+    /// **A batch of the partitioned sweep that fails has let go of its partition locks** by the time
+    /// it reports the failure, for the reason a failed claim has: a lock still held makes a peer
+    /// pass the partition by.
+    #[tokio::test]
+    async fn a_failed_sweep_batch_has_released_its_partition_locks_when_it_returns() {
+        let name = format!("sweep-rollback-{}", uuid::Uuid::new_v4());
+        let queue = crate::sysdb::types::NewQueue {
+            partition_concurrency: Some(1),
+            ..crate::sysdb::types::NewQueue::new(&name)
+        };
+        let (dbos, executor, db, registered) = partitioned_backlog(queue, 1).await;
+        if matches!(db.backend(), dbos_test_support::Backend::Cockroach) {
+            eprintln!("skipped on CockroachDB: it takes no claim locks");
+            dbos.shutdown().await;
+            return;
+        }
+        let queue_id = crate::sysdb::lock_keys::partition_claim_queue_id("dbos", &name);
+        let partition_id = crate::sysdb::lock_keys::partition_claim_lock_id("p-0");
+
+        let mut observer = db.pool().await.acquire().await.unwrap();
+        for attempt in 0..50 {
+            let failing = crate::test_hooks::fail_once(
+                crate::test_hooks::points::PARTITION_CLAIM,
+                &name,
+                backend("40001", BackendErrorKind::Conflict),
+            );
+            let swept = executor
+                .sysdb()
+                .start_queued_partitioned_workflows(
+                    &registered,
+                    executor.executor_id(),
+                    executor.app_version(),
+                    "sweep-xid",
+                    None,
+                )
+                .await;
+            assert!(swept.is_err(), "attempt {attempt} should have failed");
+            assert_eq!(failing.fired(), 1);
+            assert!(
+                lock_is_free(
+                    &mut observer,
+                    TRY_PARTITION_LOCK,
+                    &[i64::from(queue_id), i64::from(partition_id)],
+                )
+                .await,
+                "attempt {attempt}: the failed batch still held its partition lock"
+            );
+        }
+        dbos.shutdown().await;
+    }
+
     /// **A partition at its own limit does not end the walk.** Only a limit counted across the
     /// whole queue says anything about the next key, so a walk that meets a full partition skips
     /// it and goes on to claim from every other one.
