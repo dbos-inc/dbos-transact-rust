@@ -1275,6 +1275,36 @@ mod tests {
         query.fetch_one(observer).await.unwrap()
     }
 
+    /// Fails `point` under `scope` as a lost race, once, after noting whether `keys` were held at
+    /// that moment: the positive control that tells a test its keys name the lock the claim takes.
+    fn fail_noting_lock(
+        point: &'static str,
+        scope: &str,
+        pool: sqlx::PgPool,
+        try_take: &'static str,
+        keys: Vec<i64>,
+    ) -> (crate::test_hooks::Guard, Arc<std::sync::atomic::AtomicBool>) {
+        let held = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let failed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let guard = crate::test_hooks::on(point, scope, {
+            let held = Arc::clone(&held);
+            move || {
+                let (pool, keys) = (pool.clone(), keys.clone());
+                let (held, failed) = (Arc::clone(&held), Arc::clone(&failed));
+                async move {
+                    if failed.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                        return Ok(());
+                    }
+                    let mut conn = pool.acquire().await.unwrap();
+                    let free = lock_is_free(&mut conn, try_take, &keys).await;
+                    held.store(!free, std::sync::atomic::Ordering::SeqCst);
+                    Err(backend("40001", BackendErrorKind::Conflict))
+                }
+            }
+        });
+        (guard, held)
+    }
+
     /// **A claim that fails has let go of its lock by the time it reports the failure.** Dropping
     /// the transaction only queues the `ROLLBACK` to be sent in the background, so until it
     /// arrives a peer, or the next claim of the same poll, finds the lock held.
@@ -1298,24 +1328,16 @@ mod tests {
         }
         let key = crate::sysdb::lock_keys::queue_claim_lock_key("dbos", &name, None);
 
-        let mut observer = db.pool().await.acquire().await.unwrap();
+        let pool = db.pool().await;
+        let mut observer = pool.acquire().await.unwrap();
         for attempt in 0..50 {
-            let held_inside = Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let failing = {
-                let (pool, held_inside) = (db.pool().await, Arc::clone(&held_inside));
-                crate::test_hooks::on(crate::test_hooks::points::QUEUE_CLAIM, &name, move || {
-                    let (pool, held_inside) = (pool.clone(), Arc::clone(&held_inside));
-                    async move {
-                        let free: bool = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock($1)")
-                            .bind(key)
-                            .fetch_one(&pool)
-                            .await
-                            .unwrap();
-                        held_inside.store(!free, std::sync::atomic::Ordering::SeqCst);
-                        Err(backend("40001", BackendErrorKind::Conflict))
-                    }
-                })
-            };
+            let (failing, held_inside) = fail_noting_lock(
+                crate::test_hooks::points::QUEUE_CLAIM,
+                &name,
+                pool.clone(),
+                TRY_CLAIM_LOCK,
+                vec![key],
+            );
             let claimed = executor
                 .sysdb()
                 .start_queued_workflows(
@@ -1361,12 +1383,15 @@ mod tests {
         let queue_id = crate::sysdb::lock_keys::partition_claim_queue_id("dbos", &name);
         let partition_id = crate::sysdb::lock_keys::partition_claim_lock_id("p-0");
 
-        let mut observer = db.pool().await.acquire().await.unwrap();
+        let pool = db.pool().await;
+        let mut observer = pool.acquire().await.unwrap();
         for attempt in 0..50 {
-            let failing = crate::test_hooks::fail_once(
+            let (failing, held_inside) = fail_noting_lock(
                 crate::test_hooks::points::PARTITION_CLAIM,
                 &name,
-                backend("40001", BackendErrorKind::Conflict),
+                pool.clone(),
+                TRY_PARTITION_LOCK,
+                vec![i64::from(queue_id), i64::from(partition_id)],
             );
             let swept = executor
                 .sysdb()
@@ -1380,6 +1405,10 @@ mod tests {
                 .await;
             assert!(swept.is_err(), "attempt {attempt} should have failed");
             assert_eq!(failing.fired(), 1);
+            assert!(
+                held_inside.load(std::sync::atomic::Ordering::SeqCst),
+                "the batch should hold its partition lock while it works"
+            );
             assert!(
                 lock_is_free(
                     &mut observer,
