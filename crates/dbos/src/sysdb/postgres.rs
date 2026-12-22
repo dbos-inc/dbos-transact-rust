@@ -8117,239 +8117,260 @@ impl SystemDatabase for PostgresSystemDatabase {
         let claim = async move {
             let mut tx = pool.begin_with(begin).await?;
 
-            if let Some((key, stop)) = claim_lock {
-                let acquired: bool = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock($1)")
-                    .bind(key)
+            // What the claim does inside the transaction, which is committed or rolled back below.
+            let outcome: Result<Dequeued, Error> = async {
+                if let Some((key, stop)) = claim_lock {
+                    let acquired: bool = sqlx::query_scalar("SELECT pg_try_advisory_xact_lock($1)")
+                        .bind(key)
+                        .fetch_one(&mut *tx)
+                        .await?;
+                    if !acquired {
+                        // A peer is claiming from this budget right now, so it still has work; the
+                        // next poll tries again, with no backoff, since the peer commits in moments.
+                        tracing::debug!(queue = %queue.name, ?stop, "a peer holds the claim lock");
+                        return Ok(Dequeued::Stopped(stop));
+                    }
+                }
+
+                let mut max_tasks = worker_max_tasks;
+
+                // Then the rate limits, read as slots left in a rolling window rather than as a yes
+                // or no: bounding the claim by what is left means a backlogged queue locks only the
+                // rows it can actually start, which matters because the lock below may be `NOWAIT`.
+                //
+                // Twice over when a partition is named: the queue-wide window counts the whole queue,
+                // the per-partition one only this key, and the tighter of the two governs.
+                if let Some(limit) = queue.rate_limit {
+                    let recent_starts: i64 = sqlx::query_scalar(AssertSqlSafe(format!(
+                        "SELECT count(*) FROM {workflow_table} \
+                         WHERE queue_name = $2 AND rate_limited = TRUE \
+                           AND status NOT IN ('ENQUEUED', 'DELAYED') \
+                           AND started_at_epoch_ms > {NOW_MS_SQL} - $3 \
+                           AND {owner_predicate}"
+                    )))
+                    .bind(application_name)
+                    .bind(&queue.name)
+                    .bind(rate_limit_period_ms)
                     .fetch_one(&mut *tx)
                     .await?;
-                if !acquired {
-                    tx.commit().await?;
-                    // A peer is claiming from this budget right now, so it still has work; the
-                    // next poll tries again, with no backoff, since the peer commits in moments.
-                    tracing::debug!(queue = %queue.name, ?stop, "a peer holds the claim lock");
-                    return Ok(Dequeued::Stopped(stop));
+                    max_tasks = narrow(max_tasks, (i64::from(limit.limit) - recent_starts).max(0));
+                    if max_tasks == Some(0) {
+                        return Ok(Dequeued::Stopped(DequeueStop::RateLimit));
+                    }
                 }
-            }
-
-            let mut max_tasks = worker_max_tasks;
-
-            // Then the rate limits, read as slots left in a rolling window rather than as a yes
-            // or no: bounding the claim by what is left means a backlogged queue locks only the
-            // rows it can actually start, which matters because the lock below may be `NOWAIT`.
-            //
-            // Twice over when a partition is named: the queue-wide window counts the whole queue,
-            // the per-partition one only this key, and the tighter of the two governs.
-            if let Some(limit) = queue.rate_limit {
-                let recent_starts: i64 = sqlx::query_scalar(AssertSqlSafe(format!(
-                    "SELECT count(*) FROM {workflow_table} \
-                     WHERE queue_name = $2 AND rate_limited = TRUE \
-                       AND status NOT IN ('ENQUEUED', 'DELAYED') \
-                       AND started_at_epoch_ms > {NOW_MS_SQL} - $3 \
-                       AND {owner_predicate}"
-                )))
-                .bind(application_name)
-                .bind(&queue.name)
-                .bind(rate_limit_period_ms)
-                .fetch_one(&mut *tx)
-                .await?;
-                max_tasks = narrow(max_tasks, (i64::from(limit.limit) - recent_starts).max(0));
-                if max_tasks == Some(0) {
-                    tx.commit().await?;
-                    return Ok(Dequeued::Stopped(DequeueStop::RateLimit));
-                }
-            }
-            if let (Some(limit), Some(key)) = (queue.partition_rate_limit, partition_key) {
-                let partition_starts: i64 = sqlx::query_scalar(AssertSqlSafe(format!(
-                    "SELECT count(*) FROM {workflow_table} \
-                     WHERE queue_name = $3 AND rate_limited = TRUE \
-                       AND status NOT IN ('ENQUEUED', 'DELAYED') \
-                       AND started_at_epoch_ms > {NOW_MS_SQL} - $4 \
-                       AND queue_partition_key = $2 \
-                       AND {owner_predicate}"
-                )))
-                .bind(application_name)
-                .bind(key)
-                .bind(&queue.name)
-                .bind(partition_rate_limit_period_ms)
-                .fetch_one(&mut *tx)
-                .await?;
-                max_tasks = narrow(
-                    max_tasks,
-                    (i64::from(limit.limit) - partition_starts).max(0),
-                );
-                if max_tasks == Some(0) {
-                    tx.commit().await?;
-                    return Ok(Dequeued::Stopped(DequeueStop::PartitionRateLimit));
-                }
-            }
-
-            // Then the concurrency limits, each a count minus what is already pending at that
-            // limit's scope. Last because each is a query, and a call the cheaper limits have
-            // already closed never reaches them.
-            if let Some(concurrency) = queue.concurrency {
-                // Unscoped whichever partition is being swept: a queue-wide limit governs the
-                // queue, and counting only this key would let every other key spend it again.
-                let running: i64 = sqlx::query_scalar(AssertSqlSafe(format!(
-                    "SELECT count(*) FROM {workflow_table} WHERE {}",
-                    queue_pending_predicate()
-                )))
-                .bind(application_name)
-                .bind(&queue.name)
-                .fetch_one(&mut *tx)
-                .await?;
-                // Reported rather than corrected: the excess is already running, and the limit
-                // can only govern what has yet to start. Not for a paused queue, at 0, which is
-                // expected to have work still running.
-                if concurrency > 0 && running > i64::from(concurrency) {
-                    tracing::warn!(
-                        queue = %queue.name,
-                        running,
-                        concurrency,
-                        "pending workflows exceed the queue's global concurrency limit"
+                if let (Some(limit), Some(key)) = (queue.partition_rate_limit, partition_key) {
+                    let partition_starts: i64 = sqlx::query_scalar(AssertSqlSafe(format!(
+                        "SELECT count(*) FROM {workflow_table} \
+                         WHERE queue_name = $3 AND rate_limited = TRUE \
+                           AND status NOT IN ('ENQUEUED', 'DELAYED') \
+                           AND started_at_epoch_ms > {NOW_MS_SQL} - $4 \
+                           AND queue_partition_key = $2 \
+                           AND {owner_predicate}"
+                    )))
+                    .bind(application_name)
+                    .bind(key)
+                    .bind(&queue.name)
+                    .bind(partition_rate_limit_period_ms)
+                    .fetch_one(&mut *tx)
+                    .await?;
+                    max_tasks = narrow(
+                        max_tasks,
+                        (i64::from(limit.limit) - partition_starts).max(0),
                     );
+                    if max_tasks == Some(0) {
+                        return Ok(Dequeued::Stopped(DequeueStop::PartitionRateLimit));
+                    }
                 }
-                max_tasks = narrow(max_tasks, (i64::from(concurrency) - running).max(0));
-                if max_tasks == Some(0) {
-                    tx.commit().await?;
-                    return Ok(Dequeued::Stopped(DequeueStop::Concurrency));
+
+                // Then the concurrency limits, each a count minus what is already pending at that
+                // limit's scope. Last because each is a query, and a call the cheaper limits have
+                // already closed never reaches them.
+                if let Some(concurrency) = queue.concurrency {
+                    // Unscoped whichever partition is being swept: a queue-wide limit governs the
+                    // queue, and counting only this key would let every other key spend it again.
+                    let running: i64 = sqlx::query_scalar(AssertSqlSafe(format!(
+                        "SELECT count(*) FROM {workflow_table} WHERE {}",
+                        queue_pending_predicate()
+                    )))
+                    .bind(application_name)
+                    .bind(&queue.name)
+                    .fetch_one(&mut *tx)
+                    .await?;
+                    // Reported rather than corrected: the excess is already running, and the limit
+                    // can only govern what has yet to start. Not for a paused queue, at 0, which is
+                    // expected to have work still running.
+                    if concurrency > 0 && running > i64::from(concurrency) {
+                        tracing::warn!(
+                            queue = %queue.name,
+                            running,
+                            concurrency,
+                            "pending workflows exceed the queue's global concurrency limit"
+                        );
+                    }
+                    max_tasks = narrow(max_tasks, (i64::from(concurrency) - running).max(0));
+                    if max_tasks == Some(0) {
+                        return Ok(Dequeued::Stopped(DequeueStop::Concurrency));
+                    }
                 }
-            }
-            if let (Some(concurrency), Some(key)) = (queue.partition_concurrency, partition_key) {
-                // Its own query rather than one grouped with the queue-wide count: this predicate
-                // rides `idx_workflow_status_partition_dequeue_v3`, which a queue-wide scan loses.
-                let running: i64 = sqlx::query_scalar(AssertSqlSafe(format!(
-                    "SELECT count(*) FROM {workflow_table} \
-                     WHERE queue_name = $3 AND status = 'PENDING' \
-                       AND queue_partition_key = $2 AND {owner_predicate}"
+                if let (Some(concurrency), Some(key)) = (queue.partition_concurrency, partition_key)
+                {
+                    // Its own query rather than one grouped with the queue-wide count: this predicate
+                    // rides `idx_workflow_status_partition_dequeue_v3`, which a queue-wide scan loses.
+                    let running: i64 = sqlx::query_scalar(AssertSqlSafe(format!(
+                        "SELECT count(*) FROM {workflow_table} \
+                         WHERE queue_name = $3 AND status = 'PENDING' \
+                           AND queue_partition_key = $2 AND {owner_predicate}"
+                    )))
+                    .bind(application_name)
+                    .bind(key)
+                    .bind(&queue.name)
+                    .fetch_one(&mut *tx)
+                    .await?;
+                    if running > i64::from(concurrency) {
+                        tracing::warn!(
+                            queue = %queue.name,
+                            partition = %key,
+                            running,
+                            concurrency,
+                            "pending workflows exceed the partition's concurrency limit"
+                        );
+                    }
+                    max_tasks = narrow(max_tasks, (i64::from(concurrency) - running).max(0));
+                    if max_tasks == Some(0) {
+                        return Ok(Dequeued::Stopped(DequeueStop::PartitionConcurrency));
+                    }
+                }
+
+                let is_latest = self
+                    .is_latest_application_version(&mut tx, application_version)
+                    .await?;
+                let version_predicate = version_predicate(is_latest, 3);
+
+                // **`SKIP LOCKED` under-delivers on CockroachDB.** It resolves write intents
+                // asynchronously after a commit, and `SKIP LOCKED` skips a row whose intent is still
+                // unresolved rather than waiting, so a workflow enqueued moments ago is passed over
+                // and the dequeue comes back short. A plain `FOR UPDATE` there measures clean, here
+                // and in the partitioned sweep's lock step; it is not applied, because concurrent
+                // dequeues on one queue would then serialise, and the lock mode is the same on both
+                // backends. No barrier outside this statement helps — a row is readable while still
+                // being skippable. Whether CockroachDB should take `FOR UPDATE` instead is an open
+                // question shared with the other SDKs on the same database; until it is settled, the
+                // integration tests that assert a complete dequeue are skipped on CockroachDB.
+                //
+                // `SKIP LOCKED` steps over rows a peer is already claiming, which is what makes an
+                // unlimited queue scale across executors. `NOWAIT` instead whenever a shared budget
+                // is in play — a rate limit as much as a concurrency limit, since both are totals:
+                // stepping over locked rows would leave this call counting a population it cannot
+                // see, and let a peer spend the same budget against its own pre-claim snapshot.
+                let lock = if has_shared_budget {
+                    "FOR UPDATE NOWAIT"
+                } else {
+                    "FOR UPDATE SKIP LOCKED"
+                };
+                let limit = match max_tasks {
+                    Some(n) => format!(" LIMIT {n}"),
+                    None => String::new(),
+                };
+                let candidates: Vec<String> = sqlx::query_scalar(AssertSqlSafe(format!(
+                    "SELECT workflow_uuid FROM {workflow_table} \
+                     WHERE queue_name = $4 AND status = 'ENQUEUED' \
+                       AND {version_predicate} AND {owner_predicate} AND {partition_predicate} \
+                     ORDER BY priority ASC, created_at ASC{limit} {lock}"
                 )))
                 .bind(application_name)
-                .bind(key)
-                .bind(&queue.name)
-                .fetch_one(&mut *tx)
-                .await?;
-                if running > i64::from(concurrency) {
-                    tracing::warn!(
-                        queue = %queue.name,
-                        partition = %key,
-                        running,
-                        concurrency,
-                        "pending workflows exceed the partition's concurrency limit"
-                    );
-                }
-                max_tasks = narrow(max_tasks, (i64::from(concurrency) - running).max(0));
-                if max_tasks == Some(0) {
-                    tx.commit().await?;
-                    return Ok(Dequeued::Stopped(DequeueStop::PartitionConcurrency));
-                }
-            }
-
-            let is_latest = self
-                .is_latest_application_version(&mut tx, application_version)
-                .await?;
-            let version_predicate = version_predicate(is_latest, 3);
-
-            // **`SKIP LOCKED` under-delivers on CockroachDB.** It resolves write intents
-            // asynchronously after a commit, and `SKIP LOCKED` skips a row whose intent is still
-            // unresolved rather than waiting, so a workflow enqueued moments ago is passed over
-            // and the dequeue comes back short. A plain `FOR UPDATE` there measures clean, here
-            // and in the partitioned sweep's lock step; it is not applied, because concurrent
-            // dequeues on one queue would then serialise, and the lock mode is the same on both
-            // backends. No barrier outside this statement helps — a row is readable while still
-            // being skippable. Whether CockroachDB should take `FOR UPDATE` instead is an open
-            // question shared with the other SDKs on the same database; until it is settled, the
-            // integration tests that assert a complete dequeue are skipped on CockroachDB.
-            //
-            // `SKIP LOCKED` steps over rows a peer is already claiming, which is what makes an
-            // unlimited queue scale across executors. `NOWAIT` instead whenever a shared budget
-            // is in play — a rate limit as much as a concurrency limit, since both are totals:
-            // stepping over locked rows would leave this call counting a population it cannot
-            // see, and let a peer spend the same budget against its own pre-claim snapshot.
-            let lock = if has_shared_budget {
-                "FOR UPDATE NOWAIT"
-            } else {
-                "FOR UPDATE SKIP LOCKED"
-            };
-            let limit = match max_tasks {
-                Some(n) => format!(" LIMIT {n}"),
-                None => String::new(),
-            };
-            let candidates: Vec<String> = sqlx::query_scalar(AssertSqlSafe(format!(
-                "SELECT workflow_uuid FROM {workflow_table} \
-                 WHERE queue_name = $4 AND status = 'ENQUEUED' \
-                   AND {version_predicate} AND {owner_predicate} AND {partition_predicate} \
-                 ORDER BY priority ASC, created_at ASC{limit} {lock}"
-            )))
-            .bind(application_name)
-            .bind(partition_key)
-            .bind(application_version)
-            .bind(&queue.name)
-            .fetch_all(&mut *tx)
-            .await?;
-            test_hook!(crate::test_hooks::points::QUEUE_CLAIM, &queue.name)?;
-
-            // One statement for the batch rather than one per workflow: every limit above has
-            // already bounded `max_tasks`, so nothing is left to stop this part-way through.
-            //
-            // **`recovery_attempts` is counted here, and only here.** This is the transition that
-            // starts a workflow, and since recovery re-enqueues rather than re-invoking, it is the
-            // transition every recovered workflow makes too — so a budget counted anywhere else is
-            // a budget never spent. The dispatch that follows reads the count this writes, and
-            // parks the row once it is past the limit.
-            //
-            // Guarded on `ENQUEUED` and on ownership together: a peer that won the race has
-            // already moved the row, so a loser matches nothing, charges the workflow nothing, and
-            // does not run it a second time.
-            // `COALESCE` claims an unclaimed row, which is what drains work a nameless client
-            // enqueued; a nameless dequeuer leaves ownership untouched. `RETURNING` then reports
-            // exactly the rows this statement flipped, so one a peer won is simply absent.
-            let started: Vec<String> = if candidates.is_empty() {
-                Vec::new()
-            } else {
-                // Saturating, so a stored timeout near the maximum cannot fail the whole batch;
-                // see `now_ms_plus_sql`.
-                let deadline_from_timeout = now_ms_plus_sql("workflow_timeout_ms");
-                let flipped: HashSet<String> = sqlx::query_scalar(AssertSqlSafe(format!(
-                    "UPDATE {workflow_table} \
-                     SET status = 'PENDING', executor_id = $2, application_version = $3, \
-                         owner_xid = $6, \
-                         started_at_epoch_ms = {NOW_MS_SQL}, rate_limited = $4, \
-                         updated_at = {NOW_MS_SQL}, \
-                         application_name = COALESCE(application_name, $1), \
-                         recovery_attempts = recovery_attempts + 1, \
-                         workflow_deadline_epoch_ms = CASE \
-                             WHEN workflow_timeout_ms IS NOT NULL \
-                              AND workflow_deadline_epoch_ms IS NULL \
-                             THEN {deadline_from_timeout} \
-                             ELSE workflow_deadline_epoch_ms \
-                         END \
-                     WHERE workflow_uuid = ANY($5::text[]) AND status = 'ENQUEUED' \
-                       AND {owner_predicate} \
-                     RETURNING workflow_uuid"
-                )))
-                .bind(application_name)
-                .bind(executor_id)
+                .bind(partition_key)
                 .bind(application_version)
-                .bind(rate_limited)
-                .bind(candidates.as_slice())
-                .bind(owner_xid)
+                .bind(&queue.name)
                 .fetch_all(&mut *tx)
-                .await?
-                .into_iter()
-                .collect();
-                // Reported in dequeue order, which `RETURNING` does not promise: the caller
-                // dispatches in the order it is handed, and priority is the point of the sort.
-                candidates
-                    .into_iter()
-                    .filter(|id| flipped.contains(id))
-                    .collect()
-            };
+                .await?;
+                test_hook!(crate::test_hooks::points::QUEUE_CLAIM, &queue.name)?;
 
-            tx.commit().await?;
-            test_hook!(crate::test_hooks::points::QUEUE_CLAIM_COMMIT, &queue.name)?;
-            if !started.is_empty() {
-                tracing::debug!(queue = %queue.name, started = started.len(), "dequeued");
+                // One statement for the batch rather than one per workflow: every limit above has
+                // already bounded `max_tasks`, so nothing is left to stop this part-way through.
+                //
+                // **`recovery_attempts` is counted here, and only here.** This is the transition that
+                // starts a workflow, and since recovery re-enqueues rather than re-invoking, it is the
+                // transition every recovered workflow makes too — so a budget counted anywhere else is
+                // a budget never spent. The dispatch that follows reads the count this writes, and
+                // parks the row once it is past the limit.
+                //
+                // Guarded on `ENQUEUED` and on ownership together: a peer that won the race has
+                // already moved the row, so a loser matches nothing, charges the workflow nothing, and
+                // does not run it a second time.
+                // `COALESCE` claims an unclaimed row, which is what drains work a nameless client
+                // enqueued; a nameless dequeuer leaves ownership untouched. `RETURNING` then reports
+                // exactly the rows this statement flipped, so one a peer won is simply absent.
+                let started: Vec<String> = if candidates.is_empty() {
+                    Vec::new()
+                } else {
+                    // Saturating, so a stored timeout near the maximum cannot fail the whole batch;
+                    // see `now_ms_plus_sql`.
+                    let deadline_from_timeout = now_ms_plus_sql("workflow_timeout_ms");
+                    let flipped: HashSet<String> = sqlx::query_scalar(AssertSqlSafe(format!(
+                        "UPDATE {workflow_table} \
+                         SET status = 'PENDING', executor_id = $2, application_version = $3, \
+                             owner_xid = $6, \
+                             started_at_epoch_ms = {NOW_MS_SQL}, rate_limited = $4, \
+                             updated_at = {NOW_MS_SQL}, \
+                             application_name = COALESCE(application_name, $1), \
+                             recovery_attempts = recovery_attempts + 1, \
+                             workflow_deadline_epoch_ms = CASE \
+                                 WHEN workflow_timeout_ms IS NOT NULL \
+                                  AND workflow_deadline_epoch_ms IS NULL \
+                                 THEN {deadline_from_timeout} \
+                                 ELSE workflow_deadline_epoch_ms \
+                             END \
+                         WHERE workflow_uuid = ANY($5::text[]) AND status = 'ENQUEUED' \
+                           AND {owner_predicate} \
+                         RETURNING workflow_uuid"
+                    )))
+                    .bind(application_name)
+                    .bind(executor_id)
+                    .bind(application_version)
+                    .bind(rate_limited)
+                    .bind(candidates.as_slice())
+                    .bind(owner_xid)
+                    .fetch_all(&mut *tx)
+                    .await?
+                    .into_iter()
+                    .collect();
+                    // Reported in dequeue order, which `RETURNING` does not promise: the caller
+                    // dispatches in the order it is handed, and priority is the point of the sort.
+                    candidates
+                        .into_iter()
+                        .filter(|id| flipped.contains(id))
+                        .collect()
+                };
+
+                Ok(Dequeued::Started(started))
             }
-            Ok(Dequeued::Started(started))
+            .await;
+
+            let outcome = match outcome {
+                Ok(outcome) => outcome,
+                Err(error) => {
+                    // Awaited, not left to the transaction's drop, which only queues the
+                    // `ROLLBACK` to be sent in the background. Until it arrives the claim lock is
+                    // still held, and the next claim in this poll's partition walk would take that
+                    // for a peer's and end the walk.
+                    if let Err(rollback) = tx.rollback().await {
+                        tracing::debug!(
+                            queue = %queue.name,
+                            error = %rollback,
+                            "could not roll back a failed claim"
+                        );
+                    }
+                    return Err(error);
+                }
+            };
+            tx.commit().await?;
+            if let Dequeued::Started(started) = &outcome {
+                test_hook!(crate::test_hooks::points::QUEUE_CLAIM_COMMIT, &queue.name)?;
+                if !started.is_empty() {
+                    tracing::debug!(queue = %queue.name, started = started.len(), "dequeued");
+                }
+            }
+            Ok(outcome)
         };
         match claim.await {
             Err(error) => self
@@ -8625,166 +8646,192 @@ impl SystemDatabase for PostgresSystemDatabase {
             let (version_predicate, lock_ids) = (version_predicate.as_str(), lock_ids.as_slice());
             let claim = async move {
                 let mut tx = pool.begin_with(begin_batch).await?;
-                test_hook!(crate::test_hooks::points::PARTITION_LOCKS, &queue.name)?;
 
-                // The partitions of this batch no peer is claiming from. One a peer holds is
-                // left to it, or to the next poll.
-                let held: Vec<String> = match partition_locks {
-                    Some(queue_id) => {
-                        sqlx::query_scalar(
-                            "SELECT coalesce(array_agg(p.pk), '{}') \
-                                 FROM unnest($1::text[], $2::int4[]) AS p(pk, lock_id) \
-                                 WHERE pg_try_advisory_xact_lock($3, p.lock_id)",
-                        )
-                        .bind(batch)
-                        .bind(lock_ids)
-                        .bind(queue_id)
-                        .fetch_one(&mut *tx)
-                        .await?
+                // What the batch does inside the transaction, which is committed or rolled back
+                // below.
+                let outcome: Result<Option<Vec<String>>, Error> = async {
+                    test_hook!(crate::test_hooks::points::PARTITION_LOCKS, &queue.name)?;
+
+                    // The partitions of this batch no peer is claiming from. One a peer holds is
+                    // left to it, or to the next poll.
+                    let held: Vec<String> = match partition_locks {
+                        Some(queue_id) => {
+                            sqlx::query_scalar(
+                                "SELECT coalesce(array_agg(p.pk), '{}') \
+                                     FROM unnest($1::text[], $2::int4[]) AS p(pk, lock_id) \
+                                     WHERE pg_try_advisory_xact_lock($3, p.lock_id)",
+                            )
+                            .bind(batch)
+                            .bind(lock_ids)
+                            .bind(queue_id)
+                            .fetch_one(&mut *tx)
+                            .await?
+                        }
+                        None => batch.to_vec(),
+                    };
+                    if held.len() < batch.len() {
+                        tracing::debug!(
+                            queue = %queue.name,
+                            skipped = batch.len() - held.len(),
+                            "peers hold some partitions' claim locks; passing them by"
+                        );
                     }
-                    None => batch.to_vec(),
+                    if held.is_empty() {
+                        return Ok(None);
+                    }
+
+                    // **The heads are picked again under the locks**, which is what the locks are
+                    // for: this sees what the locks' previous holders committed, and any head that
+                    // has arrived since the walk. $1 queue, $2 application, $3 version, $4 the
+                    // partitions held.
+                    let candidates: Vec<(String, String)> = sqlx::query_as(AssertSqlSafe(format!(
+                        "SELECT head.workflow_uuid, batch.pk \
+                                 FROM unnest($4::text[]) AS batch(pk) {} \
+                                 WHERE NOT EXISTS ( \
+                                   SELECT 1 FROM {workflow_table} \
+                                    WHERE queue_name = $1 AND status = 'PENDING' \
+                                      AND queue_partition_key IS NOT NULL \
+                                      AND queue_partition_key = batch.pk \
+                                 ) \
+                                 ORDER BY batch.pk ASC",
+                        head_of("batch.pk", version_predicate)
+                    )))
+                    .bind(&queue.name)
+                    .bind(application_name)
+                    .bind(application_version)
+                    .bind(&held)
+                    .fetch_all(&mut *tx)
+                    .await?;
+                    if candidates.is_empty() {
+                        return Ok(None);
+                    }
+                    test_hook!(crate::test_hooks::points::PARTITION_CLAIM, &queue.name)?;
+
+                    // Re-checks queue, partition and version alongside status, so a row that
+                    // `resume_workflows` moved to another queue or partition since its head was
+                    // picked is dropped rather than hijacked. $1 ids, $2 queue, $3 version, $4
+                    // application, and the partition keys the heads were picked under at `{keys}`.
+                    //
+                    // **The key is checked against the one the head was picked under, not just for
+                    // being present.** A resume can change the key of an `ENQUEUED` row, and takes
+                    // no partition lock to do it, so one that landed between the pick and this
+                    // claim would pass a bare `IS NOT NULL`: the row would start in a partition
+                    // whose running check never saw it, beside that partition's own `PENDING` row.
+                    let claim_predicate = |keys: u8| {
+                        format!(
+                            "(workflow_uuid, queue_partition_key) IN \
+                                   (SELECT * FROM unnest($1::text[], ${keys}::text[])) \
+                                   AND status = 'ENQUEUED' AND queue_name = $2 \
+                                   AND {version_predicate} \
+                                   AND {application_scope}",
+                            application_scope = application_scope_sql(4),
+                        )
+                    };
+                    let (candidate_ids, candidate_keys): (Vec<&str>, Vec<&str>) = candidates
+                        .iter()
+                        .map(|(id, key)| (id.as_str(), key.as_str()))
+                        .unzip();
+
+                    // This `SKIP LOCKED` under-delivers on CockroachDB for the reason given in
+                    // `start_queued_workflows`: a head enqueued moments ago is skipped and its
+                    // partition idles until the next sweep.
+                    //
+                    // Locks the fixed candidate set rather than re-selecting with a `LIMIT`, whose
+                    // `SKIP LOCKED` could slide past a locked head and admit a partition's second
+                    // row ahead of its first.
+                    let locked: Vec<String> = sqlx::query_scalar(AssertSqlSafe(format!(
+                        "SELECT workflow_uuid FROM {workflow_table} WHERE {} \
+                             FOR UPDATE SKIP LOCKED",
+                        claim_predicate(5)
+                    )))
+                    .bind(&candidate_ids)
+                    .bind(&queue.name)
+                    .bind(application_version)
+                    .bind(application_name)
+                    .bind(&candidate_keys)
+                    .fetch_all(&mut *tx)
+                    .await?;
+                    let locked: HashSet<&str> = locked.iter().map(String::as_str).collect();
+                    // Partition order, so submission follows the sweep rather than the lock order.
+                    let (claiming, claiming_keys): (Vec<&str>, Vec<&str>) = candidate_ids
+                        .iter()
+                        .zip(&candidate_keys)
+                        .filter(|(id, _)| locked.contains(**id))
+                        .map(|(id, key)| (*id, *key))
+                        .unzip();
+                    if claiming.is_empty() {
+                        return Ok(None);
+                    }
+
+                    // `RETURNING` reports exactly the rows this statement flipped, which is what
+                    // makes the guard the admission control rather than a check before one.
+                    //
+                    // Counts `recovery_attempts` for the reason the unpartitioned sweep gives: both
+                    // are claims.
+                    //
+                    // The deadline saturates, as in the unpartitioned claim; see
+                    // `now_ms_plus_sql`.
+                    let deadline_from_timeout = now_ms_plus_sql("workflow_timeout_ms");
+                    let flipped: Vec<String> = sqlx::query_scalar(AssertSqlSafe(format!(
+                        "UPDATE {workflow_table} \
+                             SET status = 'PENDING', executor_id = $5, application_version = $3, \
+                                 owner_xid = $6, \
+                                 started_at_epoch_ms = {NOW_MS_SQL}, rate_limited = FALSE, \
+                                 updated_at = {NOW_MS_SQL}, \
+                                 application_name = COALESCE(application_name, $4), \
+                                 recovery_attempts = recovery_attempts + 1, \
+                                 workflow_deadline_epoch_ms = CASE \
+                                     WHEN workflow_timeout_ms IS NOT NULL \
+                                      AND workflow_deadline_epoch_ms IS NULL \
+                                     THEN {deadline_from_timeout} \
+                                     ELSE workflow_deadline_epoch_ms \
+                                 END \
+                             WHERE {} RETURNING workflow_uuid",
+                        claim_predicate(7)
+                    )))
+                    .bind(&claiming)
+                    .bind(&queue.name)
+                    .bind(application_version)
+                    .bind(application_name)
+                    .bind(executor_id)
+                    .bind(owner_xid)
+                    .bind(&claiming_keys)
+                    .fetch_all(&mut *tx)
+                    .await?;
+
+                    let flipped: HashSet<&str> = flipped.iter().map(String::as_str).collect();
+                    Ok(Some(
+                        claiming
+                            .into_iter()
+                            .filter(|id| flipped.contains(id))
+                            .map(str::to_owned)
+                            .collect::<Vec<String>>(),
+                    ))
+                }
+                .await;
+
+                let claimed = match outcome {
+                    Ok(claimed) => claimed,
+                    Err(error) => {
+                        // Awaited, not left to the transaction's drop, which only queues the
+                        // `ROLLBACK` to be sent in the background: until it arrives the batch's
+                        // partition locks are still held, and a peer would pass those partitions by.
+                        if let Err(rollback) = tx.rollback().await {
+                            tracing::debug!(
+                                queue = %queue.name,
+                                error = %rollback,
+                                "could not roll back a failed partition batch"
+                            );
+                        }
+                        return Err(error);
+                    }
                 };
-                if held.len() < batch.len() {
-                    tracing::debug!(
-                        queue = %queue.name,
-                        skipped = batch.len() - held.len(),
-                        "peers hold some partitions' claim locks; passing them by"
-                    );
-                }
-                if held.is_empty() {
-                    tx.commit().await?;
-                    return Ok(Vec::new());
-                }
-
-                // **The heads are picked again under the locks**, which is what the locks are
-                // for: this sees what the locks' previous holders committed, and any head that
-                // has arrived since the walk. $1 queue, $2 application, $3 version, $4 the
-                // partitions held.
-                let candidates: Vec<(String, String)> = sqlx::query_as(AssertSqlSafe(format!(
-                    "SELECT head.workflow_uuid, batch.pk \
-                             FROM unnest($4::text[]) AS batch(pk) {} \
-                             WHERE NOT EXISTS ( \
-                               SELECT 1 FROM {workflow_table} \
-                                WHERE queue_name = $1 AND status = 'PENDING' \
-                                  AND queue_partition_key IS NOT NULL \
-                                  AND queue_partition_key = batch.pk \
-                             ) \
-                             ORDER BY batch.pk ASC",
-                    head_of("batch.pk", version_predicate)
-                )))
-                .bind(&queue.name)
-                .bind(application_name)
-                .bind(application_version)
-                .bind(&held)
-                .fetch_all(&mut *tx)
-                .await?;
-                if candidates.is_empty() {
-                    tx.commit().await?;
-                    return Ok(Vec::new());
-                }
-                test_hook!(crate::test_hooks::points::PARTITION_CLAIM, &queue.name)?;
-
-                // Re-checks queue, partition and version alongside status, so a row that
-                // `resume_workflows` moved to another queue or partition since its head was
-                // picked is dropped rather than hijacked. $1 ids, $2 queue, $3 version, $4
-                // application, and the partition keys the heads were picked under at `{keys}`.
-                //
-                // **The key is checked against the one the head was picked under, not just for
-                // being present.** A resume can change the key of an `ENQUEUED` row, and takes
-                // no partition lock to do it, so one that landed between the pick and this
-                // claim would pass a bare `IS NOT NULL`: the row would start in a partition
-                // whose running check never saw it, beside that partition's own `PENDING` row.
-                let claim_predicate = |keys: u8| {
-                    format!(
-                        "(workflow_uuid, queue_partition_key) IN \
-                               (SELECT * FROM unnest($1::text[], ${keys}::text[])) \
-                               AND status = 'ENQUEUED' AND queue_name = $2 \
-                               AND {version_predicate} \
-                               AND {application_scope}",
-                        application_scope = application_scope_sql(4),
-                    )
-                };
-                let (candidate_ids, candidate_keys): (Vec<&str>, Vec<&str>) = candidates
-                    .iter()
-                    .map(|(id, key)| (id.as_str(), key.as_str()))
-                    .unzip();
-
-                // This `SKIP LOCKED` under-delivers on CockroachDB for the reason given in
-                // `start_queued_workflows`: a head enqueued moments ago is skipped and its
-                // partition idles until the next sweep.
-                //
-                // Locks the fixed candidate set rather than re-selecting with a `LIMIT`, whose
-                // `SKIP LOCKED` could slide past a locked head and admit a partition's second
-                // row ahead of its first.
-                let locked: Vec<String> = sqlx::query_scalar(AssertSqlSafe(format!(
-                    "SELECT workflow_uuid FROM {workflow_table} WHERE {} \
-                         FOR UPDATE SKIP LOCKED",
-                    claim_predicate(5)
-                )))
-                .bind(&candidate_ids)
-                .bind(&queue.name)
-                .bind(application_version)
-                .bind(application_name)
-                .bind(&candidate_keys)
-                .fetch_all(&mut *tx)
-                .await?;
-                let locked: HashSet<&str> = locked.iter().map(String::as_str).collect();
-                // Partition order, so submission follows the sweep rather than the lock order.
-                let (claiming, claiming_keys): (Vec<&str>, Vec<&str>) = candidate_ids
-                    .iter()
-                    .zip(&candidate_keys)
-                    .filter(|(id, _)| locked.contains(**id))
-                    .map(|(id, key)| (*id, *key))
-                    .unzip();
-                if claiming.is_empty() {
-                    tx.commit().await?;
-                    return Ok(Vec::new());
-                }
-
-                // `RETURNING` reports exactly the rows this statement flipped, which is what
-                // makes the guard the admission control rather than a check before one.
-                //
-                // Counts `recovery_attempts` for the reason the unpartitioned sweep gives: both
-                // are claims.
-                //
-                // The deadline saturates, as in the unpartitioned claim; see
-                // `now_ms_plus_sql`.
-                let deadline_from_timeout = now_ms_plus_sql("workflow_timeout_ms");
-                let flipped: Vec<String> = sqlx::query_scalar(AssertSqlSafe(format!(
-                    "UPDATE {workflow_table} \
-                         SET status = 'PENDING', executor_id = $5, application_version = $3, \
-                             owner_xid = $6, \
-                             started_at_epoch_ms = {NOW_MS_SQL}, rate_limited = FALSE, \
-                             updated_at = {NOW_MS_SQL}, \
-                             application_name = COALESCE(application_name, $4), \
-                             recovery_attempts = recovery_attempts + 1, \
-                             workflow_deadline_epoch_ms = CASE \
-                                 WHEN workflow_timeout_ms IS NOT NULL \
-                                  AND workflow_deadline_epoch_ms IS NULL \
-                                 THEN {deadline_from_timeout} \
-                                 ELSE workflow_deadline_epoch_ms \
-                             END \
-                         WHERE {} RETURNING workflow_uuid",
-                    claim_predicate(7)
-                )))
-                .bind(&claiming)
-                .bind(&queue.name)
-                .bind(application_version)
-                .bind(application_name)
-                .bind(executor_id)
-                .bind(owner_xid)
-                .bind(&claiming_keys)
-                .fetch_all(&mut *tx)
-                .await?;
-
                 tx.commit().await?;
-                test_hook!(crate::test_hooks::points::QUEUE_CLAIM_COMMIT, &queue.name)?;
-                let flipped: HashSet<&str> = flipped.iter().map(String::as_str).collect();
-                Ok(claiming
-                    .into_iter()
-                    .filter(|id| flipped.contains(id))
-                    .map(str::to_owned)
-                    .collect::<Vec<String>>())
+                // Only a batch that reached the `UPDATE` has a claim to announce.
+                if claimed.is_some() {
+                    test_hook!(crate::test_hooks::points::QUEUE_CLAIM_COMMIT, &queue.name)?;
+                }
+                Ok(claimed.unwrap_or_default())
             };
             let claimed = match claim.await {
                 Err(error) => {
