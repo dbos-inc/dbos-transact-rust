@@ -2809,3 +2809,54 @@ async fn a_counted_partitioned_queue_runs_its_limit_per_key() {
 
     dbos.shutdown().await;
 }
+
+/// Waking a queue cuts through a long polling interval so work enqueued while the worker is asleep
+/// runs immediately rather than waiting for the next scheduled poll.
+#[dbos_test_support::test]
+async fn waking_a_queue_runs_enqueued_work_without_waiting_for_its_polling_interval() {
+    let db = test_database().await;
+    let dbos = DBOS::new(config("queue-wake-app", &db));
+    let workflow = dbos
+        .register_workflow(
+            "echo",
+            |value: String| async move { Ok::<String, Error>(value) },
+        )
+        .expect("registration failed");
+    dbos.launch().await.expect("launch failed");
+
+    dbos.register_queue(
+        "slow-poll-queue",
+        QueueOptions {
+            polling_interval: Duration::from_secs(30),
+            ..QueueOptions::default()
+        },
+        QueueConflict::UpdateIfLatestVersion,
+    )
+    .await
+    .expect("registration failed");
+
+    // Let the supervisor discover the queue and its worker complete its initial empty poll and go
+    // to sleep on the 30-second interval.
+    dbos::__rt::sleep(Duration::from_millis(1500)).await;
+
+    let handle = workflow
+        .start_with(
+            "woken".to_owned(),
+            StartOptions {
+                queue: Some(QueueRequest::new("slow-poll-queue")),
+                ..StartOptions::default()
+            },
+        )
+        .await
+        .expect("enqueue failed");
+
+    dbos.wake_queue("slow-poll-queue");
+
+    let value = dbos::__rt::timeout(Duration::from_secs(5), handle.result())
+        .await
+        .expect("wake_queue did not cut through the 30s polling interval")
+        .expect("the workflow failed");
+    assert_eq!(value, "woken");
+
+    dbos.shutdown().await;
+}
