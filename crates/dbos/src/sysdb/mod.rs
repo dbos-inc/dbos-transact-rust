@@ -820,9 +820,8 @@ pub trait SystemDatabase: Send + Sync {
     /// - **Events** are reverted: a key published at or past the cut gets back the last value it
     ///   had below the cut, or is deleted if it had none. The history is the undo log, so this
     ///   runs before the history rows past the cut go.
-    /// - **Messages** the discarded steps consumed are deleted, and so is every message not yet
-    ///   consumed, whenever it was sent. The replayed `recv` then waits for a new message rather
-    ///   than taking one meant for the run that was discarded. Which step consumed a message is
+    /// - **Messages** consumed at or past the cut become unread again. Unread messages stay
+    ///   available, and messages consumed below the cut stay consumed. Which step consumed a message is
     ///   recorded from migration 121 on, so a message consumed before then has no consumer step,
     ///   is never past the cut, and stays consumed.
     /// - **Streams** keep every value entry, because an offset is an address a reader may already

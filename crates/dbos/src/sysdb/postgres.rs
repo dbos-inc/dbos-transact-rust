@@ -1322,13 +1322,12 @@ impl PostgresSystemDatabase {
             .await?;
         }
 
-        // A message consumed below the cut stays consumed, since its recv replays. One
-        // still unconsumed goes whenever it was sent, so the replayed recv cannot take
-        // a message meant for the run being discarded.
+        // Only a recv at or past the cut runs again. Keep the original messages
+        // and their arrival order, including messages that were never consumed.
         sqlx::query(AssertSqlSafe(format!(
-            "DELETE FROM {notifications_table} \
-             WHERE destination_uuid = $1 \
-               AND (consumed_by_function_id >= $2 OR consumed = FALSE)"
+            "UPDATE {notifications_table} \
+             SET consumed = FALSE, consumed_by_function_id = NULL \
+             WHERE destination_uuid = $1 AND consumed_by_function_id >= $2"
         )))
         .bind(workflow_id)
         .bind(start_step)
