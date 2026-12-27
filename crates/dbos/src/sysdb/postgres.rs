@@ -5437,6 +5437,44 @@ impl SystemDatabase for PostgresSystemDatabase {
         Ok(())
     }
 
+    async fn set_workflow_priority(
+        &self,
+        workflow_id: &str,
+        priority: i32,
+        caller: Option<StepCaller<'_>>,
+    ) -> Result<(), Error> {
+        refuse_nul("workflow_id", workflow_id)?;
+        let workflow_table = self.tables.workflow_status.as_str();
+        let started_at = Timestamp::now();
+        with_retry(&self.backoff, "set_workflow_priority", move || async move {
+            self.run_single_statement_step(
+                caller,
+                step_names::SET_WORKFLOW_PRIORITY,
+                started_at,
+                |mut conn| async move {
+                    if priority <= 0 {
+                        return Err(Error::InvalidInput {
+                            field: "priority".into(),
+                            detail: "must be at least 1".to_owned(),
+                        });
+                    }
+                    sqlx::query(AssertSqlSafe(format!(
+                        "UPDATE {workflow_table} \
+                         SET priority = $2, updated_at = {NOW_MS_SQL} \
+                         WHERE workflow_uuid = $1 AND status IN ('ENQUEUED', 'DELAYED')"
+                    )))
+                    .bind(workflow_id)
+                    .bind(priority)
+                    .execute(&mut *conn)
+                    .await?;
+                    Ok((conn, ()))
+                },
+            )
+            .await
+        })
+        .await
+    }
+
     async fn set_workflow_delay(
         &self,
         workflow_id: &str,

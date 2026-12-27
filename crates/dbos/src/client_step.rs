@@ -38,6 +38,7 @@ pub(crate) mod names {
     pub(crate) const DELETE_WORKFLOW: &str = "DBOSClient.deleteWorkflow";
     pub(crate) const DELETE_WORKFLOWS: &str = "DBOSClient.deleteWorkflows";
     pub(crate) const SET_WORKFLOW_DELAY: &str = "DBOSClient.setWorkflowDelay";
+    pub(crate) const SET_WORKFLOW_PRIORITY: &str = "DBOSClient.setWorkflowPriority";
     pub(crate) const UPDATE_WORKFLOW_ATTRIBUTES: &str = "DBOSClient.updateWorkflowAttributes";
     pub(crate) const LIST_WORKFLOWS: &str = "DBOSClient.listWorkflows";
     pub(crate) const LIST_WORKFLOW_STEPS: &str = "DBOSClient.listWorkflowSteps";

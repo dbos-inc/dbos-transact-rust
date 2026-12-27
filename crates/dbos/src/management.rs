@@ -35,6 +35,7 @@
 //! `_with` where the method has one, and the bulk forms are the plurals [`cancel_workflows`],
 //! [`resume_workflows`], [`fork_workflows`] and [`delete_workflows`] where the method says `_all`.
 //! A method whose name already says what it acts on keeps it:
+//! [`set_workflow_priority`](fn@set_workflow_priority),
 //! [`set_workflow_delay`](fn@set_workflow_delay),
 //! [`update_workflow_attributes`](fn@update_workflow_attributes),
 //! [`merge_workflow_attributes`](fn@merge_workflow_attributes),
@@ -46,6 +47,7 @@
 //! Every operation that addresses a set of workflows has a bulk form, suffixed `_all` on [`DBOS`]
 //! and [`Client`](crate::Client) and pluralised on the free forms, and the singular form is a
 //! caller with a one-element batch. [`retrieve_workflow`](DBOS::retrieve_workflow),
+//! [`set_workflow_priority`](DBOS::set_workflow_priority),
 //! [`set_workflow_delay`](DBOS::set_workflow_delay),
 //! [`update_workflow_attributes`](DBOS::update_workflow_attributes) and
 //! [`merge_workflow_attributes`](DBOS::merge_workflow_attributes) have none: each addresses one
@@ -753,6 +755,19 @@ pub fn delete_workflows<'a, E: DurableError + 'a>(
         StepPlacement::ambient_db_connection("delete_workflows"),
         workflow_ids,
         children,
+    )
+}
+
+/// Changes a waiting workflow's priority from a workflow body, checkpointed as
+/// `DBOS.setWorkflowPriority`. See [`DBOS::set_workflow_priority`].
+pub fn set_workflow_priority<'a, E: DurableError + 'a>(
+    workflow_id: &'a str,
+    priority: u32,
+) -> PendingStep<'a, (), E> {
+    pending_set_workflow_priority(
+        StepPlacement::ambient_db_connection("set_workflow_priority"),
+        workflow_id,
+        priority,
     )
 }
 
@@ -1529,6 +1544,21 @@ impl DBOS {
         pending_set_workflow_delay(self.db_connection(DELAY_OPERATION), workflow_id, delay)
     }
 
+    /// Changes the priority of an enqueued or delayed workflow. Missing workflows and
+    /// workflows in other states are left alone. Lower values run first, from 1 to
+    /// [`i32::MAX`]. Use [`set_workflow_priority`](fn@set_workflow_priority) in a workflow body.
+    pub fn set_workflow_priority<'a>(
+        &self,
+        workflow_id: &'a str,
+        priority: u32,
+    ) -> PendingStep<'a, ()> {
+        pending_set_workflow_priority(
+            self.db_connection(PRIORITY_OPERATION),
+            workflow_id,
+            priority,
+        )
+    }
+
     /// Replaces a workflow's attributes, or clears them with `None`.
     ///
     /// **From a workflow body, reach for the free
@@ -2053,6 +2083,36 @@ impl crate::Client {
         )
     }
 
+    /// See [`DBOS::set_workflow_priority`]. Recorded as `DBOSClient.setWorkflowPriority`
+    /// when called from a workflow body.
+    pub fn set_workflow_priority<'a>(
+        &self,
+        workflow_id: &'a str,
+        priority: u32,
+    ) -> PendingStep<'a, ()> {
+        let transport = self.transport().clone();
+        client_step(
+            names::SET_WORKFLOW_PRIORITY,
+            checked_priority(priority),
+            move |priority| async move {
+                match transport {
+                    Transport::Database(db_conn) => {
+                        db_conn
+                            .set_workflow_priority(workflow_id, priority, None)
+                            .await
+                    }
+                    Transport::Conductor(remote) => {
+                        remote
+                            .conductor()
+                            .set_workflow_priority(workflow_id, priority)
+                            .await
+                    }
+                }
+            },
+            AsValue,
+        )
+    }
+
     /// Moves a delayed workflow's release time.
     ///
     /// See [`DBOS::set_workflow_delay`]. Only a `DELAYED` row moves: a workflow already released is
@@ -2467,6 +2527,18 @@ impl DbConnection {
         Ok(deleted)
     }
 
+    pub(crate) async fn set_workflow_priority(
+        &self,
+        workflow_id: &str,
+        priority: i32,
+        caller: Option<StepWriter<'_>>,
+    ) -> Result<()> {
+        self.sysdb()
+            .set_workflow_priority(workflow_id, priority, self.step_caller(caller))
+            .await
+            .map_err(|error| Error::refused_argument(PRIORITY_OPERATION, error))
+    }
+
     /// Moves a delayed workflow's release time.
     pub(crate) async fn set_workflow_delay(
         &self,
@@ -2798,6 +2870,30 @@ fn pending_delete_all<'a, E: 'a>(
 }
 
 /// A delay too long to store refuses the call without moving the workflow's step counter.
+const PRIORITY_OPERATION: &str = "change a workflow's priority";
+
+fn checked_priority(priority: u32) -> Result<i32> {
+    crate::workflow::validate_priority(priority)
+        .map_err(|error| Error::refused_argument(PRIORITY_OPERATION, error))
+}
+
+fn pending_set_workflow_priority<'a, E: 'a>(
+    db_conn: Result<Arc<DbConnection>>,
+    workflow_id: &'a str,
+    priority: u32,
+) -> PendingStep<'a, (), E> {
+    PendingStep::placed(
+        step_names::SET_WORKFLOW_PRIORITY,
+        place_after(db_conn, PRIORITY_OPERATION, || checked_priority(priority)),
+        move |(db_conn, priority), placement| async move {
+            db_conn
+                .set_workflow_priority(workflow_id, priority, placement.step_writer())
+                .await
+                .map_err(Error::lift)
+        },
+    )
+}
+
 fn pending_set_workflow_delay<'a, E: 'a>(
     db_conn: Result<Arc<DbConnection>>,
     workflow_id: &'a str,

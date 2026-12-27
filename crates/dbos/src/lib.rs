@@ -421,7 +421,7 @@ pub use management::{
     fork_workflow_with, fork_workflows, list_workflow_steps, list_workflow_steps_with,
     list_workflows, merge_workflow_attributes, resume_workflow, resume_workflow_with,
     resume_workflows, retrieve_workflow, rewind_workflow, rewind_workflow_with, set_workflow_delay,
-    update_workflow_attributes,
+    set_workflow_priority, update_workflow_attributes,
 };
 #[cfg(feature = "engine")]
 pub use message::{

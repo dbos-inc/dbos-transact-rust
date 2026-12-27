@@ -590,6 +590,19 @@ pub enum DuplicationPolicy {
     ReturnExisting,
 }
 
+pub(crate) fn validate_priority(priority: u32) -> std::result::Result<i32, crate::sysdb::Error> {
+    if priority == 0 {
+        return Err(crate::sysdb::Error::InvalidInput {
+            field: "priority".into(),
+            detail: "must be at least 1; use `None` for an unprioritised workflow".to_owned(),
+        });
+    }
+    i32::try_from(priority).map_err(|_| crate::sysdb::Error::InvalidInput {
+        field: "priority".into(),
+        detail: format!("must be at most {}, got {priority}", i32::MAX),
+    })
+}
+
 impl<'a> QueueRequest<'a> {
     /// A plain enqueue onto `name`, asking for nothing else.
     pub fn new(name: &'a str) -> Self {
@@ -657,18 +670,11 @@ impl<'a> QueueRequest<'a> {
             );
         }
         if let Some(priority) = self.priority {
-            if priority == 0 {
-                return refuse(
-                    "`priority` must be at least 1; use `None` for an unprioritised workflow"
-                        .to_owned(),
-                );
-            }
-            if priority > i32::MAX as u32 {
-                return refuse(format!(
-                    "`priority` must be at most {}, got {priority}",
-                    i32::MAX
-                ));
-            }
+            validate_priority(priority).map_err(|error| {
+                Error::from_refusal(error, |field, detail| {
+                    refused(refusal_detail(field, &detail))
+                })
+            })?;
         }
         if let Some(delay) = self.delay {
             validate_positive_duration("delay", delay).map_err(|error| {

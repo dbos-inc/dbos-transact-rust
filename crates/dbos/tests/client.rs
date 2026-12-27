@@ -340,6 +340,46 @@ async fn a_delayed_enqueue_is_held_back() {
     client.close().await;
 }
 
+#[tokio::test]
+async fn priority_changes_only_while_a_workflow_is_waiting() {
+    let db = test_database().await;
+    let client = client("client-priority", &db).await;
+    let sys = reader(&db).await;
+    for delay in [None, Some(Duration::from_secs(3600))] {
+        let handle: WorkflowHandle<()> = client
+            .enqueue_with(
+                "work",
+                (),
+                EnqueueOptions {
+                    priority: Some(10),
+                    delay,
+                    ..EnqueueOptions::new("work")
+                },
+            )
+            .await
+            .unwrap();
+        let id = handle.workflow_id();
+        let before = sys.get_workflow(id).await.unwrap().unwrap();
+        client.set_workflow_priority(id, 1).await.unwrap();
+        let after = sys.get_workflow(id).await.unwrap().unwrap();
+        assert_eq!(after.priority, 1);
+        assert_eq!(after.status, before.status);
+        assert_eq!(after.delay_until, before.delay_until);
+
+        for invalid in [0, u32::MAX] {
+            assert!(matches!(
+                client.set_workflow_priority(id, invalid).await,
+                Err(Error::InvalidArgument { .. })
+            ));
+        }
+        client.cancel(id).await.unwrap();
+        client.set_workflow_priority(id, 2).await.unwrap();
+        assert_eq!(sys.get_workflow(id).await.unwrap().unwrap().priority, 1);
+    }
+    client.set_workflow_priority("missing", 1).await.unwrap();
+    client.close().await;
+}
+
 /// The same id twice is one workflow, which is what makes a retried request safe.
 #[tokio::test]
 async fn the_workflow_id_is_an_idempotency_key() {
