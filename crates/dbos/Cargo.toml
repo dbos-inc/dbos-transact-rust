@@ -75,7 +75,9 @@ dbos-macros = { workspace = true, optional = true }
 # The system database layer talks to PostgreSQL directly. `AssertSqlSafe` in 0.9 means any
 # runtime-built SQL — every rendered migration — must be explicitly vouched for.
 # The runtime is not named here: each `runtime-*` feature of this crate enables `sqlx`'s own.
-sqlx = { version = "0.9", default-features = false, features = ["tls-rustls", "postgres"] }
+# 0.9.1 at least: 0.9.0 leaves a transaction open on the pooled connection when `begin` is dropped
+# between sending `BEGIN` and reading its reply.
+sqlx = { version = "0.9.1", default-features = false, features = ["tls-rustls", "postgres"] }
 # Facade only: this crate emits spans and events and installs no subscriber.
 tracing = "0.1"
 # `async fn` in traits is stable but not dyn-compatible, and `SystemDatabase` has to be a
