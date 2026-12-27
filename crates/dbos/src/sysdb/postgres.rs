@@ -11774,6 +11774,81 @@ mod tests {
         );
     }
 
+    /// A `begin` dropped partway, as a timeout or a losing `select_step!` branch drops one, leaves
+    /// no transaction open on the pooled connection: a later write is committed, and the
+    /// connection begins again. sqlx 0.9.0 left one open when the drop fell between `BEGIN` and
+    /// its reply.
+    #[tokio::test]
+    async fn a_dropped_begin_leaves_no_transaction_open() {
+        use std::future::{Future, poll_fn};
+        use std::task::Poll;
+        use std::time::Duration;
+
+        let db = dbos_test_support::test_database().await;
+        // One connection, so what follows the drop runs on the connection it was dropped on. No
+        // listener, which on PostgreSQL would take that connection for itself.
+        let sys = PostgresSystemDatabase::connect(&super::Config {
+            max_connections: 1,
+            use_listen_notify: false,
+            migrate: false,
+            ..super::Config::new(db.url())
+        })
+        .await
+        .expect("connect failed");
+        sys.init_workflow(
+            &NewWorkflow::new("wf-dropped-begin"),
+            None,
+            WorkflowIdReusePolicy::ReturnExisting,
+        )
+        .await
+        .unwrap();
+        let table = sys.tables.workflow_status.as_str();
+        let other = db.pool().await;
+
+        // Each poll is one step further in, through the pool's ping of the idle connection and then
+        // `BEGIN`. More polls than it takes today, so a step added ahead of `BEGIN` stays covered.
+        for polls in 1..=6 {
+            {
+                let mut begin = std::pin::pin!(sys.pool.begin());
+                for _ in 0..polls {
+                    let ready = poll_fn(|cx| Poll::Ready(begin.as_mut().poll(cx).is_ready())).await;
+                    if ready {
+                        break;
+                    }
+                    // Long enough for the server's reply to arrive before the next poll.
+                    crate::rt::sleep(Duration::from_millis(100)).await;
+                }
+            }
+
+            let written = format!("after-{polls}-polls");
+            sqlx::query(AssertSqlSafe(format!(
+                "UPDATE {table} SET owner_xid = $1 WHERE workflow_uuid = 'wf-dropped-begin'"
+            )))
+            .bind(&written)
+            .execute(&sys.pool)
+            .await
+            .unwrap();
+            // Bounded, since CockroachDB makes a reader wait out an uncommitted write.
+            let seen: Option<String> = crate::rt::timeout(
+                Duration::from_secs(5),
+                sqlx::query_scalar(AssertSqlSafe(format!(
+                    "SELECT owner_xid FROM {table} WHERE workflow_uuid = 'wf-dropped-begin'"
+                )))
+                .fetch_one(&other),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("the write after {polls} polls was not committed"))
+            .unwrap();
+            assert_eq!(
+                seen.as_deref(),
+                Some(written.as_str()),
+                "the write after {polls} polls was not committed"
+            );
+            let next = sys.pool.begin().await.expect("the next begin failed");
+            next.commit().await.unwrap();
+        }
+    }
+
     /// A retry of a debounced insert whose commit acknowledgement was lost finds its own row and
     /// leaves the input alone, so a debounce that bounced the row in between keeps its input and
     /// its tag.
