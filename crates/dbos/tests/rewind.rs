@@ -336,7 +336,6 @@ async fn a_rewind_resets_the_row_and_discards_the_history() {
         ("workflow_events_history", "workflow_uuid"),
         ("workflow_events", "workflow_uuid"),
         ("workflow_output", "workflow_uuid"),
-        ("notifications", "destination_uuid"),
     ] {
         assert_eq!(
             count(&db, table, column, id).await,
@@ -344,6 +343,7 @@ async fn a_rewind_resets_the_row_and_discards_the_history() {
             "{table} still has rows for the rewound workflow"
         );
     }
+    assert_eq!(count(&db, "notifications", "destination_uuid", id).await, 1);
     // The input is the workflow's identity, not its history.
     assert_eq!(count(&db, "workflow_input", "workflow_uuid", id).await, 1);
 
@@ -434,11 +434,10 @@ async fn a_rewind_clears_an_outcome_held_only_in_the_legacy_columns() {
 
 /// **A recv records which step consumed its message**, and a message nobody received has none.
 ///
-/// Then the rewind to the second recv: the message the first recv took stays, since that recv
-/// replays; the one the second took goes, and so does one sent after the workflow finished. The
-/// replayed second recv then waits for a new message and gets it.
+/// Rewinding to the second recv makes its message available again and preserves
+/// both the first recv's consumption and the unread message sent after completion.
 #[tokio::test]
-async fn a_rewind_discards_the_messages_the_discarded_steps_consumed() {
+async fn a_rewind_restores_messages_consumed_at_the_cut() {
     let db = test_database().await;
     let dbos = DBOS::new(config("rewind-messages-app", &db));
     let workflow = dbos
@@ -483,7 +482,7 @@ async fn a_rewind_discards_the_messages_the_discarded_steps_consumed() {
         handle.result().await.expect("the first run failed"),
         (Some("first".to_owned()), Some("second".to_owned()))
     );
-    send("b", "stray").await;
+    send("other", "stray").await;
 
     let pool = db.pool().await;
     let mailbox = || async {
@@ -527,19 +526,21 @@ async fn a_rewind_discards_the_messages_the_discarded_steps_consumed() {
     .expect("rewind failed");
     assert_eq!(
         mailbox().await,
-        [("\"first\"".to_owned(), true, Some(0))],
-        "only the message consumed below the cut survives"
+        [
+            ("\"first\"".to_owned(), true, Some(0)),
+            ("\"second\"".to_owned(), false, None),
+            ("\"stray\"".to_owned(), false, None),
+        ]
     );
 
-    send("b", "fresh").await;
     let rerun = dbos
         .resume_with::<(Option<String>, Option<String>), EngineOnly>(id, onto_the_internal_queue())
         .await
         .expect("resume failed");
     assert_eq!(
         rerun.result().await.expect("the re-run failed"),
-        (Some("first".to_owned()), Some("fresh".to_owned())),
-        "the first recv replayed and the second took the new message"
+        (Some("first".to_owned()), Some("second".to_owned())),
+        "the first recv replayed and the second received its original message"
     );
 
     dbos.shutdown().await;

@@ -1371,8 +1371,8 @@ impl DBOS {
     /// repaired.
     ///
     /// What the discarded steps did is undone with them. Events they published revert to their
-    /// last value below the cut, or are removed. Messages they consumed are deleted, and so is
-    /// every message not yet consumed, so the replayed `recv` waits for a new one. Stream entries
+    /// last value below the cut, or are removed. Messages they consumed become unread again,
+    /// and messages that were already unread stay available. Stream entries
     /// are kept, since a reader may already hold their offsets, and the re-run appends after
     /// them; only a close is removed, which reopens the stream, and the re-run's first write
     /// takes the offset the close held. See
