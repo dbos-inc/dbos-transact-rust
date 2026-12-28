@@ -1,0 +1,9 @@
+# Merge these entries into your workflow crate's clippy.toml. Add
+# #![deny(clippy::disallowed_macros, clippy::disallowed_methods)] to lib.rs
+# and run cargo clippy. Clippy checks macro uses across the whole crate.
+disallowed-macros = [
+    { path = "tokio::select", reason = "workflow replay needs a recorded winner, use dbos::select_step!" },
+]
+disallowed-methods = [
+    { path = "tokio::time::timeout", reason = "use dbos::select_step! with dbos::sleep for a durable timeout" },
+]
