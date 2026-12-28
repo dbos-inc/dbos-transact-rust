@@ -64,6 +64,10 @@ use testcontainers::core::{IntoContainerPort, WaitFor};
 use testcontainers::runners::SyncRunner;
 use testcontainers::{Container, GenericImage, ImageExt, TestcontainersError};
 use tokio::sync::Mutex;
+use tracing::Level;
+use tracing_subscriber::filter::Targets;
+use tracing_subscriber::layer::SubscriberExt;
+use tracing_subscriber::util::SubscriberInitExt;
 
 /// The PostgreSQL image a run uses unless [`POSTGRES_IMAGE_ENV`] names another. Pinned, so a pull
 /// request's result doesn't change with a new release; the nightly job runs the other supported
@@ -865,8 +869,35 @@ pub use dbos_test_macros::test;
 /// two lifetimes is the whole point — the expensive artifact should not die with the cheap one.
 static CACHED_DUMP: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
+/// Prints DBOS's log events, and warnings from anything else, for the rest of this test process.
+///
+/// libtest captures what a test prints and shows it only if the test fails, so a failure comes with
+/// what was logged on the way to it, and a passing run stays quiet. A test that sets its own
+/// subscriber still overrides this one on its thread.
+///
+/// libtest captures per thread, and a thread prints where the one that spawned it does. That holds
+/// for tokio, whose runtimes here are each one test's. The other runtimes share one executor for
+/// the whole process, so under them what a workflow logs can be shown under another test, or not
+/// at all.
+fn print_logs() {
+    static INSTALL: std::sync::Once = std::sync::Once::new();
+    INSTALL.call_once(|| {
+        let targets = Targets::new()
+            .with_default(Level::WARN)
+            .with_target("dbos", Level::DEBUG);
+        // Fails only if a global subscriber is already set, and then that one is left in place.
+        let _ = tracing_subscriber::fmt()
+            .with_test_writer()
+            .with_max_level(Level::DEBUG)
+            .finish()
+            .with(targets)
+            .try_init();
+    });
+}
+
 /// The shared server for this test binary, starting it if no test currently holds one.
 pub async fn shared_server() -> Arc<TestServer> {
+    print_logs();
     SHARED
         .get_or_init(|| TestServer::start(Backend::from_env()))
         .await

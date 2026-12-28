@@ -82,6 +82,10 @@ cargo test --all-features -- --nocapture  # with test output
 cargo test --test queues                  # one test binary
 ```
 
+Tests that use the database harness log DBOS's events, debug and up. You see them when a test
+fails; when it passes they are discarded. To see every test's as they happen, pass `--nocapture`,
+which stops `cargo test` holding output back.
+
 Each file under `crates/dbos/tests/` compiles to its own binary, and the first to fail aborts the
 rest, so CI passes `--no-fail-fast`. Use it locally too when you want the whole picture rather
 than the first failure.
