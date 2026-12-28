@@ -232,6 +232,11 @@ impl ConductorClient for Fake {
         }))
     }
 
+    async fn set_workflow_priority(&self, workflow_id: &str, priority: i32) -> dbos::Result<()> {
+        self.0
+            .request(json!({ "set_workflow_priority": workflow_id, "priority": priority }))
+    }
+
     async fn set_workflow_delay(
         &self,
         workflow_id: &str,
@@ -813,6 +818,7 @@ async fn management_calls_send_their_ids_and_options_and_a_bulk_of_none_sends_no
         .merge_workflow_attributes("w9", &attributes)
         .await
         .unwrap();
+    client.set_workflow_priority("w10", 3).await.unwrap();
     client
         .set_workflow_delay("w10", WorkflowDelay::For(Duration::ZERO))
         .await
@@ -855,6 +861,7 @@ async fn management_calls_send_their_ids_and_options_and_a_bulk_of_none_sends_no
             json!({"rewind": "w8", "start_step": 2}),
             json!({"update_workflow_attributes": "w9", "attributes": {"k": 1}, "merge": false}),
             json!({"update_workflow_attributes": "w9", "attributes": {"k": 1}, "merge": true}),
+            json!({"set_workflow_priority": "w10", "priority": 3}),
             json!({"set_workflow_delay": "w10", "delay": {"for_ms": 0}}),
             json!({"list_steps": "w11", "load_output": false, "limit": 5, "offset": 1}),
         ]

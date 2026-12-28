@@ -475,6 +475,15 @@ pub trait SystemDatabase: Send + Sync {
         caller: Option<StepCaller<'_>>,
     ) -> Result<(), Error>;
 
+    /// Changes a waiting workflow's priority to a positive value. Missing workflows and
+    /// states other than `ENQUEUED` and `DELAYED` are no-ops.
+    async fn set_workflow_priority(
+        &self,
+        workflow_id: &str,
+        priority: i32,
+        caller: Option<StepCaller<'_>>,
+    ) -> Result<(), Error>;
+
     /// Replaces each workflow's attributes, clears them, or merges keys into them and deletes keys
     /// from them; see [`AttributeUpdate`]. An id listed twice counts once.
     ///

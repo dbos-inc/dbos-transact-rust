@@ -1291,6 +1291,7 @@ mod tests {
             (FORK_WORKFLOW, "DBOS.forkWorkflow"),
             (REWIND_WORKFLOW, "DBOS.rewindWorkflow"),
             (SET_WORKFLOW_DELAY, "DBOS.setWorkflowDelay"),
+            (SET_WORKFLOW_PRIORITY, "DBOS.setWorkflowPriority"),
             (UPDATE_WORKFLOW_ATTRIBUTES, "DBOS.updateWorkflowAttributes"),
             (LIST_WORKFLOWS, "DBOS.listWorkflows"),
             (LIST_WORKFLOW_STEPS, "DBOS.listWorkflowSteps"),
@@ -4156,6 +4157,8 @@ pub mod step_names {
     pub const REWIND_WORKFLOW: &str = "DBOS.rewindWorkflow";
     /// What changing a workflow's delay records.
     pub const SET_WORKFLOW_DELAY: &str = "DBOS.setWorkflowDelay";
+    /// What changing a workflow's priority records.
+    pub const SET_WORKFLOW_PRIORITY: &str = "DBOS.setWorkflowPriority";
     /// What updating a workflow's attributes records.
     pub const UPDATE_WORKFLOW_ATTRIBUTES: &str = "DBOS.updateWorkflowAttributes";
     /// What listing workflows records.

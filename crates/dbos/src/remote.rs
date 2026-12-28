@@ -75,6 +75,9 @@ pub trait ConductorClient: Send + Sync + 'static {
         merge: bool,
     ) -> Result<()>;
 
+    /// `set_workflow_priority`.
+    async fn set_workflow_priority(&self, workflow_id: &str, priority: i32) -> Result<()>;
+
     /// `set_workflow_delay`.
     async fn set_workflow_delay(&self, workflow_id: &str, delay: WorkflowDelay) -> Result<()>;
 }
