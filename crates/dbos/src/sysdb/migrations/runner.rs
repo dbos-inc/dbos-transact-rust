@@ -232,21 +232,62 @@ pub(crate) fn dialect_of(version: &str) -> Dialect {
     }
 }
 
+/// Logs a failed query that belongs to no migration.
+///
+/// [`MigrateError::Database`] carries only the database's answer, which does not say which query
+/// got it.
+fn log_failure(statement: &str) -> impl FnOnce(&MigrateError) {
+    move |error| {
+        let code = match error {
+            MigrateError::Database(e) => sqlstate(e),
+            _ => None,
+        };
+        tracing::warn!(
+            statement,
+            code = code.as_deref(),
+            %error,
+            "a query outside any migration failed"
+        );
+    }
+}
+
+/// The SQLSTATE the database answered with, which the error's message does not include.
+fn sqlstate(error: &sqlx::Error) -> Option<std::borrow::Cow<'_, str>> {
+    error.as_database_error().and_then(|e| e.code())
+}
+
 /// Creates the schema and the version table if they are absent.
 async fn ensure_schema(pool: &PgPool, schema: &str) -> Result<(), MigrateError> {
     let quoted = quote_identifier(schema);
-    for sql in [
-        format!("CREATE SCHEMA IF NOT EXISTS {quoted}"),
-        format!(
-            "CREATE TABLE IF NOT EXISTS {quoted}.dbos_migrations \
-             (version BIGINT NOT NULL PRIMARY KEY)"
+    for (statement, sql) in [
+        (
+            "create the schema",
+            format!("CREATE SCHEMA IF NOT EXISTS {quoted}"),
+        ),
+        (
+            "create the version table",
+            format!(
+                "CREATE TABLE IF NOT EXISTS {quoted}.dbos_migrations \
+                 (version BIGINT NOT NULL PRIMARY KEY)"
+            ),
         ),
     ] {
         match sqlx::raw_sql(AssertSqlSafe(sql)).execute(pool).await {
-            Ok(_) => {}
+            Ok(_) => tracing::debug!(statement, "done"),
             // A peer created it first, which is the outcome this wanted anyway.
-            Err(e) if is_already_exists(&e) => {}
-            Err(e) => return Err(e.into()),
+            Err(error) if is_already_exists(&error) => {
+                tracing::debug!(
+                    statement,
+                    code = sqlstate(&error).as_deref(),
+                    %error,
+                    "another process created it first"
+                );
+            }
+            Err(e) => {
+                let error = MigrateError::from(e);
+                log_failure(statement)(&error);
+                return Err(error);
+            }
         }
     }
     Ok(())
@@ -448,11 +489,16 @@ pub async fn apply(
     // Before anything is created or read: a sharded schema records its own migration numbering,
     // and reading it as a position in this build's would migrate the sharded tables as though
     // they were unsharded.
-    refuse_sharded(pool, schema).await?;
+    refuse_sharded(pool, schema)
+        .await
+        .inspect_err(log_failure("check for a sharded schema"))?;
     ensure_schema(pool, schema).await?;
 
     let latest = migrations.len() as i64;
-    let from_version = recorded_version(pool, schema).await?;
+    let from_version = recorded_version(pool, schema)
+        .await
+        .inspect_err(log_failure("read the recorded version"))?;
+    tracing::debug!(version = from_version, "read the recorded version");
     let mut had_row = from_version > 0;
 
     if from_version > latest {
@@ -493,12 +539,15 @@ pub async fn apply(
         }
 
         apply_one(pool, schema, migration, &mut last_applied, &mut had_row).await?;
+        tracing::debug!(version = migration.version, "migration done");
         applied.push(migration.version);
     }
 
     // Empty migrations at the end still count as applied.
     if latest > last_applied {
-        record_version(pool, schema, latest, had_row).await?;
+        record_version(pool, schema, latest, had_row)
+            .await
+            .inspect_err(log_failure("record the final version"))?;
         last_applied = latest;
     }
 
@@ -560,6 +609,7 @@ async fn apply_one(
                 tracing::warn!(
                     version = migration.version,
                     attempt,
+                    code = sqlstate(&source).as_deref(),
                     error = %source,
                     "migration failed; retrying"
                 );

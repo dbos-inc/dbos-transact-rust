@@ -8,6 +8,7 @@
 use dbos::sysdb::migrations::runner;
 use dbos::sysdb::migrations::{Dialect, SHARED_MIGRATIONS, quote_identifier};
 use sqlx::{AssertSqlSafe, PgPool, Row};
+use tracing::Instrument;
 
 use dbos_test_support as support;
 use dbos_test_support::raw_database;
@@ -522,9 +523,11 @@ async fn concurrent_migrators_converge() {
     let db = raw_database().await;
     let pool = db.pool().await;
 
+    // Each in a span, to say in the log which of the two did what. The `dbos` target is what the
+    // harness prints at debug.
     let (a, b) = tokio::join!(
-        runner::run(&pool, SCHEMA, true),
-        runner::run(&pool, SCHEMA, true),
+        runner::run(&pool, SCHEMA, true).instrument(tracing::debug_span!(target: "dbos", "first")),
+        runner::run(&pool, SCHEMA, true).instrument(tracing::debug_span!(target: "dbos", "second")),
     );
     a.expect("first migrator failed");
     b.expect("second migrator failed");

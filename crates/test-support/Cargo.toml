@@ -25,6 +25,9 @@ sqlx = { version = "0.9", default-features = false, features = [
     "postgres",
 ] }
 serde_json = "1"
+# Prints what DBOS logs while a test runs. See `print_logs`.
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt", "std"] }
 # The blocking API, which carries a tokio runtime of its own rather than needing the caller's: what
 # lets the harness serve a test on a runtime that is not tokio.
 testcontainers = { version = "0.28", features = ["blocking"] }
