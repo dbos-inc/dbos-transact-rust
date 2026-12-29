@@ -49,6 +49,9 @@ use crate::{ClientConfig, ClientDatabase, Error, Result};
 /// A connection to the system database, and the settings every call through it carries.
 pub(crate) struct DbConnection {
     sysdb: Box<dyn SystemDatabase>,
+    /// The pool behind `sysdb`, shared with it, kept to change what new connections log in with.
+    /// See [`set_password`](Self::set_password).
+    pool: sqlx::PgPool,
     serializer: Serializer,
     app_name: Option<String>,
     outcome_poll_interval: Duration,
@@ -153,6 +156,7 @@ impl DbConnection {
         Ok(ApplicationConnection {
             postgres: PostgresAccess::of(&sysdb),
             db_conn: Self {
+                pool: sysdb.pool().clone(),
                 sysdb: Box::new(sysdb),
                 serializer: config.serializer.clone(),
                 app_name: Some(app_name.to_owned()),
@@ -227,6 +231,7 @@ impl DbConnection {
         );
 
         Ok(Self {
+            pool: sysdb.pool().clone(),
             sysdb: Box::new(sysdb),
             serializer: config.serializer.clone(),
             app_name: config.app_name.clone(),
@@ -296,6 +301,17 @@ impl DbConnection {
     /// with nothing to stop first.
     pub(crate) async fn close(&self) {
         self.sysdb.close().await;
+    }
+
+    /// Sets the password every system-database connection opened from now on logs in with.
+    ///
+    /// Connections already open are left alone: a server checks a password when a session starts,
+    /// not afterwards, so they stay valid until the pool retires them. That is what makes a
+    /// short-lived credential workable — an IAM or Entra token is fetched, handed here, and
+    /// replaced before it expires, and no connection is ever torn down to do it.
+    pub(crate) fn set_password(&self, password: &str) {
+        let options = (*self.pool.connect_options()).clone().password(password);
+        self.pool.set_connect_options(options);
     }
 }
 

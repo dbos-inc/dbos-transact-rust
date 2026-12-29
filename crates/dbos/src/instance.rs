@@ -847,6 +847,29 @@ impl DBOS {
         Ok(self.executor("app_id")?.app_id().to_owned())
     }
 
+    /// Sets the password new connections to the system database log in with.
+    ///
+    /// For credentials that expire: an AWS RDS IAM token, an Azure Entra token, a Cloud SQL IAM
+    /// token, or a password a secrets manager rotates. Put the current one in
+    /// [`database_url`](Config::database_url) to launch, then call this with each fresh one before
+    /// the last expires.
+    ///
+    /// **Connections already open are kept.** The server checks a password when a session starts,
+    /// so an open connection outlives the credential it logged in with; only connections opened
+    /// from now on, by the pool or by the notification listener reconnecting, use this one.
+    ///
+    /// Applies to this launch only. A relaunch after [`shutdown`](Self::shutdown) logs in with
+    /// [`database_url`](Config::database_url) again, so a caller who relaunches keeps a URL that
+    /// is still valid.
+    ///
+    /// Fails with [`Error::NotLaunched`] before [`launch`](Self::launch): there is no pool yet.
+    pub fn set_system_database_password(&self, password: &str) -> Result<()> {
+        self.executor("set_system_database_password")?
+            .db_connection()
+            .set_password(password);
+        Ok(())
+    }
+
     /// The running executor, or [`Error::NotLaunched`] naming the operation that wanted it.
     ///
     /// The operation is named because the useful half of the error is which call was too early.

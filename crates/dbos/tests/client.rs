@@ -1983,3 +1983,73 @@ async fn a_clients_management_call_inside_a_workflow_is_a_step() {
     client.close().await;
     dbos.shutdown().await;
 }
+
+/// A client's new connections log in with the password it was last given, not the one in its URL.
+///
+/// The rotation a short-lived credential needs: the role's password changes on the server, every
+/// open connection is killed so the next call has to log in again, and only the password handed to
+/// [`Client::set_system_database_password`] gets it back in. The read in between is the guard: it
+/// fails, proving the old password is really refused and the kill really landed — without it, a
+/// pool that kept a connection alive would pass this test having rotated nothing.
+#[tokio::test]
+async fn a_client_logs_in_with_the_password_it_was_last_given() {
+    const TAG: &str = "rotating-password";
+    let db = test_database().await;
+    // An insecure CockroachDB node accepts any password, so there is nothing to rotate there.
+    if db.backend() == dbos_test_support::Backend::Cockroach {
+        return;
+    }
+    // Roles are server-wide and the server is shared, so the name is this run's own.
+    let role = format!("rotating_{}", uuid::Uuid::new_v4().simple());
+    let mut admin = db.admin_connection().await;
+    for sql in [
+        format!("CREATE ROLE {role} LOGIN PASSWORD 'first'"),
+        format!("GRANT USAGE ON SCHEMA dbos TO {role}"),
+        format!("GRANT ALL ON ALL TABLES IN SCHEMA dbos TO {role}"),
+    ] {
+        sqlx::query(sqlx::AssertSqlSafe(sql))
+            .execute(&mut admin)
+            .await
+            .expect("failed to set up the role");
+    }
+
+    let options = db.options();
+    let url = format!(
+        "postgres://{role}:first@{}:{}/{}?application_name={TAG}",
+        options.get_host(),
+        options.get_port(),
+        options.get_database().expect("the test database is named"),
+    );
+    let client = Client::connect(ClientConfig::new(url))
+        .await
+        .expect("connect with the first password failed");
+
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "ALTER ROLE {role} PASSWORD 'second'"
+    )))
+    .execute(&mut admin)
+    .await
+    .expect("failed to change the password");
+    db.kill_connections(TAG).await;
+
+    let refused = tokio::time::timeout(
+        Duration::from_secs(30),
+        client.workflow_status("no-such-workflow"),
+    )
+    .await;
+    assert!(
+        !matches!(refused, Ok(Ok(_))),
+        "a new connection logged in with the old password",
+    );
+
+    client
+        .set_system_database_password("second")
+        .expect("a database client takes a password");
+    let status = client
+        .workflow_status("no-such-workflow")
+        .await
+        .expect("a new connection should log in with the second password");
+    assert!(status.is_none());
+
+    client.close().await;
+}
